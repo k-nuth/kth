@@ -6,7 +6,7 @@ versioning, component release dates could differ.
 
 ## Contents
 
-- **1.x:** [1.8.0](#version-180) · [1.7.0](#version-170) · [1.6.1](#version-161) · [1.6.0](#version-160) · [1.5.2](#version-152) · [1.5.1](#version-151) · [1.5.0](#version-150) · [1.4.0](#version-140) · [1.3.0](#version-130) · [1.2.0](#version-120) · [1.1.0](#version-110) · [1.0.0](#version-100)
+- **1.x:** [1.8.1](#version-181) · [1.8.0](#version-180) · [1.7.0](#version-170) · [1.6.1](#version-161) · [1.6.0](#version-160) · [1.5.2](#version-152) · [1.5.1](#version-151) · [1.5.0](#version-150) · [1.4.0](#version-140) · [1.3.0](#version-130) · [1.2.0](#version-120) · [1.1.0](#version-110) · [1.0.0](#version-100)
 - **0.80–0.89:** [0.85.0](#version-0850) · [0.84.0](#version-0840) · [0.83.0](#version-0830) · [0.82.0](#version-0820) · [0.81.1](#version-0811) · [0.81.0](#version-0810) · [0.80.1](#version-0801) · [0.80.0](#version-0800)
 - **0.70–0.79:** [0.79.0](#version-0790) · [0.78.0](#version-0780) · [0.77.0](#version-0770) · [0.76.0](#version-0760) · [0.75.0](#version-0750) · [0.74.0](#version-0740) · [0.73.0](#version-0730) · [0.72.0](#version-0720) · [0.71.0](#version-0710) · [0.70.0](#version-0700)
 - **0.60–0.69:** [0.68.1](#version-0681) · [0.68.0](#version-0680)
@@ -19,6 +19,18 @@ versioning, component release dates could differ.
 - [Versioning history: 0.59.0–0.67.0](#versioning-history-note-v0590---v0670)
 
 <!-- release-notes-index:end -->
+
+## version 1.8.1
+
+**Published:** [2026-11-29](https://github.com/k-nuth/kth/releases/tag/v1.8.1)
+
+### What's Changed
+* Expose additional domain operations through the C API by @fpelliccioni in https://github.com/k-nuth/kth/pull/1102
+* Expose native error messages through the C API by @fpelliccioni in https://github.com/k-nuth/kth/pull/1104
+* release: 1.8.1 by @fpelliccioni in https://github.com/k-nuth/kth/pull/1105
+
+
+
 
 ## version 1.8.0
 
