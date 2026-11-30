@@ -758,6 +758,7 @@ TEST_CASE("getblockchaininfo dispatch reports the connected tip from one view", 
     REQUIRE(text.empty());
 }
 
+#if ! defined(KTH_UTXOZ_REFERENCE_MODE)
 TEST_CASE("getblockchaininfo dispatch reports a pruning node and the lowest block it holds", "[rpc dispatch]") {
     test::chain_fixture fixture("rpc_blockchain_info_pruned");
     REQUIRE(fixture.created());
@@ -789,6 +790,7 @@ TEST_CASE("getblockchaininfo dispatch reports a pruning node and the lowest bloc
     REQUIRE(raw.find(fmt::format(R"("pruned":true,"pruneheight":{},"warnings")", lowest)) !=
         std::string::npos);
 }
+#endif
 
 TEST_CASE("getblockchaininfo dispatch leaves initial download once synchronized", "[rpc dispatch]") {
     // A limit of zero turns the clock half off; the genesis-only chain has
