@@ -732,4 +732,88 @@ TEST_CASE("full header acceptance rejects a negative fixed ASERT anchor delta",
             == error::success);
     }
 }
+
+TEST_CASE("validate_header enforces CHIP-2025-03 v1.3.0 contextual FTL and startup exemption",
+          "[validate_header][faster_blocks][ftl]") {
+    namespace chain = domain::chain;
+    // Build a 15-block regtest chain with monotonically increasing timestamps
+    // so MTP(parent) = timestamp(parent - 5).
+    header_index index(64);
+    auto const genesis = chain::block::genesis_regtest().header();
+    auto previous = chain::hash(genesis);
+    auto parent = index.add(previous, genesis);
+    REQUIRE(parent.inserted);
+
+    constexpr uint32_t base_time = 1'810'380'000u;
+    constexpr uint32_t bits = 0x207fffffu;
+    for (uint32_t h = 1; h <= 15; ++h) {
+        chain::header const hdr{4, previous, make_hash(h + 9000), base_time + h * 60u, bits, h};
+        previous = chain::hash(hdr);
+        parent = index.add(previous, hdr);
+        REQUIRE(parent.inserted);
+    }
+    // MTP(height 15) = timestamp(10) = base_time + 600.
+    constexpr uint32_t mtp_prev = base_time + 600u;
+
+    settings s(domain::config::network::regtest);
+    s.checkpoints.clear();
+    s.derive_checkpoints();
+    s.full_validation = true;
+
+    auto make_candidate = [&](uint32_t ts) {
+        return chain::header{4, previous, make_hash(ts), ts, bits, 0};
+    };
+
+    // 1. Pre-activation (cantor_activation_time above MTP): legacy 2-hour FTL.
+    s.cantor_activation_time = mtp_prev + 1u;
+    {
+        validate_header validator(s, domain::config::network::regtest);
+        int64_t const now = int64_t(mtp_prev) + 300;
+        auto const at_12m_plus_1 = make_candidate(uint32_t(now + 721));
+        CHECK(validator.accept_full(at_12m_plus_1, chain::hash(at_12m_plus_1), 16, parent.index, index, true, now)
+            == error::success);
+        auto const at_2h = make_candidate(uint32_t(now + 7200));
+        CHECK(validator.accept_full(at_2h, chain::hash(at_2h), 16, parent.index, index, true, now)
+            == error::success);
+        auto const past_2h = make_candidate(uint32_t(now + 7201));
+        CHECK(validator.accept_full(past_2h, chain::hash(past_2h), 16, parent.index, index, true, now)
+            == error::futuristic_timestamp);
+    }
+
+    // 2. Post-activation (cantor_activation_time <= MTP): 12-minute FTL,
+    //    transition floor, dead second, and startup reload exemption.
+    s.cantor_activation_time = mtp_prev;
+    {
+        validate_header validator(s, domain::config::network::regtest);
+
+        // Typical: mtp_prev < now -> max_time = now + 720.
+        int64_t const now_typical = int64_t(mtp_prev) + 300;
+        auto const at_12m = make_candidate(uint32_t(now_typical + 720));
+        CHECK(validator.accept_full(at_12m, chain::hash(at_12m), 16, parent.index, index, true, now_typical)
+            == error::success);
+        auto const past_12m = make_candidate(uint32_t(now_typical + 721));
+        CHECK(validator.accept_full(past_12m, chain::hash(past_12m), 16, parent.index, index, true, now_typical)
+            == error::futuristic_timestamp);
+        // Stored headers reloaded at startup (enforce_ftl = false) skip the 12m tighten.
+        CHECK(validator.accept_full(past_12m, chain::hash(past_12m), 16, parent.index, index, false, now_typical)
+            == error::success);
+
+        // Dead second: mtp_prev == now + 720 -> no timestamp passes.
+        int64_t const now_dead = int64_t(mtp_prev) - 720;
+        auto const eq_mtp = make_candidate(mtp_prev);
+        CHECK(validator.accept_full(eq_mtp, chain::hash(eq_mtp), 16, parent.index, index, true, now_dead)
+            == error::timestamp_too_early);
+        auto const mtp_plus_1 = make_candidate(mtp_prev + 1u);
+        CHECK(validator.accept_full(mtp_plus_1, chain::hash(mtp_plus_1), 16, parent.index, index, true, now_dead)
+            == error::futuristic_timestamp);
+
+        // Transition floor: mtp_prev == now + 1000 -> only mtp_prev + 1 passes.
+        int64_t const now_floor = int64_t(mtp_prev) - 1000;
+        CHECK(validator.accept_full(mtp_plus_1, chain::hash(mtp_plus_1), 16, parent.index, index, true, now_floor)
+            == error::success);
+        auto const mtp_plus_2 = make_candidate(mtp_prev + 2u);
+        CHECK(validator.accept_full(mtp_plus_2, chain::hash(mtp_plus_2), 16, parent.index, index, true, now_floor)
+            == error::futuristic_timestamp);
+    }
+}
 #endif

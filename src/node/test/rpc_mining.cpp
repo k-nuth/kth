@@ -229,3 +229,39 @@ TEST_CASE("longpollid names a template's tip and mempool generation", "[rpc mini
         CHECK_FALSE(parse_longpollid(other));
     }
 }
+
+TEST_CASE("mining templates emit maxtime and omit time from mutable when mintime == maxtime",
+          "[rpc mining][ftl]") {
+    blockchain::mining_template tmpl{
+        /*version*/ 0x20000000u,
+        /*previous_block_hash*/ null_hash,
+        /*height*/ 1001u,
+        /*bits*/ 0x1d00ffffu,
+        /*min_time*/ 1'810'383'122u,
+        /*current_time*/ 1'810'383'122u,
+        /*coinbase_value*/ 500'000'000ULL,
+        /*size_limit*/ 32'000'000u,
+        /*sigchecks_limit*/ 226'950u,
+        /*selection*/ blockchain::block_template{},
+        /*mempool_generation*/ 0u,
+        /*max_time*/ 1'810'383'122u};
+
+    // Transition floor (mintime == maxtime): maxtime emitted, "time" omitted from mutable.
+    auto const gbt_locked = render_block_template(tmpl);
+    CHECK(gbt_locked.find(R"("maxtime":1810383122)") != std::string::npos);
+    CHECK(gbt_locked.find(R"("mutable":["transactions","prevblock"])") != std::string::npos);
+
+    auto const gbtl_locked = render_mining_template(tmpl, "job1");
+    CHECK(gbtl_locked.find(R"("maxtime":1810383122)") != std::string::npos);
+    CHECK(gbtl_locked.find(R"("mutable":["transactions","prevblock"])") != std::string::npos);
+
+    // Normal window (mintime < maxtime): maxtime emitted, "time" present in mutable.
+    tmpl.max_time = 1'810'383'840u;
+    auto const gbt_open = render_block_template(tmpl);
+    CHECK(gbt_open.find(R"("maxtime":1810383840)") != std::string::npos);
+    CHECK(gbt_open.find(R"("mutable":["time","transactions","prevblock"])") != std::string::npos);
+
+    auto const gbtl_open = render_mining_template(tmpl, "job2");
+    CHECK(gbtl_open.find(R"("maxtime":1810383840)") != std::string::npos);
+    CHECK(gbtl_open.find(R"("mutable":["time","transactions","prevblock"])") != std::string::npos);
+}

@@ -91,13 +91,21 @@ struct KB_API validate_header {
     /// @param[in] height       The height of this header.
     /// @param[in] parent_idx   Index of parent header in the index.
     /// @param[in] index        The header index containing historical data.
+    /// @param[in] enforce_ftl  When true, enforce CHIP-2025-03 contextual FTL
+    ///                         (12-minute bound + transition floor after H_a).
+    ///                         Stored headers reloaded at startup pass false to
+    ///                         retain the 2-hour tolerance.
+    /// @param[in] now          Optional local Unix timestamp override (tests);
+    ///                         defaults to the node's own local clock.
     /// @return error::success or the validation error.
     [[nodiscard]]
     code accept_full(domain::chain::header const& header,
                      hash_digest const& hash,
                      size_t height,
                      header_index::index_t parent_idx,
-                     header_index const& index) const;
+                     header_index const& index,
+                     bool enforce_ftl = true,
+                     std::optional<int64_t> now = std::nullopt) const;
 
     /// Build a full chain_state for `height` from the header_index (same
     /// construction accept_full uses). Lets callers obtain per-height consensus
@@ -143,16 +151,20 @@ struct KB_API validate_header {
     // =========================================================================
 
     /// Validate header against chain state.
-    /// Validates: difficulty, checkpoint, version, MTP.
+    /// Validates: difficulty, checkpoint, version, MTP, and contextual FTL.
     /// @param header The header to validate.
     /// @param hash The header hash.
     /// @param state The chain state for context.
+    /// @param enforce_ftl When true, enforce CHIP-2025-03 contextual FTL.
+    /// @param now Optional local Unix timestamp override (tests).
     /// @return error::success or validation error.
     [[nodiscard]]
     static code accept_header(
         domain::chain::header const& header,
         hash_digest const& hash,
-        domain::chain::chain_state const& state);
+        domain::chain::chain_state const& state,
+        bool enforce_ftl = true,
+        std::optional<int64_t> now = std::nullopt);
 
     /// Check if a height is under checkpoint protection.
     /// Headers under checkpoint can skip some validation.

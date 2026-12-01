@@ -34,6 +34,7 @@
 #include <kth/database.hpp>
 #include <kth/database/in_place_directory.hpp>
 #include <kth/domain.hpp>
+#include <kth/domain/chain/faster_blocks.hpp>
 #include <kth/domain/multi_crypto_support.hpp>
 
 #include <kth/infrastructure/math/sip_hash.hpp>
@@ -3644,12 +3645,29 @@ block_chain::fetch_mining_template(blockchain::coinbase_reserve reserve, std::op
                 (later(s) && at - s->time < settings_.gbt_template_refresh_seconds));
     };
 
-    // Selection remains cached, but header time and time-sensitive work are
-    // evaluated for this request against the same immutable branch publication.
-    // Return a private copy so another request cannot change the cached value.
+    // Selection remains cached, but header time, FTL bounds and time-sensitive
+    // work are evaluated for this request against the same immutable branch
+    // publication. Return a private copy so another request cannot change the
+    // cached value; refuse the dead second (min_time > max_time) on cache hits
+    // just as on fresh builds (CHIP-2025-03 v1.3.0).
     auto const refresh_header = [](mining_template value,
-                                   chain_view_ptr const& publication, uint32_t at) {
-        value.current_time = std::max(value.min_time, at);
+                                   chain_view_ptr const& publication, uint32_t at)
+                                   -> std::expected<mining_template, code> {
+        auto const mtp_prev = publication->state->median_time_past();
+#if defined(KTH_CURRENCY_BCH)
+        bool const faster_blocks_active = publication->state->is_faster_blocks_active();
+#else
+        bool const faster_blocks_active = false;
+#endif
+        int64_t const min_time_64 = static_cast<int64_t>(mtp_prev) + 1;
+        int64_t const max_time_64 = domain::chain::max_block_time(
+            faster_blocks_active, static_cast<int64_t>(mtp_prev), static_cast<int64_t>(at));
+        if (min_time_64 > max_time_64) {
+            return std::unexpected(error::futuristic_timestamp);
+        }
+        value.max_time = static_cast<uint32_t>(std::clamp<int64_t>(
+            max_time_64, 0, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+        value.current_time = std::min(std::max(value.min_time, at), value.max_time);
         value.bits = publication->state->get_next_work_required(value.current_time);
         return value;
     };
@@ -3767,14 +3785,33 @@ block_chain::fetch_mining_template(blockchain::coinbase_reserve reserve, std::op
 #endif
         .sequence_locks = domain::chain::script::is_enabled(state->enabled_flags(), domain::machine::script_flags::bip68_rule)});
 
+    // CHIP-2025-03 v1.3.0: refuse to serve a template during a dead second
+    // (mtp_prev == now + 720 post-activation, or mtp_prev >= now + 7200) where
+    // no timestamp satisfies both t > mtp_prev and t <= max_time.
+    auto const mtp_prev = state->median_time_past();
+#if defined(KTH_CURRENCY_BCH)
+    bool const faster_blocks_active = state->is_faster_blocks_active();
+#else
+    bool const faster_blocks_active = false;
+#endif
+    int64_t const min_time_64 = static_cast<int64_t>(mtp_prev) + 1;
+    int64_t const max_time_64 = domain::chain::max_block_time(
+        faster_blocks_active, static_cast<int64_t>(mtp_prev), static_cast<int64_t>(now));
+    if (min_time_64 > max_time_64) {
+        co_return std::unexpected(error::futuristic_timestamp);
+    }
+    auto const clamped_max_time = static_cast<uint32_t>(std::clamp<int64_t>(
+        max_time_64, 0, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+    auto const clamped_cur_time = std::min(std::max(mtp_prev + 1u, now), clamped_max_time);
+
     // 0x20000000: the BIP9 version base. BCH has no active version-bits signaling,
     // and miners routinely override this, so it is only a sensible default.
     auto built = make_mining_template(
         0x20000000U,
         previous,
         height,
-        state->get_next_work_required(std::max(state->median_time_past() + 1u, now)),
-        state->median_time_past(),
+        state->get_next_work_required(clamped_cur_time),
+        mtp_prev,
         now,
         state->dynamic_max_block_size(),
         state->dynamic_max_block_sigchecks(),
