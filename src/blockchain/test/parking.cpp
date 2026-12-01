@@ -8,6 +8,10 @@
 #if __has_include(<kth/domain/chain/block_ticks.hpp>)
 #include <kth/domain/chain/block_ticks.hpp>
 #endif
+#if defined(KTH_CURRENCY_BCH)
+#include <string_view>
+#include "parking_vectors.hpp"
+#endif
 
 using namespace kth;
 using namespace kth::blockchain;
@@ -119,21 +123,39 @@ TEST_CASE("a deep fork must carry twice the work gained since the fork", "[parki
     CHECK(parking::required_work(deep, 10, 20) == thirty_blocks);
 }
 
-TEST_CASE("a fork one to three blocks deep is charged half a block", "[parking]") {
+TEST_CASE("shallow legacy forks match BCHN v29.2.0 depth 1-3 penalties", "[parking]") {
     header_index index;
     (void)build_chain(index, 10);
     uint256_t const w = index.get_chain_work(1);
-    uint256_t const expected = 9 * w + (w >> 1);
+    uint256_t const tip = 9 * w;
 
-    // All three walk back to the fork's child, so the penalty is one block wide
-    // regardless of depth. A near-tip race is normal network behaviour: demanding
-    // a 2x lead there would strand the node on a branch already abandoned.
-    CHECK(parking::required_work(index, 8, 9) == expected);   // depth 1
-    CHECK(parking::required_work(index, 7, 9) == expected);   // depth 2
-    CHECK(parking::required_work(index, 6, 9) == expected);   // depth 3
+    // Equal-work chain:
+    //   depth 1 (fork 8 -> tip 9): (W_1) >> 1       = w >> 1
+    //   depth 2 (fork 7 -> tip 9): (W_1) >> 1       = w >> 1
+    //   depth 3 (fork 6 -> tip 9): (W_1 + W_2) >> 1 = (2 * w) >> 1 = w
+    //   depth 4 (fork 5 -> tip 9): D                = 4 * w
+    uint256_t const one_half = tip + (w >> 1);
+    uint256_t const two_halves = tip + ((2 * w) >> 1);
+    uint256_t const full_four = tip + 4 * w;
+    CHECK(parking::required_work(index, 8, 9) == one_half);
+    CHECK(parking::required_work(index, 7, 9) == one_half);
+    CHECK(parking::required_work(index, 6, 9) == two_halves);
+    CHECK(parking::required_work(index, 5, 9) == full_four);
 
-    // Depth 4 crosses over to the full penalty, which is strictly harsher.
-    CHECK(parking::required_work(index, 5, 9) > expected);
+    // Unequal-work chain distinguishes W_1 (depth 2) from W_1 + W_2 (depth 3):
+    // fork 6 has chainwork 1000, block 7 adds W_1 = 200, block 8 adds W_2 = 600,
+    // block 9 adds W_3 = 1000.
+    index.set_chain_work(6, uint256_t(1000));
+    index.set_chain_work(7, uint256_t(1200));
+    index.set_chain_work(8, uint256_t(1800));
+    index.set_chain_work(9, uint256_t(2800));
+    // depth 1 (fork 8 -> tip 9): 2800 + ((2800 - 1800) >> 1) = 2800 + 500
+    CHECK(parking::required_work(index, 8, 9) == uint256_t(3300));
+    // depth 2 (fork 7 -> tip 9): 2800 + ((1800 - 1200) >> 1) = 2800 + 300
+    CHECK(parking::required_work(index, 7, 9) == uint256_t(3100));
+    // depth 3 (fork 6 -> tip 9): 2800 + ((1800 - 1000) >> 1) = 2800 + 400
+    // (Walking back two blocks instead of one would wrongly charge (1200 - 1000) >> 1 = 100.)
+    CHECK(parking::required_work(index, 6, 9) == uint256_t(3200));
 }
 
 // =============================================================================
@@ -276,11 +298,10 @@ TEST_CASE("parking uses tick depth on the defending faster branch", "[parking][f
     auto const tip = header_index::index_t(100);
     auto const fork = header_index::index_t(80);
     uint256_t const defending_work = index.get_chain_work(tip) - index.get_chain_work(fork);
-    uint256_t const expected = index.get_chain_work(tip) + defending_work / 4;
+    uint256_t const expected = index.get_chain_work(tip) + (defending_work >> 3);
 
-    // Preserve this scenario on the original API: without an interval schedule
-    // it charges the old full-work penalty instead of the 1200-tick ramp value.
-    // The assertion always observes the actual chain-selection threshold.
+    // 20 * 60 = 1200 ticks < 2400 -> flat 1/8 ratio (D >> 3).
+    // Without an interval schedule it charges the legacy full-work penalty.
 #if __has_include(<kth/domain/chain/block_ticks.hpp>)
     auto const required = parking::required_work(index, fork, tip,
         domain::chain::block_ticks::activated_at(0));
@@ -293,19 +314,27 @@ TEST_CASE("parking uses tick depth on the defending faster branch", "[parking][f
 #endif
 
 #if defined(KTH_CURRENCY_BCH) && __has_include(<kth/domain/chain/block_ticks.hpp>)
-TEST_CASE("parking tick ramp has exact floor anchors and saturation", "[parking][faster_blocks]") {
+TEST_CASE("parking tick ratio has exact sub-cap floor and 2400-tick lock-in step", "[parking][faster_blocks]") {
     header_index index(100);
     (void)build_chain(index, 61);
     auto const schedule = domain::chain::block_ticks::activated_at(0);
     auto const tip = header_index::index_t(60);
     uint256_t const tip_work = index.get_chain_work(tip);
-    struct anchor { uint32_t depth; uint64_t numerator; uint64_t denominator; };
-    for (auto const& point : {anchor{2, 1, 16}, anchor{10, 1, 16}, anchor{20, 1, 4},
-                              anchor{30, 9, 16}, anchor{40, 1, 1}, anchor{50, 1, 1}}) {
-        auto const fork = header_index::index_t(60 - point.depth);
+
+    // Every depth below 40 blocks (2400 ticks) uses P = D >> 3.
+    for (uint32_t const depth : {2u, 7u, 8u, 10u, 20u, 30u, 39u}) {
+        CAPTURE(depth);
+        auto const fork = header_index::index_t(60 - depth);
         uint256_t const work = tip_work - index.get_chain_work(fork);
-        uint256_t const penalty = work * point.numerator / point.denominator;
+        uint256_t const penalty = work >> 3;
         CHECK(parking::required_work(index, fork, tip, schedule) == tip_work + penalty);
+    }
+    // Depth 40 blocks (2400 ticks) and beyond lock in at P = D.
+    for (uint32_t const depth : {40u, 41u, 50u}) {
+        CAPTURE(depth);
+        auto const fork = header_index::index_t(60 - depth);
+        uint256_t const work = tip_work - index.get_chain_work(fork);
+        CHECK(parking::required_work(index, fork, tip, schedule) == tip_work + work);
     }
 }
 
@@ -314,19 +343,60 @@ TEST_CASE("parking switches at the defending activation successor and measures a
     (void)build_chain(index, 62);
     auto const schedule = domain::chain::block_ticks::activated_at(60);
 
-    // H_a is not a short block: retain the pre-upgrade count-keyed policy.
+    // H_a itself is still governed by the legacy count-keyed policy.
     CHECK(parking::required_work(index, 58, 60, schedule) == parking::required_work(index, 58, 60));
+    CHECK(parking::required_work(index, 57, 60, schedule) == parking::required_work(index, 57, 60));
 
-    // The first short block switches the policy. Fork59 -> tip61 spans one
-    // 600-tick interval plus one 60-tick interval, not two equal intervals.
-    uint256_t const work = index.get_chain_work(61) - index.get_chain_work(59);
-    uint256_t const penalty = work * 660 * 660 / 5'760'000;
-    CHECK(parking::required_work(index, 59, 61, schedule) == index.get_chain_work(61) + penalty);
+    // Tip 61 includes H_a + 1 and switches to the tick-scaled ratio:
+    //   fork 59 -> tip 61: 600 + 60 = 660 ticks (< 2400)   -> P = D >> 3
+    //   fork 57 -> tip 61: 3*600 + 60 = 1860 ticks (< 2400) -> P = D >> 3
+    //   fork 56 -> tip 61: 4*600 + 60 = 2460 ticks (>= 2400)-> P = D
+    uint256_t const tip_work = index.get_chain_work(61);
+    uint256_t const span_660 = tip_work - index.get_chain_work(59);
+    uint256_t const span_1860 = tip_work - index.get_chain_work(57);
+    uint256_t const span_2460 = tip_work - index.get_chain_work(56);
+    CHECK(parking::required_work(index, 59, 61, schedule) == tip_work + (span_660 >> 3));
+    CHECK(parking::required_work(index, 57, 61, schedule) == tip_work + (span_1860 >> 3));
+    CHECK(parking::required_work(index, 56, 61, schedule) == tip_work + span_2460);
+}
+
+TEST_CASE("parking matches all 79 CHIP-2025-03 v1.3.0 parking_finalization vectors", "[parking][faster_blocks][chip_vectors]") {
+    using domain::chain::block_ticks;
+    using domain::chain::interval_change;
+
+    auto schedule_for = [](std::string_view name) -> block_ticks {
+        if (name == "empty") return block_ticks{};
+        if (name == "activation_1K") return block_ticks::activated_at(1000);
+        if (name == "mixed300") return *block_ticks::make({interval_change{100, 300}});
+        if (name == "fine1") return *block_ticks::make({interval_change{1000, 1}});
+        FAIL("unknown schedule: " << name);
+        return block_ticks{};
+    };
+
+    for (auto const& v : kth::test::parking_vectors::vectors) {
+        CAPTURE(v.name, v.schedule, v.fork_height, v.defender_tip, v.tick_depth);
+        auto const sched = schedule_for(v.schedule);
+        auto const computed_depth = sched.height_to_tick(v.defender_tip)
+                                  - sched.height_to_tick(v.fork_height);
+        REQUIRE(computed_depth == v.tick_depth);
+
+        uint256_t const fork_work(v.fork_chain_work);
+        uint256_t const tip_work(v.tip_chain_work);
+        uint256_t const competing_work(v.competing_chain_work);
+        uint256_t const expected_penalty(v.penalty);
+        uint256_t const expected_required(v.required_work);
+
+        uint256_t const actual_penalty = parking::penalty(tip_work, fork_work, computed_depth);
+        uint256_t const actual_required = parking::required_work(tip_work, fork_work, computed_depth);
+        CHECK(actual_penalty == expected_penalty);
+        CHECK(actual_required == expected_required);
+        CHECK((competing_work > actual_required) == v.accept);
+    }
 }
 #endif
 
 #if defined(KTH_CURRENCY_BCH)
-TEST_CASE("header organizer unparks only after exceeding the defending tick ramp", "[parking][faster_blocks][header_organizer]") {
+TEST_CASE("header organizer unparks only after exceeding the defending tick ratio", "[parking][faster_blocks][header_organizer]") {
     header_index index(128);
     (void)build_chain(index, 61);
     auto configuration = make_test_settings();
@@ -341,17 +411,17 @@ TEST_CASE("header organizer unparks only after exceeding the defending tick ramp
 
     // Reannounce stored branch headers so this control exercises only chain
     // selection. Header-validity and PoW tests have their own mined fixtures.
-    // Defending20 * 60 ticks => penalty5 blocks; equal25 stays parked.
-    auto branch = make_branch(index.get_hash(40), 25, 1000);
+    // Defending 20 * 60 = 1200 ticks (< 2400): P = floor(20W / 8) = 2.5W.
+    // 22 blocks (22W <= 22.5W) stays parked; 23 blocks (23W > 22.5W) unparks.
+    // (The superseded v1.0.0 quadratic ramp demanded > 25W here.)
+    auto branch = make_branch(index.get_hash(40), 22, 1000);
     for (auto const& header : branch) {
         REQUIRE(index.add(domain::chain::hash(header), header).inserted);
     }
     CHECK_FALSE(organizer.add_headers(branch).reorg_candidate);
 
-    // The 26th work unit crosses the strict threshold. Legacy policy would
-    // still demand more than40, the regression this scenario discriminates.
     auto const parent = domain::chain::hash(branch.back());
-    branch.push_back(make_header(parent, 1025));
+    branch.push_back(make_header(parent, 1022));
     REQUIRE(index.add(domain::chain::hash(branch.back()), branch.back()).inserted);
     auto const result = organizer.add_headers(branch);
     CHECK(result.reorg_candidate);
