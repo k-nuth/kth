@@ -56,7 +56,6 @@ struct blockchain_info {
     std::optional<chain_progress> progress = std::nullopt;
     bool pruned = false;                 // old block files are removed
     std::optional<size_t> prune_height = std::nullopt; // lowest_stored_height, when pruned
-    std::optional<hash_digest> shv_root = std::nullopt; // connected tip, when the index has it
 };
 
 // Serialize the getblockchaininfo result object. verificationprogress is the
@@ -193,6 +192,7 @@ struct block_location {
     std::optional<hash_digest> next_block_hash;
     std::optional<chain_progress> progress = std::nullopt;
     std::optional<int64_t> confirmations_ticks = std::nullopt;
+    std::optional<hash_digest> shv_root = std::nullopt;
 };
 
 // The verbose getblock object. `with_transactions` (verbosity 2) lists each
@@ -215,7 +215,8 @@ std::string render_block_header(domain::chain::header const& header,
 
 // SHV hashes use display order; the header retains its 80-byte wire encoding.
 [[nodiscard]] std::string render_shv(domain::chain::header const& header,
-    hash_list const& proof, hash_digest const& target, bool to_root);
+    hash_list const& proof, uint64_t block_height, hash_digest const& target,
+    hash_digest const& commitment_hash, bool to_root);
 
 // validateaddress result object for `address` on network `net`: only
 // {"isvalid":false} unless it is a P2PKH or P2SH address of that network,

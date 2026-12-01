@@ -15,7 +15,7 @@ namespace kth::blockchain {
 
 bool chain_mmr::set_tip(header_index::index_t tip) {
     std::unique_lock const lock(mutex_);
-    if (tip == header_index::null_index || tip >= headers_.size()) {
+    if ( ! enabled_ || tip == header_index::null_index || tip >= headers_.size()) {
         return false;
     }
 
@@ -44,12 +44,26 @@ bool chain_mmr::set_tip(header_index::index_t tip) {
     return true;
 }
 
-void chain_mmr::disconnect(uint32_t height) {
+void chain_mmr::disconnect([[maybe_unused]] uint32_t height) {
     std::unique_lock const lock(mutex_);
+    if ( ! enabled_) {
+        return;
+    }
     KTH_ASSERT(uint64_t(height) + 1 == leaves_.size());
-    static_cast<void>(height);
     std::ignore = mmr_.remove(1);
     leaves_.pop_back();
+}
+
+void chain_mmr::disable() noexcept {
+    std::unique_lock const lock(mutex_);
+    enabled_ = false;
+    std::ignore = mmr_.remove(mmr_.leaf_count());
+    leaves_.clear();
+}
+
+bool chain_mmr::enabled() const noexcept {
+    std::shared_lock const lock(mutex_);
+    return enabled_;
 }
 
 uint64_t chain_mmr::leaf_count() const {
@@ -89,17 +103,11 @@ std::optional<hash_digest> chain_mmr::root(uint64_t height,
 
 shv_proof_expect chain_mmr::proof_locked(uint64_t height,
     uint64_t commitment_height, bool to_root) const {
-    // The reasons are checked in the order the shv statuses are defined: a
-    // height the chain lacks is not found even when the commitment is above
-    // the tip as well, so a client learns first that the block is missing.
-    if (height > commitment_height) {
-        return std::unexpected(shv_miss::above_commitment);
-    }
-    if (height >= leaves_.size()) {
-        return std::unexpected(shv_miss::not_found);
-    }
     if (commitment_height >= leaves_.size()) {
         return std::unexpected(shv_miss::commitment_above_tip);
+    }
+    if (height > commitment_height) {
+        return std::unexpected(shv_miss::above_commitment);
     }
     auto const count = commitment_height + 1;
     auto const sibling = (height ^ 1) < count
@@ -122,7 +130,8 @@ shv_proof_expect chain_mmr::proof_locked(uint64_t height,
         }
         target = peaks[peak];
     }
-    return shv_proof_result{height, headers_.get_header(leaves_[height]), std::move(*proof), target};
+    return shv_proof_result{height, last, headers_.get_header(leaves_[height]),
+        std::move(*proof), target};
 }
 
 shv_proof_expect chain_mmr::proof(uint64_t height,
@@ -134,11 +143,82 @@ shv_proof_expect chain_mmr::proof(uint64_t height,
 shv_proof_expect chain_mmr::proof(hash_digest const& hash,
     uint64_t commitment_height, bool to_root) const {
     std::shared_lock const lock(mutex_);
+    if (commitment_height >= leaves_.size()) {
+        return std::unexpected(shv_miss::commitment_above_tip);
+    }
     auto const height = height_locked(hash);
     if ( ! height) {
         return std::unexpected(shv_miss::not_found);
     }
     return proof_locked(*height, commitment_height, to_root);
+}
+
+std::optional<domain::message::shv> chain_mmr::responses(
+    std::span<domain::message::shv_request const> requests) const {
+    using namespace domain::message;
+    std::shared_lock const lock(mutex_);
+    if ( ! enabled_) {
+        return std::nullopt;
+    }
+
+    shv answer;
+    answer.responses.reserve(requests.size());
+    for (auto const& req : requests) {
+        shv_response entry{
+            .type = req.type,
+            .commitment_height = req.commitment_height,
+        };
+        if ( ! req.is_valid()) {
+            entry.status = shv_status_reserved_type;
+            answer.responses.push_back(std::move(entry));
+            continue;
+        }
+        if (req.commitment_height >= leaves_.size()) {
+            entry.status = shv_status_commitment_above_tip;
+            answer.responses.push_back(std::move(entry));
+            continue;
+        }
+
+        auto const commitment_hash = headers_.get_hash(leaves_[req.commitment_height]);
+        if ( ! req.is_by_hash() && req.block_height() > req.commitment_height) {
+            entry.status = shv_status_above_commitment;
+            entry.block_height = req.block_height();
+            entry.commitment_hash = commitment_hash;
+            answer.responses.push_back(std::move(entry));
+            continue;
+        }
+
+        uint64_t resolved_height = 0;
+        if (req.is_by_hash()) {
+            auto const found = height_locked(req.block_height_or_hash);
+            if ( ! found) {
+                entry.status = shv_status_not_found;
+                entry.commitment_hash = commitment_hash;
+                answer.responses.push_back(std::move(entry));
+                continue;
+            }
+            resolved_height = *found;
+            if (resolved_height > req.commitment_height) {
+                entry.status = shv_status_above_commitment;
+                entry.block_height = resolved_height;
+                entry.commitment_hash = commitment_hash;
+                answer.responses.push_back(std::move(entry));
+                continue;
+            }
+        } else {
+            resolved_height = req.block_height();
+        }
+
+        auto built = proof_locked(resolved_height, req.commitment_height, req.is_proof_to_root());
+        entry.status = shv_status_found;
+        entry.block_height = built->block_height;
+        entry.commitment_hash = built->commitment_hash;
+        entry.header = std::move(built->header);
+        entry.proof = std::move(built->proof);
+        entry.target = built->target;
+        answer.responses.push_back(std::move(entry));
+    }
+    return answer;
 }
 
 } // namespace kth::blockchain

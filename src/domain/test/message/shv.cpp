@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "../math/mmr_vectors.hpp"
+
 using namespace kth;
 using namespace kd;
 
@@ -30,9 +32,10 @@ data_chunk request_bytes() {
 }
 
 data_chunk response_bytes() {
-    // Genesis proof to the root: status found, then the type, both heights,
-    // the header, the proof and the target.
-    return bytes("0100010000"
+    // Genesis proof to the root: type, status found, commitment height, block
+    // height, commitment hash, header, proof and target.
+    return bytes("0101000000"
+        "6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000"
         "01000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"
@@ -90,6 +93,7 @@ TEST_CASE("SHV messages keep their wire fields and hash order", "[shv][message]"
     REQUIRE(entry.block_height == 0);
     REQUIRE(entry.proof.empty());
     REQUIRE(entry.target == bitcoin_hash(to_data_chunk(entry.header, true)));
+    REQUIRE(entry.commitment_hash == entry.target);
     REQUIRE(encode_hash(entry.target) == "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
     REQUIRE(to_data_chunk(*response, wire_version) == response_raw);
     REQUIRE(message::heading(0, "getshv", 0, 0).type() == message::message_type::get_shv);
@@ -169,28 +173,29 @@ TEST_CASE("SHV requests by height carry the height as a CompactSize", "[shv][mes
     REQUIRE( ! from_data_chunk<message::get_shv>(bytes("010207" "05"), wire_version));
 }
 
-TEST_CASE("SHV entries carry a status and only a found one carries a proof", "[shv][message]") {
+TEST_CASE("SHV entries carry common prefix and status-dependent fields", "[shv][message]") {
     auto const found = from_data_chunk<message::shv>(response_bytes(), wire_version);
     REQUIRE(found);
-    message::shv answer{{found->responses[0]}};
-    for (auto const status : {message::shv_status_not_found, message::shv_status_above_commitment,
-            message::shv_status_commitment_above_tip, message::shv_status_reserved_type}) {
-        message::shv_response refused;
-        refused.status = status;
-        REQUIRE(refused.serialized_size() == 1);
-        answer.responses.push_back(refused);
-    }
-    answer.responses.push_back(found->responses[0]);
+    hash_digest commit_hash{};
+    commit_hash[0] = 0xaa;
+    commit_hash[31] = 0x55;
+    message::shv answer{{
+        found->responses[0],
+        {.type = message::shv_by_hash, .status = message::shv_status_not_found,
+            .commitment_height = 10, .commitment_hash = commit_hash},
+        {.type = message::shv_proof_to_root, .status = message::shv_status_above_commitment,
+            .commitment_height = 10, .block_height = 12, .commitment_hash = commit_hash},
+        {.type = message::shv_proof_to_root, .status = message::shv_status_commitment_above_tip,
+            .commitment_height = 0x10000},
+        {.type = 0x04, .status = message::shv_status_reserved_type, .commitment_height = 7},
+        found->responses[0],
+    }};
+    REQUIRE(answer.responses[1].serialized_size() == 1 + 1 + 1 + hash_size);
+    REQUIRE(answer.responses[2].serialized_size() == 1 + 1 + 1 + 1 + hash_size);
+    REQUIRE(answer.responses[3].serialized_size() == 1 + 1 + 5);
+    REQUIRE(answer.responses[4].serialized_size() == 1 + 1 + 1);
     auto const raw = to_data_chunk(answer, wire_version);
     REQUIRE(raw.size() == answer.serialized_size(wire_version));
-    // Six entries: the genesis proof twice, and between them the four
-    // refusals, each its status byte alone.
-    auto const genesis = response_bytes();
-    auto expected = data_chunk{6};
-    expected.insert(expected.end(), genesis.begin() + 1, genesis.end());
-    expected.insert(expected.end(), {1, 2, 3, 4});
-    expected.insert(expected.end(), genesis.begin() + 1, genesis.end());
-    REQUIRE(raw == expected);
     auto const parsed = from_data_chunk<message::shv>(raw, wire_version);
     REQUIRE(parsed);
     REQUIRE(*parsed == answer);
@@ -199,7 +204,7 @@ TEST_CASE("SHV entries carry a status and only a found one carries a proof", "[s
     // A status above reserved type is not a valid entry, read or written.
     for (uint8_t const unknown : {uint8_t{5}, uint8_t{0xff}}) {
         INFO("status " << int(unknown));
-        auto const read = from_data_chunk<message::shv>(data_chunk{1, unknown}, wire_version);
+        auto const read = from_data_chunk<message::shv>(data_chunk{1, 0, unknown, 0}, wire_version);
         REQUIRE( ! read);
         REQUIRE(read.error() == error::illegal_value);
         message::shv bad;
@@ -225,7 +230,8 @@ TEST_CASE("SHV wire parsing rejects truncation noncanonical sizes and oversized 
     for (auto const offset : {size_t{0}, size_t{2}, size_t{3}}) {
         REQUIRE( ! from_data_chunk<message::get_shv>(noncanonical(request_bytes(), offset), wire_version));
     }
-    for (auto const offset : {size_t{0}, size_t{3}, size_t{4}, size_t{85}}) {
+    constexpr size_t proof_count_offset = 5 + hash_size + 80;
+    for (auto const offset : {size_t{0}, size_t{3}, size_t{4}, proof_count_offset}) {
         REQUIRE( ! from_data_chunk<message::shv>(noncanonical(response_bytes(), offset), wire_version));
     }
     auto const oversized = data_chunk{101};
@@ -236,7 +242,7 @@ TEST_CASE("SHV wire parsing rejects truncation noncanonical sizes and oversized 
     REQUIRE( ! too_many_responses);
     REQUIRE(too_many_responses.error() == error::invalid_size);
     auto proof = response_bytes();
-    proof[85] = 65;
+    proof[proof_count_offset] = 65;
     auto const too_many_siblings = from_data_chunk<message::shv>(proof, wire_version);
     REQUIRE( ! too_many_siblings);
     REQUIRE(too_many_siblings.error() == error::invalid_size);
@@ -249,4 +255,19 @@ TEST_CASE("SHV wire parsing rejects truncation noncanonical sizes and oversized 
     response->responses.resize(message::max_shv_requests, response->responses.front());
     auto const maximum_response = to_data_chunk(*response, wire_version);
     REQUIRE(from_data_chunk<message::shv>(maximum_response, wire_version) == *response);
+}
+
+TEST_CASE("SHV canonical v1.1.0 wire vectors round-trip byte-identically", "[shv][message]") {
+    for (auto const& vector : kth::test::shv::wire_vectors) {
+        INFO(vector.name);
+        auto const get_raw = bytes(vector.getshv_hex);
+        auto const get_msg = from_data_chunk<message::get_shv>(get_raw, wire_version);
+        REQUIRE(get_msg);
+        REQUIRE(to_data_chunk(*get_msg, wire_version) == get_raw);
+
+        auto const shv_raw = bytes(vector.shv_hex);
+        auto const shv_msg = from_data_chunk<message::shv>(shv_raw, wire_version);
+        REQUIRE(shv_msg);
+        REQUIRE(to_data_chunk(*shv_msg, wire_version) == shv_raw);
+    }
 }

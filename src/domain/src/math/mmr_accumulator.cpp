@@ -12,7 +12,7 @@
 namespace kth::domain {
 
 std::optional<mmr_accumulator> mmr_accumulator::from_peaks(uint64_t leaf_count, hash_list peaks) {
-    if (peaks.size() != static_cast<size_t>(std::popcount(leaf_count))) {
+    if (peaks.size() != size_t(std::popcount(leaf_count))) {
         return std::nullopt;
     }
 

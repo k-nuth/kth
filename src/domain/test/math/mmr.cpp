@@ -102,7 +102,8 @@ TEST_CASE("mmr official block roots and Electrum proofs", "[shv]") {
         REQUIRE(client.verify_proof_to_root(vector.index, leaf, branch));
         REQUIRE(verify_mmr_proof(vector.index, vector.leaf_count, leaf, branch, expected));
         REQUIRE(server.proof_to_root(vector.index, vector.leaf_count,
-                    hashes[vector.index ^ 1], prefix.back()) == branch);
+                    (vector.index ^ 1) < vector.leaf_count ? hashes[vector.index ^ 1] : null_hash,
+                    prefix.back()) == branch);
         REQUIRE(server.root(vector.leaf_count, prefix.back()) == expected);
 
         if (vector.index == vector.leaf_count - 1) {
@@ -111,6 +112,31 @@ TEST_CASE("mmr official block roots and Electrum proofs", "[shv]") {
             REQUIRE(bootstrapped);
             REQUIRE(*bootstrapped == client);
         }
+    }
+
+    auto const& last_999 = vectors::cp999_proofs[0];
+    auto const raw_999 = decode_base16(last_999.header);
+    REQUIRE(raw_999);
+    auto const leaf_999 = bitcoin_hash(*raw_999);
+    auto const branch_999 = display_hashes(last_999.branch);
+    auto const root_999 = display_hash(last_999.root);
+    auto const acc_999 = mmr_accumulator::bootstrap(
+        last_999.leaf_count, leaf_999, branch_999, root_999);
+    REQUIRE(acc_999);
+    REQUIRE(acc_999->root() == root_999);
+    for (auto const& vector : vectors::cp999_proofs) {
+        INFO(vector.name);
+        auto const raw = decode_base16(vector.header);
+        REQUIRE(raw);
+        REQUIRE(raw->size() == 80);
+        auto const leaf = bitcoin_hash(*raw);
+        auto const branch = display_hashes(vector.branch);
+        auto const expected = display_hash(vector.root);
+        REQUIRE(acc_999->verify_proof_to_root(vector.index, leaf, branch));
+        REQUIRE(verify_mmr_proof(vector.index, vector.leaf_count, leaf, branch, expected));
+        auto const peak_height = size_t(std::bit_width(vector.index ^ vector.leaf_count) - 1);
+        hash_list const peak_branch(branch.begin(), branch.begin() + peak_height);
+        REQUIRE(acc_999->verify_proof_to_peak(vector.index, leaf, peak_branch));
     }
 }
 
@@ -347,6 +373,39 @@ TEST_CASE("mmr bootstrap rejects corrupt paths and noncanonical padding", "[shv]
     duplicate_left[1] = current;
     auto const duplicate_root = unguarded_root(10, hashes[10], duplicate_left);
     REQUIRE_FALSE(mmr_accumulator::bootstrap(11, hashes[10], duplicate_left, duplicate_root));
+
+    // Truncated leaf count: the genuine 12-leaf proof for leaf 10 has real leaf
+    // 11 as its level-0 right sibling. Presented at leaf_count = 11, leaf 10 is
+    // the unpaired right edge, so verification rejects before root comparison.
+    auto const proof_12_10 = server.proof_to_root(10, 12, hashes[11], hashes[11]);
+    auto const root_12 = server.root(12, hashes[11]);
+    REQUIRE(proof_12_10);
+    REQUIRE(root_12);
+    REQUIRE(verify_mmr_proof(10, 12, hashes[10], *proof_12_10, *root_12));
+    auto const climbed = unguarded_root(10, hashes[10], *proof_12_10);
+    REQUIRE_FALSE(verify_mmr_proof(10, 11, hashes[10], *proof_12_10, climbed));
+
+    // Corrupted bagging duplicates on even (12) and odd (13) leaf counts fail
+    // bootstrap even against the root they climb to, while valid proofs pass.
+    auto const proof_12_11 = server.proof_to_root(11, 12, hashes[10], hashes[11]);
+    REQUIRE(proof_12_11);
+    REQUIRE(mmr_accumulator::bootstrap(12, hashes[11], *proof_12_11, *root_12));
+    auto bad_even_dup = *proof_12_11;
+    bad_even_dup[2][0] ^= 0xff;
+    REQUIRE_FALSE(mmr_accumulator::bootstrap(12, hashes[11], bad_even_dup,
+        unguarded_root(11, hashes[11], bad_even_dup)));
+
+    auto const proof_13_12 = server.proof_to_root(12, 13, null_hash, hashes[12]);
+    auto const root_13 = server.root(13, hashes[12]);
+    REQUIRE(proof_13_12);
+    REQUIRE(root_13);
+    REQUIRE(mmr_accumulator::bootstrap(13, hashes[12], *proof_13_12, *root_13));
+    for (size_t const step : {size_t{0}, size_t{1}}) {
+        auto bad_odd_dup = *proof_13_12;
+        bad_odd_dup[step][0] ^= 0xff;
+        REQUIRE_FALSE(mmr_accumulator::bootstrap(13, hashes[12], bad_odd_dup,
+            unguarded_root(12, hashes[12], bad_odd_dup)));
+    }
 }
 
 TEST_CASE("mmr accumulator handles the highest leaf count bits without overflow", "[shv]") {

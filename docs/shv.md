@@ -1,6 +1,6 @@
 # Simplified Header Verification
 
-[CHIP-2026-02](https://gitlab.com/0353F40E/mmr-chip) proposes a compact
+[CHIP-2026-02](https://gitlab.com/0353F40E/mmr) proposes a compact
 commitment to a sequence of Bitcoin Cash block hashes. A light client keeps a
 Merkle Mountain Range (MMR) accumulator and verifies historical headers with
 inclusion proofs. The accumulator does not replace header linkage, proof of
@@ -53,19 +53,22 @@ their bytes reversed. Convert display hex with `kth::decode_hash`; use
 Bitcoin's duplication rule allows different leaf counts to produce the same
 root (CVE-2012-2459). Root proof verification and bootstrap reject a sibling
 equal to the current hash when that sibling is on the left, throughout the
-proof path. Right-side duplicates needed for Bitcoin's padding remain valid.
-Proofs must also have the exact length for their declared size and an in-range
-leaf index. A root authenticates membership relative to its trust assumptions;
-it does not independently validate the header chain.
+proof path, and reject a right-side sibling that does not equal the current
+hash at an odd-width padding step along the right edge. Legitimate right-side
+padding duplicates remain valid. Proofs must also have the exact length for
+their declared size and an in-range leaf index. A root authenticates membership
+relative to its trust assumptions; it does not independently validate the
+header chain.
 
 Proofs to a peak are checked against trusted accumulator peaks and their known
 mountain sizes. They allow duplicate leaves within that trusted structure.
 Their sibling count must match the containing mountain's height.
 
-The tests include the official vectors from `mmr-accumulator/test_vectors/`
-and BCHN's `src/test/data/mmr_test_vectors.json` (the same vector set), covering
-Bitcoin Merkle roots, early block hashes, Electrum proofs and the duplicate
-subtree attack.
+The tests include the canonical [CHIP-2026-02](https://gitlab.com/0353F40E/mmr/-/tags/v1.1.0)
+`v1.1.0` vectors (`test_vectors/mmr_test_vectors.json`), covering Bitcoin Merkle
+roots, early block hashes, `cp_height` 999 bootstrap/proof vectors, P2P
+`getshv`/`shv` wire vectors, right-edge padding cases, and duplicate subtree
+attacks.
 
 ## Enabling the chain index
 
@@ -83,13 +86,13 @@ handshake. With it disabled, Knuth clears that service bit and ignores
 
 ## P2P requests and replies
 
-The `getshv` and `shv` payloads follow CHIP-2026-02 with the message points
-agreed in its review: one `shv` answers one `getshv`, with a status for every
-request; an oversized `getshv` gets an `shv` with no entries; and heights in
-requests are CompactSize. This keeps kth compatible with other SHV servers,
-so one light client works against any of them. `CompactSize` means canonical
-Bitcoin variable-length integers. Heights start at zero; a commitment at
-height `h` includes `h + 1` block hashes.
+The `getshv` and `shv` payloads implement CHIP-2026-02 v1.1.0: one `shv`
+answers one `getshv` against a single connected-chain snapshot, with one
+status-tagged entry per request in the request's order; a validly framed batch
+exceeding 100 requests receives a 20-point misbehavior penalty and one empty
+`shv`; and heights are encoded as canonical Bitcoin `CompactSize` integers.
+Heights start at zero; a commitment at height `h` includes `h + 1` block
+hashes.
 
 `getshv` begins with a CompactSize request count, followed by these fields
 for each request:
@@ -100,37 +103,30 @@ for each request:
 | `commitment_height` | CompactSize |
 | `block_hash` or `block_height` | 32-byte internal-order block hash when bit 1 is set; otherwise the height as a CompactSize |
 
-Bits 2 through 7 are reserved and must be zero. A batch may contain at most
-100 requests. A larger batch receives a 20-point misbehavior penalty and one
-`shv` with no entries. A `getshv` with no requests receives an `shv` with no
-entries. A malformed payload receives no reply.
+Bits 2 through 7 are reserved and must be zero. Bit 1 still determines the
+block selector encoding when reserved bits are set, so a batch with unknown
+flags parses cleanly and reports status 4 for that entry. A `getshv` with no
+requests receives an `shv` with no entries. Malformed or truncated payloads,
+and `getshv` messages arriving while a chain transition withholds the index,
+receive no reply.
 
-`shv` begins with a CompactSize entry count. It holds one entry per request,
-in the request's order, and is never split across messages, so a client
-knows the answer is complete when it arrives. Each entry starts with a status
-byte, numbered as below:
+`shv` begins with a CompactSize entry count. Every entry begins with a common
+prefix (`type` echoed from the request, a 1-byte `status`, and
+`commitment_height` echoed as CompactSize), followed by the status-specific
+fields evaluated in precedence order:
 
-| Status | Meaning |
-|---|---|
-| 0, found | The entry continues with the fields below |
-| 1, not found | The connected chain has no such block, including a height beyond the connected tip when the commitment is beyond it too |
-| 2, above the commitment | The block is above the commitment height |
-| 3, commitment above the tip | The commitment height is beyond the connected tip |
-| 4, reserved type | A reserved type bit is set |
+| Status | Precedence | Extra fields | Meaning |
+|---|---|---|---|
+| 4, reserved type | 1st | none | A reserved bit (`0xfc`) is set in `type` |
+| 3, commitment above tip | 2nd | none | `commitment_height` exceeds the connected tip |
+| 2, above commitment | 3rd (by height) / 5th (by hash) | `block_height` (CompactSize), `commitment_hash` (32 bytes) | `block_height` (or the resolved hash height) exceeds `commitment_height` |
+| 1, not found | 4th (by hash only) | `commitment_hash` (32 bytes) | Hash is unknown or not on the active connected chain |
+| 0, found | 6th | `block_height` (CompactSize), `commitment_hash` (32 bytes), `header` (80 bytes), `proof` (CompactSize count `<= 64` + 32-byte hashes), `target` (32 bytes) | Inclusion proof from leaf upward to the root or containing peak |
 
-Any status but found is that single byte. A status above 4 is not a valid
-entry. While the enabled index is temporarily unavailable, as during a chain
-transition, no block can be shown to be on the connected chain, and entries
-are not found. A found entry continues with:
-
-| Field | Encoding |
-|---|---|
-| `type` | The request's type byte |
-| `commitment_height` | CompactSize |
-| `block_height` | CompactSize, resolved even for hash selections |
-| `header` | Raw 80-byte block header, without the `headers` message's transaction-count byte |
-| `proof` | CompactSize sibling count, followed by 32-byte internal-order hashes, from leaf upward |
-| `target` | 32-byte internal-order root or containing peak |
+`commitment_hash` is the active-chain block hash at `commitment_height`,
+enabling a light client to distinguish a chain fork from an invalid proof at a
+shared commitment block. A status above 4 or a proof length above 64 is
+rejected during deserialization.
 
 For example, a proof-to-peak request for block 5 committed at height 10 is
 `01 00 0a 05`. Change the type byte to `01` for a proof to the root. A client
@@ -140,9 +136,12 @@ trusted accumulator. A returned target alone does not establish trust.
 
 ## RPC
 
-With RPC compiled and enabled, `getshv ["root", commitment_height, block_height]`
-returns `branch`, raw `header` hex and `root`. Using `"peak"` returns `peak`
-instead of `root`. JSON hash strings use display order; wire hashes use
-internal order. Verbose `getblockheader` includes `shvroot` for indexed
-connected headers, and `getblockchaininfo` includes it at the connected tip.
-See [JSON-RPC](json-rpc.md#header-inclusion-proofs-getshv) for arguments and errors.
+With RPC compiled and enabled,
+`getshv ["root"|"peak", commitment_height, block_height_or_hash]` accepts
+either a non-negative block height or a 64-character hex block hash and returns
+`branch`, raw `header` hex, `blockheight`, `root` (or `peak`), and
+`commitmenthash`. JSON hash strings use display order; wire hashes use internal
+order. Verbose `getblock` and verbose `getblockheader` include `shvroot` for
+blocks on the active connected chain (omitted for side-branch or ahead-of-tip
+blocks). See [JSON-RPC](json-rpc.md#header-inclusion-proofs-getshv) for
+arguments and errors.

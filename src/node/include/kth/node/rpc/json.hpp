@@ -14,6 +14,7 @@
 
 #include <simdjson.h>
 
+#include <kth/infrastructure/math/hash.hpp>
 #include <kth/node/rpc/error.hpp>
 
 namespace kth::node::rpc {
@@ -62,9 +63,26 @@ std::vector<std::string> params_strings(std::string_view params_json);
 
 // Strict JSON scalar readers. Unlike params_strings/params_uint, these retain
 // the distinction between an empty string and the wrong type, and reject
-// numeric strings. Used by the BCHN-compatible SHV argument validation.
-[[nodiscard]] std::optional<std::string> params_string(std::string_view params_json, std::size_t index);
-[[nodiscard]] std::optional<std::int32_t> params_int32(std::string_view params_json, std::size_t index);
+// numeric strings. Used by the CHIP-2026-02 SHV argument validation.
+[[nodiscard]] std::optional<size_t> params_array_size(std::string_view params_json);
+[[nodiscard]] std::optional<std::string> params_string(std::string_view params_json, size_t index);
+[[nodiscard]] std::optional<int32_t> params_int32(std::string_view params_json, size_t index);
+
+struct shv_commitment_param {
+    bool negative{false};
+    uint64_t height{0};
+};
+
+struct shv_block_selector {
+    bool by_hash{false};
+    uint64_t height{0};
+    hash_digest hash{null_hash};
+};
+
+[[nodiscard]] std::optional<shv_commitment_param> params_shv_commitment(
+    std::string_view params_json, size_t index);
+[[nodiscard]] std::optional<shv_block_selector> params_shv_selector(
+    std::string_view params_json, size_t index);
 
 // The positional param at `index` as an unsigned integer. Accepts a JSON number
 // (e.g. getblockhash's `[0]`) or a numeric string (`["0"]`); nullopt when absent

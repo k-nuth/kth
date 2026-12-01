@@ -15,11 +15,15 @@
 
 namespace kth::domain::message {
 
-// Each shv entry starts with one of these. Only found carries the header and
-// the proof; every other status is that single byte, so a client can tell an
-// entry that was refused, and why, from one that is missing.
+// Each shv entry begins with a common prefix: type, status and
+// commitment_height. Status says which fields follow:
+//   - shv_status_found (0): block_height, commitment_hash, header, proof, target
+//   - shv_status_not_found (1): commitment_hash
+//   - shv_status_above_commitment (2): block_height, commitment_hash
+//   - shv_status_commitment_above_tip (3): none
+//   - shv_status_reserved_type (4): none
 inline constexpr uint8_t shv_status_found = 0;
-// The main chain has no such block.
+// The connected chain has no block with the requested hash.
 inline constexpr uint8_t shv_status_not_found = 1;
 // The block is above the commitment height.
 inline constexpr uint8_t shv_status_above_commitment = 2;
@@ -31,11 +35,11 @@ inline constexpr uint8_t shv_status_maximum = shv_status_reserved_type;
 
 // One entry per getshv request, in the request's order.
 struct KD_API shv_response {
-    uint8_t status{shv_status_found};
-    // The fields below are on the wire only when status is found.
     uint8_t type{0};
+    uint8_t status{shv_status_found};
     uint64_t commitment_height{0};
     uint64_t block_height{0};
+    hash_digest commitment_hash{null_hash};
     chain::header header{0u, null_hash, null_hash, 0u, 0u, 0u};
     hash_list proof;
     hash_digest target{null_hash};

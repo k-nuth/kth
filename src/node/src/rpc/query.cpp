@@ -55,9 +55,6 @@ std::string render_blockchain_info(blockchain_info const& info) {
     w.field("headers", uint64_t(info.headers));
     w.field("bestblockhash", encode_hash(info.best_block_hash));
     w.field("difficulty", info.difficulty);
-    if (info.shv_root) {
-        w.field("shvroot", encode_hash(*info.shv_root));
-    }
     if (info.progress) {
         w.field("ticks", info.progress->ticks);
         w.field("target_time", info.progress->target_time);
@@ -460,6 +457,9 @@ std::string render_block_verbose(domain::chain::block const& block, block_locati
     if (location.next_block_hash) {
         w.field("nextblockhash", encode_hash(*location.next_block_hash));
     }
+    if (location.shv_root) {
+        w.field("shvroot", encode_hash(*location.shv_root));
+    }
     w.end_object();
     return w.str();
 }
@@ -644,13 +644,16 @@ std::string render_block_header(domain::chain::header const& header,
 }
 
 std::string render_shv(domain::chain::header const& header,
-    hash_list const& proof, hash_digest const& target, bool to_root) {
+    hash_list const& proof, uint64_t block_height, hash_digest const& target,
+    hash_digest const& commitment_hash, bool to_root) {
     writer w;
     w.begin_object();
     w.key("branch");
     write_hash_array(w, proof);
     w.field("header", header_to_hex(header));
+    w.field("blockheight", block_height);
     w.field(to_root ? "root" : "peak", encode_hash(target));
+    w.field("commitmenthash", encode_hash(commitment_hash));
     w.end_object();
     return w.str();
 }

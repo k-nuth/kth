@@ -662,19 +662,20 @@ bool block_chain::start(uint32_t disk_magic) {
     spdlog::debug("[blockchain] UTXO-Z reference mode: block_store and header_index wired for find resolution");
 #endif
 
+    mmr_index_.reset();
     if (settings_.mmr_index) {
         // Headers may be far ahead of the UTXO set. The reconciled connected
         // tip is the only prefix this node can advertise as its chain. The
         // index is optional: if it cannot be built, SHV is off and the node
         // runs without it.
         try {
-            mmr_index_ = std::make_unique<chain_mmr>(header_index_);
-            if ( ! detail::update_mmr(*mmr_index_, header_index_.find(chain_view()->tip_hash))) {
-                mmr_index_.reset();
+            auto built = std::make_unique<chain_mmr>(header_index_);
+            if (detail::update_mmr(*built, header_index_.find(chain_view()->tip_hash))) {
+                mmr_index_ = std::move(built);
+            } else {
                 spdlog::error("[blockchain] Could not build the connected-chain MMR index; SHV is off");
             }
         } catch (std::exception const& e) {
-            mmr_index_.reset();
             spdlog::error("[blockchain] Could not allocate the MMR index: {}; SHV is off", e.what());
         }
     }
@@ -730,7 +731,7 @@ bool block_chain::stopped() const {
 }
 
 bool block_chain::shv_enabled() const {
-    return settings_.mmr_index;
+    return mmr_index_ && mmr_index_->enabled();
 }
 
 std::optional<uint64_t> block_chain::shv_height(hash_digest const& hash) const {
@@ -753,7 +754,7 @@ std::optional<hash_digest> block_chain::shv_root(uint64_t height,
 shv_proof_expect block_chain::shv_proof(uint64_t height,
     uint64_t commitment_height, bool to_root) const {
     captured_lease const lease(capture_gate_);
-    if ( ! lease || ! mmr_index_ || stopped()) {
+    if ( ! lease || ! shv_enabled() || stopped()) {
         return std::unexpected(shv_miss::not_found);
     }
     return mmr_index_->proof(height, commitment_height, to_root);
@@ -762,10 +763,19 @@ shv_proof_expect block_chain::shv_proof(uint64_t height,
 shv_proof_expect block_chain::shv_proof(hash_digest const& hash,
     uint64_t commitment_height, bool to_root) const {
     captured_lease const lease(capture_gate_);
-    if ( ! lease || ! mmr_index_ || stopped()) {
+    if ( ! lease || ! shv_enabled() || stopped()) {
         return std::unexpected(shv_miss::not_found);
     }
     return mmr_index_->proof(hash, commitment_height, to_root);
+}
+
+std::optional<domain::message::shv> block_chain::shv_responses(
+    std::span<domain::message::shv_request const> requests) const {
+    captured_lease const lease(capture_gate_);
+    if ( ! lease || ! mmr_index_ || stopped()) {
+        return std::nullopt;
+    }
+    return mmr_index_->responses(requests);
 }
 
 // =============================================================================
@@ -2475,16 +2485,18 @@ code block_chain::publish_chain_view(size_t connected_tip_height) {
     }
 
     // The MMR index is optional. A failure to move it turns SHV off, logged,
-    // and never stops the chain from publishing the tip it has connected.
-    if (mmr_index_) {
+    // and never stops the chain from publishing the tip it has connected. The
+    // unique_ptr stays alive until stop/destruction so concurrent readers
+    // holding a capture lease never race on its lifetime.
+    if (mmr_index_ && mmr_index_->enabled()) {
         try {
             if ( ! detail::update_mmr(*mmr_index_, header_index_.find(tip_hash))) {
-                mmr_index_.reset();
+                mmr_index_->disable();
                 spdlog::error("[blockchain] Could not move the MMR index to height {}; SHV is off",
                     connected_tip_height);
             }
         } catch (std::exception const& e) {
-            mmr_index_.reset();
+            mmr_index_->disable();
             spdlog::error("[blockchain] Could not move the MMR index to height {}: {}; SHV is off",
                 connected_tip_height, e.what());
         }

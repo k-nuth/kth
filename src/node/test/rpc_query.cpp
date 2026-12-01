@@ -197,35 +197,42 @@ TEST_CASE("render_block_header serializes the verbose header fields", "[rpc quer
 }
 
 TEST_CASE("SHV RPC results preserve wire headers and display hash order", "[rpc query][shv]") {
-    auto const header = domain::chain::block::genesis_regtest().header();
+    auto const genesis = domain::chain::block::genesis_regtest();
+    auto const& header = genesis.header();
     auto const root = domain::chain::hash(header);
     hash_digest sibling{};
     sibling.front() = 0x12;
     sibling.back() = 0xab;
+    hash_digest commitment_hash{};
+    commitment_hash.front() = 0x34;
+    commitment_hash.back() = 0xcd;
     auto const branch = render_hash_list({sibling});
     auto const base = std::string(R"({"branch":)") + branch + R"(,"header":")"
-        + header_to_hex(header);
-    REQUIRE(render_shv(header, {sibling}, root, true) ==
-        base + R"(","root":")" + encode_hash(root) + R"("})");
-    REQUIRE(render_shv(header, {sibling}, root, false) ==
-        base + R"(","peak":")" + encode_hash(root) + R"("})");
+        + header_to_hex(header) + R"(","blockheight":7)";
+    auto const tail = R"(,"commitmenthash":")" + encode_hash(commitment_hash) + R"("})";
+    REQUIRE(render_shv(header, {sibling}, 7, root, commitment_hash, true) ==
+        base + R"(,"root":")" + encode_hash(root) + '"' + tail);
+    REQUIRE(render_shv(header, {sibling}, 7, root, commitment_hash, false) ==
+        base + R"(,"peak":")" + encode_hash(root) + '"' + tail);
     REQUIRE(branch == std::string("[\"ab") + std::string(60, '0') + "12\"]");
 
     auto const shv_field = std::string(R"(,"shvroot":")") + encode_hash(root) + '"';
-    REQUIRE(render_blockchain_info({
-                .chain = "regtest",
-                .blocks = 2u,
-                .headers = 2u,
-                .best_block_hash = root,
-                .difficulty = 1.0,
-                .median_time = 0u,
-                .chain_work = std::nullopt,
-                .size_on_disk = 0u,
-                .initial_block_download = false,
-                .shv_root = root}) ==
-        std::string(R"({"chain":"regtest","blocks":2,"headers":2,"bestblockhash":")")
-            + encode_hash(root) + R"(","difficulty":1.0)" + shv_field +
-            R"(,"mediantime":0,"verificationprogress":1.0,"initialblockdownload":false,"size_on_disk":0,"warnings":""})");
+    block_location loc{
+        .height = 0,
+        .confirmations = 1,
+        .median_time = header.timestamp(),
+        .chain_work = std::nullopt,
+        .next_block_hash = std::nullopt,
+    };
+    auto expected_block = render_block_verbose(genesis, loc, false,
+        domain::config::network::regtest, domain::machine::script_flags::no_rules);
+    REQUIRE(expected_block.find("shvroot") == std::string::npos);
+    expected_block.pop_back();
+    loc.shv_root = root;
+    REQUIRE(render_block_verbose(genesis, loc, false,
+        domain::config::network::regtest, domain::machine::script_flags::no_rules) ==
+        expected_block + shv_field + "}");
+
     auto expected_header = render_block_header(header, 0, root, /*confirmations*/ 1);
     expected_header.pop_back();
     REQUIRE(render_block_header(header, 0, root, /*confirmations*/ 1, std::nullopt, std::nullopt, root) ==

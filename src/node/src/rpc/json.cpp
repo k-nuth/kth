@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include <kth/infrastructure/formats/base_16.hpp>
+
 namespace kth::node::rpc {
 
 namespace {
@@ -25,7 +27,7 @@ bool copy_raw(simdjson::ondemand::value value, std::string& out) {
 }
 
 template <typename T, typename Read>
-std::optional<T> scalar_param(std::string_view params_json, std::size_t index, Read read) {
+std::optional<T> scalar_param(std::string_view params_json, size_t index, Read read) {
     simdjson::ondemand::parser parser;
     simdjson::padded_string padded(params_json);
     simdjson::ondemand::document doc;
@@ -36,7 +38,7 @@ std::optional<T> scalar_param(std::string_view params_json, std::size_t index, R
     if (doc.get_array().get(arr) != simdjson::SUCCESS) {
         return std::nullopt;
     }
-    std::size_t i = 0;
+    size_t i = 0;
     for (auto element : arr) {
         if (i++ == index) {
             simdjson::ondemand::value value;
@@ -51,7 +53,74 @@ std::optional<T> scalar_param(std::string_view params_json, std::size_t index, R
 
 } // namespace
 
-std::optional<std::string> params_string(std::string_view params_json, std::size_t index) {
+std::optional<size_t> params_array_size(std::string_view params_json) {
+    if (params_json.empty()) {
+        return std::nullopt;
+    }
+    simdjson::ondemand::parser parser;
+    simdjson::padded_string padded(params_json);
+    simdjson::ondemand::document doc;
+    simdjson::ondemand::array arr;
+    if (parser.iterate(padded).get(doc) != simdjson::SUCCESS ||
+        doc.get_array().get(arr) != simdjson::SUCCESS) {
+        return std::nullopt;
+    }
+    size_t count = 0;
+    for (auto element : arr) {
+        simdjson::ondemand::value value;
+        simdjson::ondemand::json_type type;
+        if (element.get(value) != simdjson::SUCCESS ||
+            value.type().get(type) != simdjson::SUCCESS) {
+            return std::nullopt;
+        }
+        switch (type) {
+            case simdjson::ondemand::json_type::null: {
+                bool is_null = false;
+                if (value.is_null().get(is_null) != simdjson::SUCCESS || ! is_null) {
+                    return std::nullopt;
+                }
+                break;
+            }
+            case simdjson::ondemand::json_type::boolean: {
+                bool flag = false;
+                if (value.get_bool().get(flag) != simdjson::SUCCESS) {
+                    return std::nullopt;
+                }
+                break;
+            }
+            case simdjson::ondemand::json_type::number: {
+                simdjson::ondemand::number num;
+                auto const err = value.get_number().get(num);
+                if (err != simdjson::SUCCESS && err != simdjson::BIGINT_ERROR) {
+                    return std::nullopt;
+                }
+                break;
+            }
+            case simdjson::ondemand::json_type::string: {
+                std::string_view text;
+                if (value.get_string().get(text) != simdjson::SUCCESS) {
+                    return std::nullopt;
+                }
+                break;
+            }
+            case simdjson::ondemand::json_type::array:
+            case simdjson::ondemand::json_type::object: {
+                std::string_view raw;
+                if (value.raw_json().get(raw) != simdjson::SUCCESS) {
+                    return std::nullopt;
+                }
+                break;
+            }
+        }
+        ++count;
+    }
+    if ( ! doc.at_end()) {
+        return std::nullopt;
+    }
+    return count;
+}
+
+std::optional<std::string> params_string(std::string_view params_json, size_t index) {
     return scalar_param<std::string>(params_json, index,
         [](simdjson::ondemand::value value) -> std::optional<std::string> {
             std::string_view text;
@@ -62,14 +131,77 @@ std::optional<std::string> params_string(std::string_view params_json, std::size
         });
 }
 
-std::optional<std::int32_t> params_int32(std::string_view params_json, std::size_t index) {
-    return scalar_param<std::int32_t>(params_json, index,
-        [](simdjson::ondemand::value value) -> std::optional<std::int32_t> {
-            std::int32_t number{};
+std::optional<int32_t> params_int32(std::string_view params_json, size_t index) {
+    return scalar_param<int32_t>(params_json, index,
+        [](simdjson::ondemand::value value) -> std::optional<int32_t> {
+            int32_t number{};
             if (value.get_int32().get(number) != simdjson::SUCCESS) {
                 return std::nullopt;
             }
             return number;
+        });
+}
+
+std::optional<shv_commitment_param> params_shv_commitment(
+    std::string_view params_json, size_t index) {
+    return scalar_param<shv_commitment_param>(params_json, index,
+        [](simdjson::ondemand::value value) -> std::optional<shv_commitment_param> {
+            simdjson::ondemand::json_type type;
+            if (value.type().get(type) != simdjson::SUCCESS ||
+                type != simdjson::ondemand::json_type::number) {
+                return std::nullopt;
+            }
+            simdjson::ondemand::number num;
+            if (value.get_number().get(num) != simdjson::SUCCESS) {
+                return std::nullopt;
+            }
+            if (num.is_uint64()) {
+                return shv_commitment_param{.negative = false, .height = num.get_uint64()};
+            }
+            if (num.is_int64()) {
+                auto const signed_val = num.get_int64();
+                if (signed_val < 0) {
+                    return shv_commitment_param{.negative = true, .height = 0};
+                }
+                return shv_commitment_param{.negative = false, .height = uint64_t(signed_val)};
+            }
+            return std::nullopt;
+        });
+}
+
+std::optional<shv_block_selector> params_shv_selector(
+    std::string_view params_json, size_t index) {
+    return scalar_param<shv_block_selector>(params_json, index,
+        [](simdjson::ondemand::value value) -> std::optional<shv_block_selector> {
+            simdjson::ondemand::json_type type;
+            if (value.type().get(type) != simdjson::SUCCESS) {
+                return std::nullopt;
+            }
+            if (type == simdjson::ondemand::json_type::number) {
+                simdjson::ondemand::number num;
+                if (value.get_number().get(num) != simdjson::SUCCESS) {
+                    return std::nullopt;
+                }
+                if (num.is_uint64()) {
+                    return shv_block_selector{.by_hash = false, .height = num.get_uint64()};
+                }
+                if (num.is_int64() && num.get_int64() >= 0) {
+                    return shv_block_selector{.by_hash = false, .height = uint64_t(num.get_int64())};
+                }
+                return std::nullopt;
+            }
+            if (type == simdjson::ondemand::json_type::string) {
+                std::string_view text;
+                if (value.get_string().get(text) != simdjson::SUCCESS) {
+                    return std::nullopt;
+                }
+                auto const decoded = decode_hash(text);
+                if ( ! decoded) {
+                    return std::nullopt;
+                }
+                return shv_block_selector{.by_hash = true, .height = 0, .hash = *decoded};
+            }
+            return std::nullopt;
         });
 }
 

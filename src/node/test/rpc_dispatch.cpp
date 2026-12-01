@@ -95,7 +95,7 @@ TEST_CASE("getblockheader dispatch honors verbose and rejects invalid types", "[
     }
 }
 
-TEST_CASE("getshv dispatch exposes proofs and preserves BCHN semantic errors", "[rpc dispatch][shv]") {
+TEST_CASE("getshv dispatch exposes proofs and preserves CHIP-2026-02 error precedence", "[rpc dispatch][shv]") {
     test::chain_fixture fixture("rpc_shv");
     fixture.settings().mmr_index = true;
     REQUIRE(fixture.created());
@@ -117,40 +117,57 @@ TEST_CASE("getshv dispatch exposes proofs and preserves BCHN semantic errors", "
 
     auto const genesis = domain::chain::block::genesis_regtest();
     auto const hash = encode_hash(genesis.hash());
+    auto hash_upper = hash;
+    for (size_t i = 0; i < hash_upper.size(); i += 2) {
+        if (hash_upper[i] >= 'a' && hash_upper[i] <= 'f') {
+            hash_upper[i] = char(hash_upper[i] - 'a' + 'A');
+        }
+    }
     for (auto const* type : {"root", "peak"}) {
-        auto const params = std::string("[\"") + type + "\",0,0]";
-        REQUIRE(request("getshv", params) == node::rpc::build_success("7",
-            node::rpc::render_shv(genesis.header(), {}, genesis.hash(), std::string_view(type) == "root")));
+        auto const expected = node::rpc::build_success("7", node::rpc::render_shv(
+            genesis.header(), {}, 0, genesis.hash(), genesis.hash(), std::string_view(type) == "root"));
+        REQUIRE(request("getshv", std::string("[\"") + type + "\",0,0]") == expected);
+        REQUIRE(request("getshv", std::string("[\"") + type + "\",0,\"" + hash_upper + "\"]") == expected);
     }
     auto const root_field = std::string(R"("shvroot":")") + hash + '"';
     REQUIRE(request("getblockheader", "[\"" + hash + "\"]").find(root_field) != std::string::npos);
-    REQUIRE(request("getblockchaininfo", "[]").find(root_field) != std::string::npos);
+    REQUIRE(request("getblock", "[\"" + hash + "\"]").find(root_field) != std::string::npos);
+    REQUIRE(request("getblock", "[\"" + hash + "\",2]").find(root_field) != std::string::npos);
+    REQUIRE(request("getblock", "[\"" + hash + "\",0]").find("shvroot") == std::string::npos);
     REQUIRE(request("getblockheader", "[\"" + hash + "\",false]").find("shvroot") == std::string::npos);
+    REQUIRE(request("getblockchaininfo", "[]").find("shvroot") == std::string::npos);
 
     auto expect_error = [&](std::string const& params, int code, char const* message) {
         CAPTURE(params);
         REQUIRE(request("getshv", params) == node::rpc::build_error("7", code, message));
     };
     for (auto const* params : {"[]", "[\"root\",0]", "[\"root\",0,0,0]", "{}"}) {
-        expect_error(params, -32602, "getshv requires [type, commitment_height, block_height]");
+        expect_error(params, -32602, "getshv requires [type, commitment_height, block_height_or_hash]");
     }
     for (auto const* type : {"0", "false", "null", "{}", "[]"}) {
         expect_error(std::string("[") + type + ",0,0]", -3, "type must be a string");
     }
-    for (auto const* height : {"2147483648", "18446744073709551616", "\"0\"", "0.5", "true", "null", "{}", "[]"}) {
+    for (auto const* height : {"18446744073709551616", "\"0\"", "0.5", "true", "null", "{}", "[]"}) {
         expect_error(std::string("[\"root\",") + height + ",0]", -3,
-            "commitment_height must be a 32-bit integer");
-        expect_error(std::string("[\"root\",0,") + height + ']', -3,
-            "block_height must be a 32-bit integer");
+            "commitment_height must be an integer");
     }
-    expect_error("[\"root\",-1,0]", -8, "commitment_height must be non-negative");
-    expect_error("[\"root\",0,-1]", -8, "block_height must be non-negative");
+    auto const unknown_hash = encode_hash(null_hash);
+    expect_error("[\"unknown\",-1,\"bad\"]", -8, "Unknown type");
+    expect_error("[\"\",999,-1]", -8, "Unknown type");
+    expect_error("[\"root\",-1,\"bad\"]", -8, "commitment_height must be non-negative");
+    expect_error("[\"peak\",-5,-1]", -8, "commitment_height must be non-negative");
+    for (auto const* sel : {"-1", "0.5", "18446744073709551616", "\"\"", "\"abcd\"", "true", "null", "{}", "[]"}) {
+        expect_error(std::string("[\"root\",999,") + sel + ']', -8, "Invalid block_height_or_hash");
+    }
+    expect_error("[\"root\",1,0]", -8, "commitment_height beyond chain tip");
+    expect_error("[\"peak\",1,5]", -8, "commitment_height beyond chain tip");
+    expect_error("[\"root\",1,\"" + unknown_hash + "\"]", -8, "commitment_height beyond chain tip");
     expect_error("[\"root\",0,1]", -8, "block_height cannot exceed commitment_height");
-    expect_error("[\"root\",1,1]", -8, "Block not found");
-    expect_error("[\"root\",1,0]", -8, "Failed to generate proof");
-    expect_error("[\"peak\",1,0]", -8, "Failed to generate proof");
-    expect_error("[\"unknown\",0,0]", -8, "Unknown type. Use: root, peak");
-    expect_error("[\"\",0,0]", -8, "Unknown type. Use: root, peak");
+    expect_error("[\"root\",0,99]", -8, "block_height cannot exceed commitment_height");
+    expect_error("[\"root\",0,\"" + unknown_hash + "\"]", -8, "Block not found");
+    REQUIRE(fixture.chain().begin_transition());
+    expect_error("[\"root\",0,0]", -32603, "chain state unavailable");
+    fixture.chain().end_transition();
 
     auto previous = genesis.hash();
     auto const base_time = uint32_t(zulu_time()) - 40 * test::block_spacing;
@@ -165,8 +182,20 @@ TEST_CASE("getshv dispatch exposes proofs and preserves BCHN semantic errors", "
     auto const ahead = request("getblockheader", "[\"" + encode_hash(blocks.back().hash()) + "\"]");
     REQUIRE(ahead.find(R"("result":{)") != std::string::npos);
     REQUIRE(ahead.find("shvroot") == std::string::npos);
-    REQUIRE(request("getblockchaininfo", "[]").find(root_field) != std::string::npos);
     test::connect_bodies(fixture, blocks, 1);
+
+    // Side-branch block at height 1: stored in header/block store, but not on
+    // the active chain, so shvroot is omitted and by-hash getshv returns -8.
+    auto const side = test::mine_block(genesis.hash(), 1, base_time + test::block_spacing + 1, 0, {}, 0);
+    REQUIRE(fixture.organizer().add_headers({side.header()}).headers_added == 1);
+    test::persist_headers(fixture, {side}, 1);
+    auto const side_hex = encode_hash(side.hash());
+    auto const side_header = request("getblockheader", "[\"" + side_hex + "\"]");
+    REQUIRE(side_header.find(R"("result":{)") != std::string::npos);
+    REQUIRE(side_header.find("shvroot") == std::string::npos);
+    expect_error("[\"root\",2,\"" + side_hex + "\"]", -8, "Block not found");
+    expect_error("[\"root\",1,\"" + encode_hash(blocks[1].hash()) + "\"]", -8,
+        "block_height cannot exceed commitment_height");
 
     domain::mmr_accumulator client;
     REQUIRE(client.extend(genesis.hash()));
@@ -174,23 +203,30 @@ TEST_CASE("getshv dispatch exposes proofs and preserves BCHN semantic errors", "
         REQUIRE(client.extend(block.hash()));
     }
     for (uint64_t height = 0; height <= 2; ++height) {
+        auto const block_hash = height == 0 ? genesis.hash() : blocks[height - 1].hash();
         for (bool to_root : {false, true}) {
             auto const proof = fixture.chain().shv_proof(height, 2, to_root);
             REQUIRE(proof);
-            auto const params = std::string("[\"") + (to_root ? "root" : "peak")
+            auto const expected = node::rpc::build_success("7", node::rpc::render_shv(
+                proof->header, proof->proof, height, proof->target, blocks.back().hash(), to_root));
+            auto const by_height = std::string("[\"") + (to_root ? "root" : "peak")
                 + "\",2," + std::to_string(height) + ']';
-            REQUIRE(request("getshv", params) == node::rpc::build_success("7",
-                node::rpc::render_shv(proof->header, proof->proof, proof->target, to_root)));
+            auto const by_hash = std::string("[\"") + (to_root ? "root" : "peak")
+                + "\",2,\"" + encode_hash(block_hash) + "\"]";
+            REQUIRE(request("getshv", by_height) == expected);
+            REQUIRE(request("getshv", by_hash) == expected);
             auto const leaf = domain::chain::hash(proof->header);
             REQUIRE((to_root ? client.verify_proof_to_root(height, leaf, proof->proof)
                 : client.verify_proof_to_peak(height, leaf, proof->proof)));
         }
     }
-    REQUIRE(request("getblockchaininfo", "[]").find(
-        std::string(R"("shvroot":")") + encode_hash(client.root()) + '"') != std::string::npos);
+    auto const tip_root_field = std::string(R"("shvroot":")") + encode_hash(client.root()) + '"';
+    REQUIRE(request("getblockheader", "[\"" + encode_hash(blocks.back().hash()) + "\"]").find(tip_root_field) != std::string::npos);
+    REQUIRE(request("getblock", "[\"" + encode_hash(blocks.back().hash()) + "\"]").find(tip_root_field) != std::string::npos);
+    REQUIRE(request("getblockchaininfo", "[]").find("shvroot") == std::string::npos);
 }
 
-TEST_CASE("getshv requires an enabled index and blockchaininfo omits its root", "[rpc dispatch][shv]") {
+TEST_CASE("getshv requires an enabled index and verbose responses omit shvroot when off", "[rpc dispatch][shv]") {
     test::chain_fixture fixture("rpc_shv_disabled");
     REQUIRE(fixture.created());
     REQUIRE(fixture.start());
@@ -206,7 +242,13 @@ TEST_CASE("getshv requires an enabled index and blockchaininfo omits its root", 
         return result.get();
     };
     REQUIRE(request(R"({"method":"getshv","params":["root",0,0],"id":7})") ==
-        node::rpc::build_error("7", -1, "MMR index is not enabled. Start with --node.mmr_index=true"));
+        node::rpc::build_error("7", -1, "MMR index is not enabled"));
+    REQUIRE(request(R"({"method":"getshv","params":["bad",-1,"bad"],"id":7})") ==
+        node::rpc::build_error("7", -1, "MMR index is not enabled"));
+    auto const genesis_hex = encode_hash(domain::chain::block::genesis_regtest().hash());
+    auto const block = request(R"({"method":"getblock","params":[")" + genesis_hex + R"("],"id":7})");
+    REQUIRE(block.find(R"("result":{)") != std::string::npos);
+    REQUIRE(block.find("shvroot") == std::string::npos);
     auto const info = request(R"({"method":"getblockchaininfo","params":[],"id":7})");
     REQUIRE(info.find(R"("result":{)") != std::string::npos);
     REQUIRE(info.find("shvroot") == std::string::npos);

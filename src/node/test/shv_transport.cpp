@@ -196,8 +196,8 @@ TEST_CASE("SHV framed peer requests survive split reads and get one entry each",
                 ::asio::as_tuple(::asio::use_awaitable));
             REQUIRE( ! connect_ec);
             auto const reserved = request_at(1, 2, 4);
-            // Block 3 is beyond the connected tip, and so is its commitment:
-            // the missing block is what the entry reports.
+            // Commitment 3 is beyond the connected tip (2), so status 3
+            // precedes block-level checks.
             auto const missing = request_at(3, 3, 0);
             domain::message::get_shv const request{{request_at(1, 2, 1), reserved, missing,
                 request_at(1, 2, 0)}};
@@ -210,7 +210,7 @@ TEST_CASE("SHV framed peer requests survive split reads and get one entry each",
                 REQUIRE(response);
                 REQUIRE(response->responses.size() == 4);
                 REQUIRE(response->responses[1].status == domain::message::shv_status_reserved_type);
-                REQUIRE(response->responses[2].status == domain::message::shv_status_not_found);
+                REQUIRE(response->responses[2].status == domain::message::shv_status_commitment_above_tip);
                 domain::mmr_accumulator accumulator;
                 REQUIRE(accumulator.extend(genesis.hash()));
                 for (auto const& block : blocks) {
@@ -221,6 +221,7 @@ TEST_CASE("SHV framed peer requests survive split reads and get one entry each",
                 REQUIRE(root.type == 1);
                 REQUIRE(root.block_height == 1);
                 REQUIRE(root.commitment_height == 2);
+                REQUIRE(root.commitment_hash == blocks.back().hash());
                 REQUIRE(domain::chain::hash(root.header) == blocks[0].hash());
                 REQUIRE(root.target == accumulator.root());
                 REQUIRE(accumulator.verify_proof_to_root(1, blocks[0].hash(), root.proof));
@@ -228,6 +229,7 @@ TEST_CASE("SHV framed peer requests survive split reads and get one entry each",
                 REQUIRE(peak.status == domain::message::shv_status_found);
                 REQUIRE(peak.type == 0);
                 REQUIRE(peak.block_height == 1);
+                REQUIRE(peak.commitment_hash == blocks.back().hash());
                 REQUIRE(accumulator.verify_proof_to_peak(1, blocks[0].hash(), peak.proof));
                 REQUIRE(peak.target == domain::mmr_node_hash(genesis.hash(), blocks[0].hash()));
 
@@ -238,11 +240,21 @@ TEST_CASE("SHV framed peer requests survive split reads and get one entry each",
                 co_await write_fragmented(client, frame, io);
                 auto const refused = co_await read_frame(client, settings.identifier);
                 REQUIRE(refused.heading.command() == "shv");
-                // Each refusal is its status byte alone.
-                REQUIRE(refused.payload == data_chunk{5, 4, 1, 3, 2, 1});
                 auto const parsed = from_data_chunk<domain::message::shv>(refused.payload, wire_version);
                 REQUIRE(parsed);
                 REQUIRE(parsed->responses.size() == 5);
+                for (size_t i = 0; i < parsed->responses.size(); ++i) {
+                    CHECK(parsed->responses[i].type == invalid.requests[i].type);
+                    CHECK(parsed->responses[i].commitment_height == invalid.requests[i].commitment_height);
+                }
+                CHECK(parsed->responses[0].status == domain::message::shv_status_reserved_type);
+                CHECK(parsed->responses[1].status == domain::message::shv_status_commitment_above_tip);
+                CHECK(parsed->responses[2].status == domain::message::shv_status_commitment_above_tip);
+                CHECK(parsed->responses[3].status == domain::message::shv_status_above_commitment);
+                CHECK(parsed->responses[3].block_height == 3);
+                CHECK(parsed->responses[3].commitment_hash == blocks.back().hash());
+                CHECK(parsed->responses[4].status == domain::message::shv_status_not_found);
+                CHECK(parsed->responses[4].commitment_hash == blocks.back().hash());
             }
 
             // Split a noncanonical CompactSize after its width marker. It

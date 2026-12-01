@@ -70,6 +70,10 @@ TEST_CASE("getshv serves connected headers that a light client verifies", "[shv]
     REQUIRE(before.action == node::detail::shv_action::reply);
     REQUIRE(before.message.responses.size() == 1);
     REQUIRE(before.message.responses[0].status == domain::message::shv_status_commitment_above_tip);
+    REQUIRE(chain.begin_transition());
+    auto const during_transition = node::detail::process_get_shv(chain, ahead, wire_version);
+    CHECK(during_transition.action == node::detail::shv_action::ignored);
+    chain.end_transition();
     connect_bodies(fixture, blocks, 1);
 
     domain::mmr_accumulator client;
@@ -99,6 +103,7 @@ TEST_CASE("getshv serves connected headers that a light client verifies", "[shv]
         REQUIRE(proof.status == domain::message::shv_status_found);
         REQUIRE(proof.type == request.requests[i].type);
         REQUIRE(proof.commitment_height == 5);
+        REQUIRE(proof.commitment_hash == blocks.back().hash());
         auto const expected_height = i == 12 ? 2 : i / 2;
         REQUIRE(proof.block_height == expected_height);
         auto const expected = expected_height == 0 ? genesis.hash() : blocks[expected_height - 1].hash();
@@ -119,14 +124,15 @@ TEST_CASE("getshv serves connected headers that a light client verifies", "[shv]
         }
     }
 
-    // Every request gets one entry, in order, with the reason when there is
-    // no proof. A height the chain lacks is not found even when the
-    // commitment is above the tip as well.
+    // Every request gets one entry, in order, with CHIP-2026-02 v1.1.0 status
+    // precedence: reserved type (4) -> commitment above tip (3) -> by-height
+    // above commitment (2) -> by-hash not found (1) -> by-hash above
+    // commitment (2) -> found (0).
     using namespace domain::message;
     get_shv mixed{{request_at(0, 5), request_at(0, 5, 4), request_at(0, 6),
         request_at(6, 5), request_at(5, 4), {shv_by_hash, 5, null_hash}, request_at(7, 8),
         request_at(5, 5, 1), {shv_by_hash, 1, blocks[2].hash()},
-        {shv_by_hash | 0x80, 5, blocks[0].hash()}}};
+        {shv_by_hash | 0x80, 8, null_hash}, {shv_by_hash, 8, null_hash}}};
     auto const answered = node::detail::process_get_shv(chain, payload_of(mixed), wire_version);
     REQUIRE(answered.action == node::detail::shv_action::reply);
     auto const answer_bytes = payload_of(answered.message);
@@ -134,16 +140,28 @@ TEST_CASE("getshv serves connected headers that a light client verifies", "[shv]
     auto const answer = shv::from_data(answer_reader, wire_version);
     REQUIRE(answer);
     std::vector<uint8_t> statuses;
-    for (auto const& entry : answer->responses) {
+    for (size_t i = 0; i < answer->responses.size(); ++i) {
+        auto const& entry = answer->responses[i];
+        CHECK(entry.type == mixed.requests[i].type);
+        CHECK(entry.commitment_height == mixed.requests[i].commitment_height);
         statuses.push_back(entry.status);
     }
     REQUIRE(statuses == std::vector<uint8_t>{shv_status_found, shv_status_reserved_type,
         shv_status_commitment_above_tip, shv_status_above_commitment, shv_status_above_commitment,
-        shv_status_not_found, shv_status_not_found, shv_status_found, shv_status_above_commitment,
-        shv_status_reserved_type});
+        shv_status_not_found, shv_status_commitment_above_tip, shv_status_found,
+        shv_status_above_commitment, shv_status_reserved_type, shv_status_commitment_above_tip});
     CHECK(answer->responses[0].block_height == 0);
+    CHECK(answer->responses[0].commitment_hash == blocks.back().hash());
+    CHECK(answer->responses[3].block_height == 6);
+    CHECK(answer->responses[3].commitment_hash == blocks.back().hash());
+    CHECK(answer->responses[4].block_height == 5);
+    CHECK(answer->responses[4].commitment_hash == blocks[3].hash());
+    CHECK(answer->responses[5].commitment_hash == blocks.back().hash());
     CHECK(answer->responses[7].block_height == 5);
     CHECK(answer->responses[7].type == shv_proof_to_root);
+    CHECK(answer->responses[7].commitment_hash == blocks.back().hash());
+    CHECK(answer->responses[8].block_height == 3);
+    CHECK(answer->responses[8].commitment_hash == blocks[0].hash());
 }
 
 TEST_CASE("getshv enforces batch and payload boundaries", "[shv][p2p]") {
@@ -155,12 +173,22 @@ TEST_CASE("getshv enforces batch and payload boundaries", "[shv][p2p]") {
     using node::detail::process_get_shv;
     using node::detail::shv_action;
 
-    // An oversized batch is answered with one shv with no entries.
-    for (auto const& bytes : std::vector<data_chunk>{{101}, {0xfe, 0xff, 0xff, 0xff, 0x7f}}) {
-        auto const result = process_get_shv(chain, bytes, wire_version);
-        REQUIRE(result.action == shv_action::oversized);
-        REQUIRE(result.message.responses.empty());
-        REQUIRE(payload_of(result.message) == data_chunk{0});
+    // A validly framed batch above 100 entries receives one empty shv; a
+    // truncated or trailing payload with count > 100 is malformed and ignored.
+    domain::message::get_shv over;
+    over.requests.assign(domain::message::max_shv_requests + 1, request_at(0, 0, 1));
+    auto const over_bytes = payload_of(over);
+    auto const result = process_get_shv(chain, over_bytes, wire_version);
+    REQUIRE(result.action == shv_action::oversized);
+    REQUIRE(result.message.responses.empty());
+    REQUIRE(payload_of(result.message) == data_chunk{0});
+    REQUIRE(process_get_shv(chain, byte_span(over_bytes).first(over_bytes.size() - 1),
+        wire_version).action == shv_action::malformed);
+    auto over_trailing = over_bytes;
+    over_trailing.push_back(0);
+    REQUIRE(process_get_shv(chain, over_trailing, wire_version).action == shv_action::malformed);
+    for (auto const& truncated : std::vector<data_chunk>{{101}, {0xfe, 0xff, 0xff, 0xff, 0x7f}}) {
+        REQUIRE(process_get_shv(chain, truncated, wire_version).action == shv_action::malformed);
     }
     domain::message::get_shv maximum;
     maximum.requests.assign(domain::message::max_shv_requests, request_at(0, 0, 1));
@@ -229,7 +257,11 @@ TEST_CASE("getshv handler penalizes oversized batches without waiting on the pee
         // disconnects without replying.
         network::peer_session peer(::asio::ip::tcp::socket(io), settings);
         auto const handler = node::detail::make_get_shv_handler(fixture.chain(), p2p);
-        network::raw_message const raw{domain::message::heading(0, "getshv", 1, 0), {101}};
+        domain::message::get_shv over;
+        over.requests.assign(domain::message::max_shv_requests + 1, request_at(0, 0, 1));
+        auto const over_payload = payload_of(over);
+        network::raw_message const raw{domain::message::heading(
+            0, "getshv", uint32_t(over_payload.size()), 0), over_payload};
         for (int attempt = 1; attempt <= 5; ++attempt) {
             io.restart();
             auto result = ::asio::co_spawn(io, handler(peer, raw), ::asio::use_future);

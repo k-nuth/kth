@@ -31,7 +31,7 @@ mountain containing_mountain(uint64_t index, uint64_t leaves) {
     uint64_t start = 0;
     size_t peak_index = 0;
     while (true) {
-        auto const height = static_cast<unsigned>(std::bit_width(leaves) - 1);
+        auto const height = unsigned(std::bit_width(leaves) - 1);
         auto const size = uint64_t{1} << height;
         if (index - start < size) {
             return {start, height, peak_index};
@@ -50,7 +50,7 @@ hash_digest mmr_node_hash(hash_digest const& left, hash_digest const& right) {
 
 void mmr::append(hash_digest const& leaf, hash_digest const& previous_leaf) {
     KTH_ASSERT(leaf_count_ < std::numeric_limits<uint64_t>::max());
-    auto const merges = static_cast<unsigned>(std::countr_one(leaf_count_));
+    auto const merges = unsigned(std::countr_one(leaf_count_));
 
     // Compute before inserting so allocation failure leaves the old state intact.
     std::array<hash_digest, 64> added;
@@ -71,7 +71,7 @@ bool mmr::remove(uint64_t count) noexcept {
         return false;
     }
     leaf_count_ -= count;
-    nodes_.resize(static_cast<size_t>(internal_node_count(leaf_count_)));
+    nodes_.resize(size_t(internal_node_count(leaf_count_)));
     return true;
 }
 
@@ -138,12 +138,12 @@ std::optional<hash_list> mmr::proof_to_root(uint64_t index, uint64_t leaf_count,
     auto const values = *peaks(leaf_count, last_leaf);
     auto hash = values.back();
     auto remaining = leaf_count;
-    auto height = static_cast<unsigned>(std::countr_zero(remaining));
+    auto height = unsigned(std::countr_zero(remaining));
     bool on_path = mountain.peak_index == values.size() - 1;
 
     for (size_t i = values.size() - 1; i > 0; --i) {
         remaining &= remaining - 1;
-        auto const next_height = static_cast<unsigned>(std::countr_zero(remaining));
+        auto const next_height = unsigned(std::countr_zero(remaining));
         while (height < next_height) {
             if (on_path) {
                 proof->push_back(hash);

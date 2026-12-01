@@ -75,6 +75,9 @@ TEST_CASE("chain MMR historical roots and proofs verify against the connected he
             REQUIRE(root);
             REQUIRE(peak);
             REQUIRE(root->block_height == height);
+            REQUIRE(peak->block_height == height);
+            REQUIRE(root->commitment_hash == leaf);
+            REQUIRE(peak->commitment_hash == leaf);
             REQUIRE(domain::chain::hash(root->header) == hash);
             REQUIRE(root->target == client.root());
             REQUIRE(client.verify_proof_to_root(height, hash, root->proof));
@@ -165,25 +168,58 @@ TEST_CASE("chain MMR refuses invalid heights, unknown hashes and unrelated roots
     chain_mmr index(headers);
     REQUIRE(index.leaf_count() == 0);
     REQUIRE_FALSE(index.root(0));
-    REQUIRE(index.proof(0, 0, true).error() == shv_miss::not_found);
+    REQUIRE(index.proof(0, 0, true).error() == shv_miss::commitment_above_tip);
+    REQUIRE(index.proof(null_hash, 0, true).error() == shv_miss::commitment_above_tip);
     REQUIRE_FALSE(index.set_tip(header_index::null_index));
     REQUIRE_FALSE(index.set_tip(19));
     REQUIRE(index.set_tip(chain.back()));
     auto const root = index.root(2);
-    // Each miss names its reason, in the order the shv statuses take: above
-    // the commitment, then a block the chain lacks, then a commitment above
-    // the tip.
+    // Precedence matches CHIP-2026-02 v1.1.0: commitment above tip (status 3)
+    // precedes not found (status 1) and block above commitment (status 2).
+    // By-height requests never report not_found.
     REQUIRE(index.proof(2, 1, false).error() == shv_miss::above_commitment);
-    REQUIRE(index.proof(4, 3, true).error() == shv_miss::above_commitment);
+    REQUIRE(index.proof(4, 2, true).error() == shv_miss::above_commitment);
+    REQUIRE(index.proof(4, 3, true).error() == shv_miss::commitment_above_tip);
     REQUIRE(index.proof(0, 3, true).error() == shv_miss::commitment_above_tip);
     REQUIRE(index.proof(0, std::numeric_limits<uint64_t>::max(), true).error()
         == shv_miss::commitment_above_tip);
-    REQUIRE(index.proof(3, 3, true).error() == shv_miss::not_found);
+    REQUIRE(index.proof(3, 3, true).error() == shv_miss::commitment_above_tip);
+    REQUIRE(index.proof(null_hash, 3, true).error() == shv_miss::commitment_above_tip);
     REQUIRE_FALSE(index.root(std::numeric_limits<uint64_t>::max()));
     REQUIRE_FALSE(index.height(null_hash));
     REQUIRE(index.proof(null_hash, 2, true).error() == shv_miss::not_found);
     REQUIRE(index.proof(headers.get_hash(chain[2]), 1, true).error() == shv_miss::above_commitment);
     REQUIRE_FALSE(index.root(2, null_hash));
+
+    using namespace domain::message;
+    hash_digest height_four{};
+    height_four[0] = 4;
+    std::vector<shv_request> const batch{
+        {0x04, 9, height_four},
+        {0x00, 3, height_four},
+        {shv_by_hash, 3, null_hash},
+        {0x00, 2, height_four},
+        {shv_by_hash, 1, null_hash},
+        {shv_by_hash, 1, headers.get_hash(chain[2])},
+        {shv_proof_to_root, 2, null_hash},
+    };
+    auto const answered = index.responses(batch);
+    REQUIRE(answered);
+    REQUIRE(answered->responses.size() == batch.size());
+    CHECK(answered->responses[0].status == shv_status_reserved_type);
+    CHECK(answered->responses[1].status == shv_status_commitment_above_tip);
+    CHECK(answered->responses[2].status == shv_status_commitment_above_tip);
+    CHECK(answered->responses[3].status == shv_status_above_commitment);
+    CHECK(answered->responses[3].block_height == 4);
+    CHECK(answered->responses[3].commitment_hash == headers.get_hash(chain[2]));
+    CHECK(answered->responses[4].status == shv_status_not_found);
+    CHECK(answered->responses[4].commitment_hash == headers.get_hash(chain[1]));
+    CHECK(answered->responses[5].status == shv_status_above_commitment);
+    CHECK(answered->responses[5].block_height == 2);
+    CHECK(answered->responses[5].commitment_hash == headers.get_hash(chain[1]));
+    CHECK(answered->responses[6].status == shv_status_found);
+    CHECK(answered->responses[6].block_height == 0);
+    CHECK(answered->responses[6].commitment_hash == headers.get_hash(chain[2]));
     auto const unrelated = add_header(headers, null_hash, 100);
     REQUIRE_FALSE(index.set_tip(unrelated));
     REQUIRE(index.root(2) == root);
@@ -238,8 +274,10 @@ TEST_CASE("MMR update failures turn SHV off without stopping the chain", "[shv][
             REQUIRE(fixture.created());
             mmr_fault_scope const failing(fault);
             REQUIRE(fixture.start());
+            REQUIRE_FALSE(fixture.chain().shv_enabled());
             REQUIRE_FALSE(fixture.chain().shv_root(0));
             REQUIRE_FALSE(fixture.chain().shv_proof(0, 0, true));
+            REQUIRE_FALSE(fixture.chain().shv_responses({}));
         }
         {
             test::chain_fixture fixture("shv_update_failure");
@@ -253,8 +291,10 @@ TEST_CASE("MMR update failures turn SHV off without stopping the chain", "[shv][
             REQUIRE(chain.publish_chain_view(0) == error::success);
             REQUIRE(chain.chain_view() != previous);
             chain.end_transition();
+            REQUIRE_FALSE(chain.shv_enabled());
             REQUIRE_FALSE(chain.shv_root(0));
             REQUIRE_FALSE(chain.shv_proof(0, 0, true));
+            REQUIRE_FALSE(chain.shv_responses({}));
         }
     }
 }

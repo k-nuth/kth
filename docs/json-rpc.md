@@ -113,7 +113,7 @@ Each row maps a JSON-RPC method to its C-API function and the underlying C++
 | `getnetworkhashps` | `kth_chain_sync_block_header_by_height` | `chain_view()` + `headers()` (chain work, timestamps) |
 | `getchaintips` | — (the C-API does not expose the header index) | `chain_view()` + `headers()` |
 | `getnetworkinfo` | `kth_network_settings` + `kth_blockchain_settings.byte_fee_satoshis` | `p2p_node::network_settings()` + `connection_count()` + `stopped()` |
-| `getshv` | Not exposed in the C-API | `shv_proof(block_height, commitment_height, to_root)` |
+| `getshv` | Not exposed in the C-API | `shv_responses(requests)` |
 | `uptime` | — (it describes this server's process) | — (`full_node`'s start, on the steady clock) |
 | `getrawtransaction` | `kth_chain_sync_transaction` (+ `kth_chain_sync_block_by_hash`) | `fetch_transaction(hash)` (mempool), or `fetch_block(blockhash)` |
 | `getblock` | `kth_chain_sync_block_by_hash` | `fetch_block(hash)` (flat-file block store) |
@@ -148,16 +148,20 @@ Enable the connected-chain MMR index with `--node.mmr_index=true` (default false
 or `node.mmr_index = true` in the configuration file. RPC support and the RPC
 server must also be enabled as described above.
 
-`getshv ["root", commitment_height, block_height]` returns an inclusion proof
-against the Bitcoin Merkle root at `commitment_height`. Use `"peak"` to request
-a proof against the containing MMR peak instead. Both heights are JSON integers
-from zero through 2147483647; block height cannot exceed commitment height.
-The commitment includes genesis and all connected blocks through that height.
+`getshv ["root", commitment_height, block_height_or_hash]` returns an inclusion
+proof against the Bitcoin Merkle root at `commitment_height`. Use `"peak"` to
+request a proof against the containing MMR peak instead. `commitment_height` is
+a non-negative JSON integer, and `block_height_or_hash` is either a
+non-negative JSON integer height or a 64-character hexadecimal block hash
+(case-insensitive) resolved against the active connected chain. The commitment
+includes genesis and all connected blocks through `commitment_height`.
 
-The result has exactly three fields: `branch` (sibling hashes from leaf upward),
-`header` (the 80-byte header encoded as hex), and `root` or `peak` (the target
-hash). Hashes use Bitcoin display order. At genesis the branch is empty and
-the target is the genesis block hash.
+The result has five fields: `branch` (sibling hashes from leaf upward),
+`header` (the 80-byte header encoded as hex), `blockheight` (the proven block's
+height, echoed or resolved), `root` or `peak` (the target hash), and
+`commitmenthash` (the active-chain block hash at `commitment_height`). Hashes
+use Bitcoin display order. At genesis the branch is empty and the target and
+commitment hash equal the genesis block hash.
 
 For example, `getshv ["root", 1000, 500]` proves block 500 against the root
 covering blocks 0 through 1000. The client hashes the returned header and
@@ -165,16 +169,18 @@ verifies the branch against its trusted commitment; the server's returned
 target alone is not a trust anchor. See [SHV](shv.md) for the client accumulator
 and P2P messages.
 
-With the index enabled, `getblockchaininfo` includes `shvroot` at its connected
-tip, and verbose `getblockheader` includes `shvroot` for a header in the indexed
-connected chain. The field is omitted when no matching indexed root is
-available, including headers ahead of the connected tip. Raw header responses
-remain 80 bytes.
+With the index enabled, verbose `getblock` and verbose `getblockheader` include
+`shvroot` for blocks on the active connected chain. The field is omitted when
+the index is disabled or when a block is on a side branch or ahead of the
+connected tip. Non-verbose hex responses remain unchanged.
 
-`getshv` returns `-1` when the index is disabled, `-8` for an unknown proof type,
-invalid heights, a block outside the connected chain, or a commitment beyond
-the connected tip. Arguments of the wrong JSON type or outside the signed
-32-bit integer range return `-3`. Malformed argument lists return `-32602`.
+`getshv` validates arguments and state in CHIP-2026-02 precedence order:
+`-32602` when the parameter array does not have three elements; `-1` (`MMR index
+is not enabled`) when the index is off; `-3` when `type` is not a string or
+`commitment_height` is not an integer; and `-8` for `Unknown type`,
+`commitment_height must be non-negative`, `Invalid block_height_or_hash`,
+`commitment_height beyond chain tip`, `block_height cannot exceed
+commitment_height`, or `Block not found` (by-hash requests only).
 
 _More methods land per phase: mining, mempool
 (`getrawmempool`, `getmempoolentry`, ...), and blockchain/raw-tx (`getblock`,
