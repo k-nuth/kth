@@ -565,10 +565,11 @@ code validate_block_batch(
         uint64_t coinbase_value = 0;
         auto const& ticks = block_schedule[i];
 
-        // Test networks enforce the shape after H_a; mainnet uses the fixed
-        // collision heights and the exact-TXID exception from the CHIP.
-        if ((network == domain::config::network::mainnet || block_governed[i] != 0)
-            && blocks[i]->has_forbidden_coinbase_shape(network, height)) {
+        // Both mainnet and test networks gate collision protection on H_a:
+        // mainnet's fixed heights (1,983,702 and 3,708,179) are lower bounds
+        // and never apply at or below H_a.
+        if (block_governed[i] != 0
+            && blocks[i]->has_forbidden_coinbase_shape(network, ticks, height)) {
             return refuse(i, error::coinbase_shape);
         }
 
