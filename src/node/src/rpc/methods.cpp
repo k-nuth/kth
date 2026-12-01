@@ -574,6 +574,25 @@ get_best_block_hash(method_context& ctx, request const& /*req*/) {
     co_return w.str();
 }
 
+// The hash of the connected block at `height`, which is at most the connected
+// tip height of `view`. The header store runs ahead of the connected chain
+// while blocks download, and is rewritten from the fork point before a
+// reorganization connects anything, so it is taken from the connected tip's
+// ancestry instead.
+std::expected<hash_digest, rpc_error> connected_hash_at(blockchain::block_chain& chain,
+    blockchain::block_chain::published_chain_view const& view, size_t height) {
+    auto const& index = chain.headers();
+    auto const tip = index.find(view.tip_hash);
+    auto const found = tip == blockchain::header_index::null_index
+        ? blockchain::header_index::null_index
+        : index.get_ancestor(tip, int32_t(height));
+    if (found == blockchain::header_index::null_index) {
+        return kth::fail(make_error(error_code::internal_error,
+            "connected chain not in the header index"));
+    }
+    return index.get_hash(found);
+}
+
 // getblockhash <height> -> the hash of the connected block at that height.
 // The header store runs ahead of the connected chain while blocks download,
 // and is rewritten from the fork point before a reorganization connects
@@ -597,17 +616,12 @@ get_block_hash(method_context& ctx, request const& req) {
         co_return kth::fail(make_error(error_code::invalid_params,
             "block height out of range"));
     }
-    auto const& index = ctx.chain.headers();
-    auto const tip = index.find(view->tip_hash);
-    auto const found = tip == blockchain::header_index::null_index
-        ? blockchain::header_index::null_index
-        : index.get_ancestor(tip, int32_t(*height));
-    if (found == blockchain::header_index::null_index) {
-        co_return kth::fail(make_error(error_code::internal_error,
-            "connected chain not in the header index"));
+    auto const hash = connected_hash_at(ctx.chain, *view, *height);
+    if ( ! hash) {
+        co_return kth::fail(hash.error());
     }
     writer w;
-    w.value(encode_hash(index.get_hash(found)));
+    w.value(encode_hash(*hash));
     co_return w.str();
 }
 
@@ -716,8 +730,8 @@ get_network_hash_ps(method_context& ctx, request const& req) {
 }
 
 // getblockchaininfo -> chain, heights, best block hash, difficulty, median time
-// past, sync state, chain work, the size of the block and undo files, and
-// shvroot when the connected-chain index has that tip.
+// past, sync state, chain work, the size of the block and undo files, whether
+// the node prunes them, and shvroot when the connected-chain index has that tip.
 // C-API counterpart: kth_chain_sync_mining_info (+ sync_block_hash).
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_blockchain_info(method_context& ctx, request const& /*req*/) {
@@ -736,6 +750,18 @@ get_blockchain_info(method_context& ctx, request const& /*req*/) {
 
     auto const chain_work = ctx.chain.headers().total_chain_work(view->tip_hash);
 
+    // A pruning node (db.prune_keep_blocks not zero) removes the block files
+    // below the blocks it keeps, and tells from which height it still holds
+    // every block up to the connected tip.
+    auto const pruned = ctx.chain.prune_keep_blocks() != 0;
+    std::optional<size_t> prune_height;
+    if (pruned) {
+        auto const& index = ctx.chain.headers();
+        auto const tip = index.find(view->tip_hash);
+        if (tip != blockchain::header_index::null_index) {
+            prune_height = lowest_stored_height(index, tip);
+        }
+    }
 
 #if defined(KTH_CURRENCY_BCH)
     auto const progress = progress_for(ctx.chain, view->tip_hash, view->connected_tip_height, view);
@@ -756,6 +782,8 @@ get_blockchain_info(method_context& ctx, request const& /*req*/) {
 #if defined(KTH_CURRENCY_BCH)
         , .progress = *progress
 #endif
+        , .pruned = pruned
+        , .prune_height = prune_height
         , .shv_root = ctx.chain.shv_root(view->connected_tip_height, view->tip_hash)
     });
 }
@@ -975,20 +1003,67 @@ get_block(method_context& ctx, request const& req) {
         view->state->network(), view->state->enabled_flags(), args->patterns);
 }
 
-// getblockheader <blockhash> [verbose=true] -> the header fields with its
-// height and confirmations, or with verbose=false the 80-byte serialized
+// getblockheader's first argument, as BCHN takes it: a block hash, or a JSON
+// number, the height of a connected block (the one getblockhash names). A
+// negative height and one past the connected tip are invalid parameters.
+std::expected<hash_digest, rpc_error> header_target(blockchain::block_chain& chain,
+    request const& req) {
+    auto const missing = [] {
+        return kth::fail(make_error(error_code::invalid_params,
+            "getblockheader requires [blockhash or height]"));
+    };
+    simdjson::ondemand::parser parser;
+    simdjson::padded_string padded(req.params);
+    simdjson::ondemand::document doc;
+    simdjson::ondemand::array args;
+    simdjson::ondemand::value first;
+    simdjson::ondemand::json_type type;
+    if ( ! req.params.empty() &&
+        parser.iterate(padded).get(doc) == simdjson::SUCCESS &&
+        doc.get_array().get(args) == simdjson::SUCCESS &&
+        args.at(0).get(first) == simdjson::SUCCESS &&
+        first.type().get(type) == simdjson::SUCCESS &&
+        type == simdjson::ondemand::json_type::number) {
+        int64_t height = 0;
+        if (first.get_int64().get(height) != simdjson::SUCCESS) {
+            return kth::fail(make_error(error_code::invalid_params, "height must be an integer"));
+        }
+        if (height < 0) {
+            return kth::fail(make_error(error_code::invalid_parameter,
+                fmt::format("Target block height {} is negative", height)));
+        }
+        auto const view = chain.chain_view();
+        if ( ! view) {
+            return kth::fail(make_error(error_code::internal_error, "chain state unavailable"));
+        }
+        if (uint64_t(height) > view->connected_tip_height) {
+            return kth::fail(make_error(error_code::invalid_parameter,
+                fmt::format("Target block height {} after current tip {}", height,
+                    view->connected_tip_height)));
+        }
+        return connected_hash_at(chain, *view, size_t(height));
+    }
+
+    auto const strings = params_strings(req.params);
+    if (strings.empty() || strings[0].empty()) {
+        return missing();
+    }
+    auto const hash = decode_hash(strings[0]);
+    if ( ! hash) {
+        return kth::fail(make_error(error_code::invalid_params, "invalid block hash"));
+    }
+    return *hash;
+}
+
+// getblockheader <blockhash|height> [verbose=true] -> the header fields with
+// its height and confirmations, or with verbose=false the 80-byte serialized
 // header as hex.
 // C-API counterpart: kth_chain_sync_block_header_by_hash.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_block_header(method_context& ctx, request const& req) {
-    auto const args = params_strings(req.params);
-    if (args.empty() || args[0].empty()) {
-        co_return kth::fail(make_error(error_code::invalid_params,
-            "getblockheader requires [blockhash]"));
-    }
-    auto const hash = decode_hash(args[0]);
+    auto const hash = header_target(ctx.chain, req);
     if ( ! hash) {
-        co_return kth::fail(make_error(error_code::invalid_params, "invalid block hash"));
+        co_return kth::fail(hash.error());
     }
     auto const verbose = params_bool(req.params, 1, /*fallback*/ true);
     if ( ! verbose) {
@@ -997,6 +1072,11 @@ get_block_header(method_context& ctx, request const& req) {
     }
     auto const result = co_await ctx.chain.fetch_block_header(*hash);
     if ( ! result) {
+        // A header the node does not have is -5, as for getblock.
+        if (result.error() == error::not_found) {
+            co_return kth::fail(make_error(error_code::invalid_address_or_key,
+                "Block not found"));
+        }
         co_return kth::fail(from_code(result.error()));
     }
     if ( ! *verbose) {
@@ -1537,11 +1617,17 @@ get_raw_mempool(method_context& ctx, request const& req) {
     co_return render_raw_mempool_verbose(listings);
 }
 
-// getmempoolinfo -> mempool size, byte total, and fee total.
+// getmempoolinfo -> mempool size, byte total and fee total, and in BCH per kB
+// the lowest fee rate the mempool accepts now (mempoolminfee) and the relay
+// floor (minrelaytxfee). The floor is the size part of the node's transaction
+// price, chain.byte_fee_satoshis per byte. The mempool asks more only once it
+// has been full, and mempoolminfee is never below the floor.
 // C-API counterpart: kth_chain_get_mempool_info.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_mempool_info(method_context& ctx, request const& /*req*/) {
-    co_return render_mempool_info(ctx.chain.get_mempool_info());
+    auto const minimum = co_await ctx.chain.mempool_minimum_fee();
+    co_return render_mempool_info(ctx.chain.get_mempool_info(), minimum,
+        relay_floor_per_kb(ctx.chain.chain_settings().byte_fee_satoshis));
 }
 
 // getmempoolentry <txid> -> the entry's fee/size/time plus depends/spentby.
