@@ -168,6 +168,85 @@ TEST_CASE("debug_run_traced yields one snapshot per step",
     REQUIRE(trace.back().done);
 }
 
+TEST_CASE("debug_run_traced gives the snapshots debug_step gives one at a time",
+          "[interpreter][debug]") {
+    using kth::domain::to_flags;
+    auto const rules_2026 = to_flags(upgrade::bch_leibniz);
+
+    // Plain pushes and arithmetic, a taken and a skipped branch, an operation
+    // that fails half way, nothing at all, and a loop that runs its body three
+    // times, so more operations run than the script has.
+    std::vector<std::pair<chain::script, script_flags_t>> const cases{
+        {script_of({operation(opcode::push_positive_2), operation(opcode::push_positive_3),
+                    operation(opcode::add), operation(opcode::dup), operation(opcode::toaltstack),
+                    operation(opcode::push_positive_5), operation(opcode::equal)}), 0},
+        {script_of({operation(opcode::push_positive_1), operation(opcode::if_),
+                    operation(opcode::push_positive_7), operation(opcode::else_),
+                    operation(opcode::push_positive_8), operation(opcode::endif),
+                    operation(opcode::push_size_0), operation(opcode::if_),
+                    operation(opcode::push_positive_9), operation(opcode::endif)}), 0},
+        {script_of({operation(opcode::push_positive_1), operation(opcode::add),
+                    operation(opcode::push_positive_2)}), 0},
+        {script_of({}), 0},
+        {script_of({operation(opcode::push_size_0), operation(opcode::op_begin),
+                    operation(opcode::add1), operation(opcode::dup),
+                    operation(opcode::push_positive_3), operation(opcode::equal),
+                    operation(opcode::op_until)}), rules_2026},
+    };
+
+    for (size_t index = 0; index < cases.size(); ++index) {
+        CAPTURE(index);
+        auto const& [scr, flags] = cases[index];
+        auto const start = interpreter::debug_begin(program(scr, dummy_tx(), 0, flags, 0));
+
+        std::vector<debug_snapshot> expected{start};
+        while ( ! expected.back().done) {
+            expected.push_back(interpreter::debug_step(expected.back()));
+        }
+
+        auto const trace = interpreter::debug_run_traced(start);
+        REQUIRE(trace.size() == expected.size());
+        for (size_t i = 0; i < trace.size(); ++i) {
+            CAPTURE(i);
+            CHECK(trace[i].step == expected[i].step);
+            CHECK(trace[i].done == expected[i].done);
+            CHECK(trace[i].last.error == expected[i].last.error);
+            CHECK(trace[i].last.op == expected[i].last.op);
+            CHECK(trace[i].control_stack == expected[i].control_stack);
+            CHECK(trace[i].loop_stack == expected[i].loop_stack);
+            REQUIRE(trace[i].prog.size() == expected[i].prog.size());
+            for (size_t item = 0; item < trace[i].prog.size(); ++item) {
+                CHECK(trace[i].prog.item(item) == expected[i].prog.item(item));
+            }
+            CHECK(trace[i].prog.empty_alternate() == expected[i].prog.empty_alternate());
+            CHECK(trace[i].prog.conditional_stack_size() == expected[i].prog.conditional_stack_size());
+            CHECK(trace[i].prog.get_metrics().op_cost() == expected[i].prog.get_metrics().op_cost());
+        }
+    }
+
+    // The failing script stops at the operation that fails; the loop runs
+    // 15 operations for a script of 7.
+    CHECK_FALSE(bool(interpreter::debug_run_traced(
+        interpreter::debug_begin(program(cases[2].first, dummy_tx(), 0, 0, 0))).back().last));
+    auto const looped = interpreter::debug_run_traced(
+        interpreter::debug_begin(program(cases[4].first, dummy_tx(), 0, rules_2026, 0)));
+    CHECK(bool(looped.back().last));
+    CHECK(looped.size() == 1 + 2 + 3 * 5);
+
+    // A trace started half way holds what is left.
+    auto const half = interpreter::debug_step_n(
+        interpreter::debug_begin(program(cases[0].first, dummy_tx(), 0, 0, 0)), 3);
+    auto const rest = interpreter::debug_run_traced(half);
+    CHECK(rest.size() == 1 + 4);
+    CHECK(rest.front().step == 3);
+    CHECK(rest.capacity() == rest.size());
+
+    // A finished one is itself.
+    auto const done = interpreter::debug_run_traced(rest.back());
+    REQUIRE(done.size() == 1);
+    CHECK(done.front().done);
+}
+
 TEST_CASE("debug_step_until stops when the predicate fires",
           "[interpreter][debug]") {
     auto scr = script_of({
