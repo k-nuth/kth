@@ -27,35 +27,59 @@ bool copy_raw(simdjson::ondemand::value value, std::string& out) {
 } // namespace
 
 std::expected<request, request_error> parse_request(std::string_view body) {
+    auto const parse_error = [] {
+        return std::unexpected(request_error{make_error(error_code::parse_error, "Parse error")});
+    };
     simdjson::ondemand::parser parser;
     simdjson::padded_string padded(body);
 
     simdjson::ondemand::document doc;
     if (parser.iterate(padded).get(doc) != simdjson::SUCCESS) {
-        return std::unexpected(request_error{make_error(error_code::parse_error, "Parse error")});
+        return parse_error();
     }
+
+    // A lookup that fails for any reason other than an absent field leaves
+    // the document unreadable, so it is the last one. A body that is cut
+    // short, or otherwise not JSON, is a parse error.
 
     // "id" is optional; echoed back verbatim. Absent => "null" (default). Read
     // first, so an error from here on still carries it: a client that sent a
     // batch matches each response to its request by id.
     request req;
     simdjson::ondemand::value id;
-    if (doc["id"].get(id) == simdjson::SUCCESS) {
-        copy_raw(id, req.id);
+    auto const id_read = doc["id"].get(id);
+    if (id_read == simdjson::INCORRECT_TYPE) {
+        // The body is not an object.
+        return std::unexpected(request_error{
+            make_error(error_code::invalid_request, "Missing or invalid 'method'")});
+    }
+    if (id_read != simdjson::SUCCESS && id_read != simdjson::NO_SUCH_FIELD) {
+        return parse_error();
+    }
+    if (id_read == simdjson::SUCCESS && ! copy_raw(id, req.id)) {
+        return parse_error();
     }
 
     // "method" is mandatory and must be a string.
     std::string_view method;
-    if (doc["method"].get_string().get(method) != simdjson::SUCCESS) {
+    auto const method_read = doc["method"].get_string().get(method);
+    if (method_read == simdjson::NO_SUCH_FIELD || method_read == simdjson::INCORRECT_TYPE) {
         return std::unexpected(request_error{
             make_error(error_code::invalid_request, "Missing or invalid 'method'"), req.id});
+    }
+    if (method_read != simdjson::SUCCESS) {
+        return parse_error();
     }
     req.method.assign(method);
 
     // "params" is optional (any JSON type) — kept as raw text for the handler.
     simdjson::ondemand::value params;
-    if (doc["params"].get(params) == simdjson::SUCCESS) {
-        copy_raw(params, req.params);
+    auto const params_read = doc["params"].get(params);
+    if (params_read != simdjson::SUCCESS && params_read != simdjson::NO_SUCH_FIELD) {
+        return parse_error();
+    }
+    if (params_read == simdjson::SUCCESS && ! copy_raw(params, req.params)) {
+        return parse_error();
     }
 
     return req;
