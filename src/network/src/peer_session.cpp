@@ -8,6 +8,9 @@
 #if defined(KTH_WITH_SOCKS5)
 #include <kth/network/socks5.hpp>
 #endif
+#if defined(KTH_WITH_I2P)
+#include <kth/network/sam.hpp>
+#endif
 
 #include <asio/cancel_after.hpp>
 #include <asio/cancel_at.hpp>
@@ -1237,6 +1240,35 @@ awaitable_expected<peer_session::ptr> async_connect(
     co_return session;
 #endif
 }
+
+#if defined(KTH_WITH_I2P)
+awaitable_expected<peer_session::ptr> async_connect(
+    ::asio::any_io_executor executor,
+    std::string const& hostname,
+    uint16_t port,
+    settings const& settings,
+    std::chrono::seconds timeout,
+    std::shared_ptr<sam_session> sam)
+{
+    // Anything but a valid I2P name takes the route above, refusals included.
+    auto const overlay = overlay_name(hostname, port);
+    if ( ! overlay || ! *overlay || ! (*overlay)->is_i2p()) {
+        co_return co_await async_connect(executor, hostname, port, settings, timeout);
+    }
+    // Only the bridge reaches an I2P destination, and SAM 3.1 has no ports.
+    if ( ! sam || port != 0) {
+        co_return std::unexpected(error::operation_failed);
+    }
+    auto const peer = **overlay;
+    auto stream = co_await sam->connect(peer,
+        std::max<std::chrono::steady_clock::duration>(timeout, sam_minimum_deadline));
+    if ( ! stream) {
+        co_return std::unexpected(stream.error());
+    }
+    co_return std::make_shared<peer_session>(std::move(*stream), settings, false,
+        infrastructure::config::endpoint(peer));
+}
+#endif
 
 awaitable_expected<peer_session::ptr> async_connect(
     ::asio::any_io_executor executor,

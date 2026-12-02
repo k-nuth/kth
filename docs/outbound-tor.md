@@ -42,7 +42,8 @@ domain-name CONNECT requests and are never resolved locally or dialled directly.
 Onion addresses that seeds announce are kept and relayed in `addrv2` even without
 a proxy; automatic selection skips them until a proxy is configured, and drops
 one that cannot be reached, as it drops an IP address. I2P addresses are kept
-and relayed the same way, and never dialled. Legacy `addr` messages carry IP
+and relayed the same way, and dialled only through a SAM bridge
+([i2p.md](i2p.md)), never through this proxy. Legacy `addr` messages carry IP
 addresses only. Other hostname destinations have distinct runtime identities but no peer
 database records, bans, misbehavior scores, performance samples, or cooldowns
 because their numeric addresses are unknown. An error that would ban a numeric
@@ -58,8 +59,9 @@ peers announce with the system's resolver, which no proxy carries.
 
 A node with `net.proxy` set does not listen for inbound P2P connections, whatever
 `net.inbound_port` and `net.ws_enabled` say: a listener answers on the node's
-own address.
+own address. Inbound I2P peers still reach it through the SAM bridge
+([i2p.md](i2p.md)): they connect to its I2P destination, not to its address.
 
 These options affect P2P traffic. They do not change RPC or mining services.
-`onion`/`onlynet` options and an inbound Tor service are not provided, and I2P
-is not reached through this feature.
+`onion`/`onlynet` options and an inbound Tor service are not provided.
+[I2P support](i2p.md) uses its own SAM bridge, never this proxy.

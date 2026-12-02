@@ -13,6 +13,7 @@
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,6 +27,9 @@
 
 #include <kth/network/define.hpp>
 #include <kth/network/normalized_address.hpp>
+#if defined(KTH_WITH_I2P)
+#include <kth/network/sam.hpp>
+#endif
 #include <kth/network/peer_database.hpp>
 #include <kth/network/peer_manager.hpp>
 #include <kth/network/peer_session.hpp>
@@ -588,6 +592,9 @@ private:
     ::asio::awaitable<void> run_seeding();
     ::asio::awaitable<void> run_outbound();
     ::asio::awaitable<void> run_inbound();
+#if defined(KTH_WITH_I2P)
+    ::asio::awaitable<void> run_i2p_inbound();
+#endif
     ::asio::awaitable<void> run_peer_protocols(peer_session::ptr peer, bool discovery);
     ::asio::awaitable<void> read_peer_messages(peer_session::ptr peer, bool discovery);
     ::asio::awaitable<void> maintain_outbound_connections();
@@ -597,11 +604,16 @@ private:
         std::string const& host, uint16_t port,
         std::shared_ptr<peer_lifecycle_channel> lifecycle_ended);
 
-    // Whether this node can dial `address`: an I2P peer never, as nothing here
-    // reaches I2P, and an onion peer only through the proxy. The peer database
-    // keeps the others, and they are not picked to connect to.
+    // Whether this node can dial `address`: an I2P peer only through a SAM
+    // session that is up, and an onion peer only through the proxy. The peer
+    // database keeps the others, and they are not picked to connect to.
     [[nodiscard]]
     bool reachable(infrastructure::config::authority const& address) const;
+
+    // The I2P address this node gives its I2P peers as its own: none without
+    // a session that is up, or with net.i2p_accept_incoming off.
+    [[nodiscard]]
+    std::optional<infrastructure::config::authority> i2p_self() const;
 
     // Peer supervisor - manages all peer lifecycles (structured concurrency)
     ::asio::awaitable<void> peer_supervisor();
@@ -624,6 +636,12 @@ private:
     threadpool pool_;
     peer_manager manager_;
     peer_database peer_db_;  // Unified peer storage (hosts, bans, and reputation)
+#if defined(KTH_WITH_I2P)
+    // The SAM session I2P peers are dialled and accepted through: none without
+    // net.i2psam, or with a bridge that is not a numeric IP and port, which
+    // start() refuses. Dials share it while they run.
+    std::shared_ptr<network::sam_session> sam_;
+#endif
 
     // Track IPs currently being connected to (for deduplication)
     // Prevents multiple simultaneous connection attempts to the same IP, and
