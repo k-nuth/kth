@@ -512,16 +512,26 @@ template_provider::template_provider(sv2_settings const& settings,
                 if (read_error) break;
                 auto received = transport->feed(byte_span(encrypted).first(size));
                 // The frames that authenticated go to dispatch before a
-                // failure after them is acted on.
+                // failure after them is acted on. One whose header does not
+                // parse closes the connection, as in plaintext: what follows
+                // it is not read.
+                bool unparsed = false;
                 for (auto& bytes : received.frames) {
                     auto const header = from_data_chunk<message_header>(
                         byte_span(bytes).first(message_header::size));
-                    if ( ! header) break;
+                    if ( ! header) {
+                        unparsed = true;
+                        break;
+                    }
                     data_chunk payload(bytes.begin() + message_header::size, bytes.end());
                     auto [error] = co_await inbox.async_send(std::error_code{},
                         event{event_kind::frame, *header, std::move(payload)},
                         ::asio::as_tuple(::asio::use_awaitable));
                     if (error) co_return;
+                }
+                if (unparsed) {
+                    spdlog::debug("[sv2] Closing a Noise connection: a frame header that does not parse");
+                    break;
                 }
                 if ( ! received.status) {
                     spdlog::debug("[sv2] Closing a Noise connection: {}",
