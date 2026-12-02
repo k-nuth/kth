@@ -234,7 +234,8 @@ std::expected<authority, kth::code> authority::parse_from(std::string_view text)
         return authority(message::network_address(0, 0,
             i2p ? message::address_network::i2p : message::address_network::torv3, address, port));
     }
-    constexpr auto pattern = ctll::fixed_string{R"(^(([0-9\.]+)|\[([0-9a-f:\.]+)\])(:([0-9]{1,5}))?$)"};
+    // The hexadecimal digits of an IPv6 address are taken in either case.
+    constexpr auto pattern = ctll::fixed_string{R"(^(([0-9\.]+)|\[([0-9a-fA-F:\.]+)\])(:([0-9]{1,5}))?$)"};
 
     auto match = ctre::match<pattern>(text);
     if ( ! match) {
