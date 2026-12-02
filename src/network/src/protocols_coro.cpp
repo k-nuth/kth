@@ -565,19 +565,26 @@ awaitable_expected<domain::message::address> request_addresses(
     co_return co_await peer.send(addresses);
 }
 
+namespace {
+
+auto to_addrv2(infrastructure::message::network_address::list const& addresses) {
+    domain::message::addrv2::entry_list entries;
+    entries.reserve(addresses.size());
+    for (auto const& addr : addresses) {
+        entries.push_back(domain::message::addrv2_entry::from_network_address(addr));
+    }
+    return domain::message::addrv2::create(std::move(entries));
+}
+
+} // namespace
+
 ::asio::awaitable<code> send_addresses_auto(
     peer_session& peer,
     infrastructure::message::network_address::list const& addresses)
 {
     // If peer supports addrv2, send addrv2; otherwise send addr
     if (peer.wants_addrv2()) {
-        // Convert to addrv2 format
-        domain::message::addrv2::entry_list entries;
-        entries.reserve(addresses.size());
-        for (auto const& addr : addresses) {
-            entries.push_back(domain::message::addrv2_entry::from_network_address(addr));
-        }
-        auto message = domain::message::addrv2::create(std::move(entries));
+        auto message = to_addrv2(addresses);
         if ( ! message) {
             co_return message.error();
         }
@@ -589,6 +596,18 @@ awaitable_expected<domain::message::address> request_addresses(
         }
         co_return co_await peer.send(*message);
     }
+}
+
+bool try_send_addresses_auto(
+    peer_session& peer,
+    infrastructure::message::network_address::list const& addresses)
+{
+    if (peer.wants_addrv2()) {
+        auto const message = to_addrv2(addresses);
+        return message && peer.try_send(*message);
+    }
+    auto const message = domain::message::address::create(addresses);
+    return message && peer.try_send(*message);
 }
 
 // =============================================================================

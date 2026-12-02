@@ -287,6 +287,65 @@ TEST_CASE("help keeps prepared JSON current when methods are added or replaced",
         node::rpc::build_success("10", R"("a\"b\\c")"));
 }
 
+TEST_CASE("a batch gets each member's response, in order, errors included", "[rpc dispatch]") {
+    test::chain_fixture fixture("rpc_batch");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    node::mining::job_store jobs(1, 60);
+    node::rpc::method_context context{fixture.chain(), jobs};
+    node::rpc::dispatcher dispatcher;
+    node::rpc::register_builtin_methods(dispatcher);
+    auto handle = [&](std::string const& body) {
+        ::asio::io_context io;
+        auto result = ::asio::co_spawn(io, dispatcher.handle(context, body), ::asio::use_future);
+        io.run();
+        return result.get();
+    };
+    auto const genesis = '"' + encode_hash(domain::chain::block::genesis_regtest().hash()) + '"';
+
+    // A member is answered as it would be alone.
+    auto const single = handle(R"({"method":"getblockhash","params":[0],"id":1})");
+    REQUIRE(single == node::rpc::build_success("1", genesis));
+    REQUIRE(handle(R"([{"method":"getblockhash","params":[0],"id":1}])") == "[" + single + "]");
+
+    // Order is kept, ids are echoed, and a member's error stays its own.
+    auto const reply = handle(R"( [{"method":"getbestblockhash","id":"a"},
+        {"method":"nosuchmethod","id":2},
+        {"method":"getblockhash","params":[99],"id":3},
+        7,
+        [{"method":"getbestblockhash","id":4}],
+        {"id":5},
+        {"method":"getblockhash","params":[0],"id":6}])");
+    REQUIRE(reply == "[" +
+        node::rpc::build_success("\"a\"", genesis) + "," +
+        node::rpc::build_error("2", -32601, "Method not found") + "," +
+        node::rpc::build_error("3", -32602, "block height out of range") + "," +
+        // Neither a number nor a nested array is a request.
+        node::rpc::build_error("null", -32600, "Invalid Request object") + "," +
+        node::rpc::build_error("null", -32600, "Invalid Request object") + "," +
+        // No method: the member's own id is still echoed.
+        node::rpc::build_error("5", -32600, "Missing or invalid 'method'") + "," +
+        node::rpc::build_success("6", genesis) + "]");
+
+    // A single request without a method gets its id back too, and a member
+    // without an id gets null.
+    REQUIRE(handle(R"({"id":"x","params":[]})") ==
+        node::rpc::build_error("\"x\"", -32600, "Missing or invalid 'method'"));
+    REQUIRE(handle(R"([{"method":7},{"id":8,"method":[]}])") == "[" +
+        node::rpc::build_error("null", -32600, "Missing or invalid 'method'") + "," +
+        node::rpc::build_error("8", -32600, "Missing or invalid 'method'") + "]");
+
+    // An empty batch is answered with an empty array.
+    REQUIRE(handle("[]") == "[]");
+    REQUIRE(handle(" [ ] ") == "[]");
+
+    // A batch that is not valid JSON gets one parse error, as a single request does.
+    for (auto const* bad : {"[", R"([{"method":"getbestblockhash","id":1})", "[1,]", "[] []"}) {
+        CAPTURE(bad);
+        REQUIRE(handle(bad) == node::rpc::build_error("null", -32700, "Parse error"));
+    }
+}
+
 TEST_CASE("getblockheader dispatch counts confirmations from the connected tip", "[rpc dispatch]") {
     test::chain_fixture fixture("rpc_header_confirmations");
     REQUIRE(fixture.created());
@@ -331,6 +390,74 @@ TEST_CASE("getblockheader dispatch counts confirmations from the connected tip",
     REQUIRE(confirmations(trunk[2].hash()) == 1);
     // Stored, but its block is not connected yet.
     REQUIRE(confirmations(trunk[4].hash()) == -1);
+}
+
+TEST_CASE("getblockheader takes the height of a connected block for its hash", "[rpc dispatch]") {
+    test::chain_fixture fixture("rpc_header_by_height");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+
+    // Five blocks with their headers stored, three of them connected.
+    auto const base_time = uint32_t(zulu_time()) - 40u * test::block_spacing;
+    std::vector<domain::chain::block> trunk;
+    auto prev = domain::chain::block::genesis_regtest().hash();
+    for (uint32_t h = 1; h <= 5; ++h) {
+        trunk.push_back(test::mine_block(prev, h, base_time + h * test::block_spacing, 0, {}, 0));
+        prev = trunk.back().hash();
+    }
+    REQUIRE(fixture.organizer().add_headers(test::headers_of(trunk)).headers_added == trunk.size());
+    test::persist_headers(fixture, trunk, 1);
+    test::connect_bodies(fixture, {trunk.begin(), trunk.begin() + 3}, 1);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == 3u);
+
+    node::mining::job_store jobs(1, 60);
+    node::rpc::method_context context{fixture.chain(), jobs};
+    node::rpc::dispatcher dispatcher;
+    node::rpc::register_builtin_methods(dispatcher);
+    auto request = [&](std::string const& params) {
+        ::asio::io_context io;
+        auto const body = R"({"method":"getblockheader","params":)" + params + R"(,"id":4})";
+        auto result = ::asio::co_spawn(io, dispatcher.handle(context, body), ::asio::use_future);
+        io.run();
+        return result.get();
+    };
+    auto const by_hash = [&](hash_digest const& hash, std::string const& rest) {
+        return request("[\"" + encode_hash(hash) + '"' + rest + "]");
+    };
+
+    // A height answers as the hash of the connected block there does, verbose or not.
+    REQUIRE(request("[0]") == by_hash(domain::chain::block::genesis_regtest().hash(), ""));
+    REQUIRE(request("[0,false]") == by_hash(domain::chain::block::genesis_regtest().hash(), ",false"));
+    REQUIRE(request("[2,true]") == by_hash(trunk[1].hash(), ",true"));
+    REQUIRE(request("[3,false]") == by_hash(trunk[2].hash(), ",false"));
+    REQUIRE(request("[3,false]") == node::rpc::build_success("4",
+        '"' + node::rpc::header_to_hex(trunk[2].header()) + '"'));
+
+    // Past the connected tip, a stored header included, and below zero.
+    REQUIRE(request("[4]") == node::rpc::build_error("4", -8, "Target block height 4 after current tip 3"));
+    REQUIRE(request("[4]").find(encode_hash(trunk[3].hash())) == std::string::npos);
+    REQUIRE(request("[1000000,false]") ==
+        node::rpc::build_error("4", -8, "Target block height 1000000 after current tip 3"));
+    REQUIRE(request("[-1]") == node::rpc::build_error("4", -8, "Target block height -1 is negative"));
+
+    // A number that is not an integer is not a height; a string is a hash, digits or not.
+    for (auto const* invalid : {"[1.5]", "[1e2]", "[99999999999999999999]"}) {
+        CAPTURE(invalid);
+        REQUIRE(request(invalid) == node::rpc::build_error("4", -32602, "height must be an integer"));
+    }
+    REQUIRE(request(R"(["2"])") == node::rpc::build_error("4", -32602, "invalid block hash"));
+    for (auto const* invalid : {"[]", "[null]", "[true]", "[{}]", "[[2]]", R"("2")", "2"}) {
+        CAPTURE(invalid);
+        REQUIRE(request(invalid) == node::rpc::build_error("4", -32602,
+            "getblockheader requires [blockhash or height]"));
+    }
+    // The verbose argument is checked as for a hash.
+    REQUIRE(request("[2,1]") == node::rpc::build_error("4", -32602, "verbose must be a boolean"));
+
+    // A hash the node does not have is -5, verbose or not.
+    auto const unknown = std::string("\"") + std::string(64, 'a') + '"';
+    REQUIRE(request("[" + unknown + "]") == node::rpc::build_error("4", -5, "Block not found"));
+    REQUIRE(request("[" + unknown + ",false]") == node::rpc::build_error("4", -5, "Block not found"));
 }
 
 TEST_CASE("getblockhash and getbestblockhash name only connected blocks", "[rpc dispatch]") {
@@ -562,6 +689,26 @@ TEST_CASE("estimatefee dispatch answers with or without a target", "[rpc dispatc
     }
 }
 
+TEST_CASE("getmempoolinfo dispatch reports the fee floor in BCH per kB", "[rpc dispatch]") {
+    test::chain_fixture fixture("rpc_mempool_info");
+    REQUIRE(fixture.created());
+    fixture.settings().byte_fee_satoshis = 2.5f;
+    REQUIRE(fixture.start());
+    node::mining::job_store jobs(1, 60);
+    node::rpc::method_context context{fixture.chain(), jobs};
+    node::rpc::dispatcher dispatcher;
+    node::rpc::register_builtin_methods(dispatcher);
+    ::asio::io_context io;
+    auto result = ::asio::co_spawn(io,
+        dispatcher.handle(context, R"({"method":"getmempoolinfo","params":[],"id":3})"),
+        ::asio::use_future);
+    io.run();
+    // An empty pool that has never been full asks the relay floor: 2.5
+    // satoshis per byte.
+    REQUIRE(result.get() == node::rpc::build_success("3",
+        R"({"size":0,"bytes":0,"total_fee":0,"mempoolminfee":0.000025,"minrelaytxfee":0.000025})"));
+}
+
 TEST_CASE("estimatefee dispatch rejects non-array params", "[rpc dispatch]") {
     test::chain_fixture fixture("rpc_estimatefee_roots");
     REQUIRE(fixture.created());
@@ -750,9 +897,47 @@ TEST_CASE("getblockchaininfo dispatch reports the connected tip from one view", 
     // Regtest genesis has proof 2, rendered as a padded 256-bit integer.
     REQUIRE(text == std::string(63, '0') + "2");
     REQUIRE(result["size_on_disk"].get_uint64().get(number) == simdjson::SUCCESS);
+    // The fixture keeps every block.
+    REQUIRE(result["pruned"].get_bool().get(flag) == simdjson::SUCCESS);
+    REQUIRE_FALSE(flag);
+    REQUIRE(raw.find("pruneheight") == std::string::npos);
     REQUIRE(result["warnings"].get_string().get(text) == simdjson::SUCCESS);
     REQUIRE(text.empty());
 }
+
+#if ! defined(KTH_UTXOZ_REFERENCE_MODE)
+TEST_CASE("getblockchaininfo dispatch reports a pruning node and the lowest block it holds", "[rpc dispatch]") {
+    test::chain_fixture fixture("rpc_blockchain_info_pruned");
+    REQUIRE(fixture.created());
+    fixture.db_settings().prune_keep_blocks = database::settings::minimum_prune_keep_blocks;
+    REQUIRE(fixture.start());
+    REQUIRE(fixture.chain().prune_keep_blocks() == database::settings::minimum_prune_keep_blocks);
+
+    // Three blocks connected, so far fewer than it keeps: nothing removed yet.
+    auto const base_time = uint32_t(zulu_time()) - 40u * test::block_spacing;
+    std::vector<domain::chain::block> trunk;
+    auto prev = domain::chain::block::genesis_regtest().hash();
+    for (uint32_t h = 1; h <= 3; ++h) {
+        trunk.push_back(test::mine_block(prev, h, base_time + h * test::block_spacing, 0, {}, 0));
+        prev = trunk.back().hash();
+    }
+    REQUIRE(fixture.organizer().add_headers(test::headers_of(trunk)).headers_added == trunk.size());
+    test::persist_headers(fixture, trunk, 1);
+    test::connect_bodies(fixture, trunk, 1);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == 3u);
+
+    // Every connected block is held from height 1 up; genesis too when its
+    // block is in the files.
+    auto const& index = fixture.chain().headers();
+    auto const genesis = index.find(domain::chain::block::genesis_regtest().hash());
+    REQUIRE(genesis != blockchain::header_index::null_index);
+    auto const lowest = index.has_block_data(genesis) ? 0 : 1;
+    auto const raw = blockchain_info(fixture.chain());
+    CAPTURE(raw);
+    REQUIRE(raw.find(fmt::format(R"("pruned":true,"pruneheight":{},"warnings")", lowest)) !=
+        std::string::npos);
+}
+#endif
 
 TEST_CASE("getblockchaininfo dispatch leaves initial download once synchronized", "[rpc dispatch]") {
     // A limit of zero turns the clock half off; the genesis-only chain has
