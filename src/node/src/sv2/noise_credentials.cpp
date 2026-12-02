@@ -98,21 +98,33 @@ std::expected<noise_credentials, std::string> load_online(sv2_settings const& se
         return std::unexpected(std::string("sv2.authority_key_file is empty"));
     }
     // The settings are checked before any file is created.
-    std::optional<hash_digest> pinned;
+    std::optional<noise_keypair> authority;
     if ( ! settings.authority_public_key.empty()) {
-        auto const parsed = noise_parse_authority_key(settings.authority_public_key);
-        if ( ! parsed) {
-            return std::unexpected("sv2.authority_public_key is " + std::string(to_string(parsed.error())));
+        auto const pinned = noise_parse_authority_key(settings.authority_public_key);
+        if ( ! pinned) {
+            return std::unexpected("sv2.authority_public_key is " + std::string(to_string(pinned.error())));
         }
-        pinned = *parsed;
+        // A pinned authority key is the operator's: its secret must already
+        // be in its file. A new random key could never match the pin, and
+        // every later start would fail on it. Nothing is created until it
+        // has been read and matched.
+        auto pinned_authority = secret_keypair(operations, settings.authority_key_file, false);
+        if ( ! pinned_authority) {
+            return std::unexpected(pinned_authority.error() + "; with sv2.authority_public_key set, "
+                "that file must hold the authority's secret key");
+        }
+        if (*pinned != pinned_authority->public_key()) {
+            return std::unexpected("sv2.authority_public_key is not the public key of the secret in "
+                + settings.authority_key_file);
+        }
+        authority = std::move(*pinned_authority);
     }
     auto static_key = secret_keypair(operations, settings.static_key_file, true);
     if ( ! static_key) return std::unexpected(static_key.error());
-    auto authority = secret_keypair(operations, settings.authority_key_file, true);
-    if ( ! authority) return std::unexpected(authority.error());
-    if (pinned && *pinned != authority->public_key()) {
-        return std::unexpected("sv2.authority_public_key is not the public key of the secret in "
-            + settings.authority_key_file);
+    if ( ! authority) {
+        auto created = secret_keypair(operations, settings.authority_key_file, true);
+        if ( ! created) return std::unexpected(created.error());
+        authority = std::move(*created);
     }
     auto const certificate = sign_certificate(*authority, static_key->public_key(), now,
         settings.certificate_validity_seconds);

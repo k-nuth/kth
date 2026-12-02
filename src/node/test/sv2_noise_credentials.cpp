@@ -618,6 +618,35 @@ TEST_CASE("Noise refuses an authority key that does not match its pinned public 
     CHECK(loaded->authority_public_key == fixed_key(2).public_key());
 }
 
+TEST_CASE("Noise with a pinned authority key needs its key file and creates nothing without it", "[sv2 noise]") {
+    // A pinned key is the operator's. Without its file, a new random
+    // authority key could never match the pin: nothing is created, so every
+    // start fails the same way, with the reason, until the file is there.
+    credential_files files;
+    auto const authority = fixed_key(2);
+    files.settings.authority_public_key = noise_authority_key(authority.public_key());
+    for (int start = 0; start < 2; ++start) {
+        CAPTURE(start);
+        auto const refused = load_noise_credentials(files.settings, 100);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().find(files.settings.authority_key_file) != std::string::npos);
+        CHECK(refused.error().find("sv2.authority_public_key") != std::string::npos);
+        CHECK(files.names().empty());
+    }
+    // A file with another key is refused too, and still nothing is created.
+    files.write(files.settings.authority_key_file, fixed_key(3).secret());
+    auto const other = load_noise_credentials(files.settings, 100);
+    REQUIRE_FALSE(other.has_value());
+    CHECK(files.names() == std::vector<std::string>{"authority.key"});
+    // With the operator's key in its file, the node starts and makes only its
+    // static key.
+    files.write(files.settings.authority_key_file, authority.secret());
+    auto const loaded = load_noise_credentials(files.settings, 100);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->authority_public_key == authority.public_key());
+    CHECK(files.names() == std::vector<std::string>{"authority.key", "static.key"});
+}
+
 TEST_CASE("Noise accepts offline certificates without opening an authority secret", "[sv2 noise]") {
     credential_files files;
     auto const provider = fixed_key(1);
