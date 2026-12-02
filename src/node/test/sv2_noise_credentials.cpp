@@ -658,6 +658,33 @@ TEST_CASE("Noise accepts offline certificates without opening an authority secre
     CHECK_FALSE(load_noise_credentials(files.settings, 150).has_value());
 }
 
+TEST_CASE("Noise offline handshakes check the certificate's window, not its signature again", "[sv2 noise]") {
+    // The signature is checked once, at load. Each handshake checks only the
+    // validity window: a certificate whose signature no longer verifies is
+    // still served, which it would not be if the signature were checked again.
+    credential_files files;
+    auto const provider = fixed_key(1);
+    auto const authority = fixed_key(2);
+    files.write(files.settings.static_key_file, provider.secret());
+    auto const certificate = noise_certificate::sign(authority.secret(), provider.public_key(), 100, 200);
+    REQUIRE(certificate.has_value());
+    files.offline(*certificate, authority.public_key());
+    auto loaded = load_noise_credentials(files.settings, 150);
+    REQUIRE(loaded.has_value());
+    loaded->certificate.signature[0] ^= 1;
+    REQUIRE_FALSE(loaded->certificate.verify(authority.public_key(), provider.public_key(), 150));
+    for (auto const now : {uint32_t{100}, uint32_t{150}, uint32_t{200}}) {
+        CAPTURE(now);
+        CHECK(loaded->certificate_at(now).has_value());
+    }
+    for (auto const now : {uint32_t{99}, uint32_t{201}}) {
+        CAPTURE(now);
+        auto const refused = loaded->certificate_at(now);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == noise_error::certificate_out_of_date);
+    }
+}
+
 TEST_CASE("Noise offline mode names the static key to sign and makes it only without a certificate", "[sv2 noise]") {
     credential_files files;
     auto const authority = fixed_key(2);

@@ -34,8 +34,9 @@ struct noise_credentials {
 
     // The certificate for a handshake at `now`: an online one is signed again
     // here when it has to be, so every handshake gets one with at least half
-    // a lifetime ahead without signing in every handshake. An offline one
-    // outside its validity window is refused.
+    // a lifetime ahead without signing in every handshake. An offline one,
+    // whose signature was checked at load, is refused outside its validity
+    // window.
     [[nodiscard]] std::expected<noise_certificate, noise_error> certificate_at(uint32_t now);
 };
 

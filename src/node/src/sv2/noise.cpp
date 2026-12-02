@@ -166,8 +166,8 @@ std::expected<noise_certificate, noise_error> noise_certificate::sign(
     return result;
 }
 
-std::expected<void, noise_error> noise_certificate::verify(hash_digest const& authority_public,
-    hash_digest const& static_public, uint32_t now, uint32_t clock_leeway) const {
+std::expected<void, noise_error> noise_certificate::valid_at(uint32_t now,
+    uint32_t clock_leeway) const {
     if (version != 0) return std::unexpected(noise_error::certificate_version);
     if (valid_from >= not_valid_after) return std::unexpected(noise_error::invalid_validity);
     // The window is widened at both ends by the leeway, without wrapping.
@@ -177,6 +177,13 @@ std::expected<void, noise_error> noise_certificate::verify(hash_digest const& au
     if (now < earliest || now > latest) {
         return std::unexpected(noise_error::certificate_out_of_date);
     }
+    return {};
+}
+
+std::expected<void, noise_error> noise_certificate::verify(hash_digest const& authority_public,
+    hash_digest const& static_public, uint32_t now, uint32_t clock_leeway) const {
+    auto const current = valid_at(now, clock_leeway);
+    if ( ! current) return current;
     secp256k1_xonly_pubkey authority;
     if ( ! secp256k1_xonly_pubkey_parse(context(), &authority, authority_public.data())) {
         return std::unexpected(noise_error::invalid_public_key);

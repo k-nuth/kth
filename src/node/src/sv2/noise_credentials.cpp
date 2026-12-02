@@ -171,8 +171,10 @@ std::filesystem::path anchored(std::string const& path, std::filesystem::path co
 
 std::expected<noise_certificate, noise_error> noise_credentials::certificate_at(uint32_t now) {
     if ( ! authority) {
-        auto const valid = certificate.verify(authority_public_key, static_key.public_key(), now);
-        if ( ! valid) return std::unexpected(valid.error());
+        // Its signature was checked when it was loaded, and it does not
+        // change: only the window is checked for each handshake.
+        auto const current = certificate.valid_at(now);
+        if ( ! current) return std::unexpected(current.error());
         return certificate;
     }
     // A clock that went back before the certificate, or one past half its

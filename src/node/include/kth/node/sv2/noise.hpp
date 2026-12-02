@@ -88,6 +88,10 @@ struct noise_certificate {
     // server checks its own certificate against its own clock, with none.
     [[nodiscard]] std::expected<void, noise_error> verify(hash_digest const& authority_public,
         hash_digest const& static_public, uint32_t now, uint32_t clock_leeway = 0) const;
+    // Everything verify() checks but the signature: the version and the
+    // validity window. For a certificate whose signature was checked before.
+    [[nodiscard]] std::expected<void, noise_error> valid_at(uint32_t now,
+        uint32_t clock_leeway = 0) const;
     [[nodiscard]] byte_array<size> bytes() const;
     [[nodiscard]] static std::expected<noise_certificate, noise_error> parse(byte_span bytes);
 };

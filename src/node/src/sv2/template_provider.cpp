@@ -17,6 +17,7 @@
 #include <utility>
 
 #include <asio/as_tuple.hpp>
+#include <asio/async_result.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/deferred.hpp>
@@ -24,6 +25,7 @@
 #include <asio/experimental/channel.hpp>
 #include <asio/experimental/channel_select.hpp>
 #include <asio/ip/address.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
@@ -352,12 +354,19 @@ template_provider_session::result template_provider_session::process(
     }
 }
 
+::asio::awaitable<void> steady_wait(std::chrono::steady_clock::duration duration) {
+    ::asio::steady_timer timer(co_await ::asio::this_coro::executor, duration);
+    (void)co_await timer.async_wait(::asio::as_tuple(::asio::use_awaitable));
+}
+
 template_provider::template_provider(sv2_settings const& settings,
     ::asio::any_io_executor executor, blockchain::block_chain& chain,
-    mining::doorbell& work_changes, std::optional<noise_credentials> credentials)
+    mining::doorbell& work_changes, std::optional<noise_credentials> credentials,
+    template_provider_clock clock, ::asio::any_io_executor handshakes)
     : settings_(settings)
     , chain_(chain)
-    , executor_(executor)
+    , clock_(std::move(clock))
+    , handshakes_(handshakes ? std::move(handshakes) : executor)
     , owner_(::asio::make_strand(executor))
     , stop_requests_(owner_, 1)
     , listening_(owner_, 1)
@@ -373,7 +382,7 @@ template_provider::template_provider(sv2_settings const& settings,
     if (read_error) {
         co_return std::unexpected("its first flight did not arrive: " + read_error.message());
     }
-    auto const now = noise_clock();
+    auto const now = clock_.now();
     if ( ! now) co_return std::unexpected(std::string(to_string(now.error())));
     auto const certificate = credentials_->certificate_at(*now);
     if ( ! certificate) {
@@ -389,15 +398,35 @@ template_provider::template_provider(sv2_settings const& settings,
             + std::string(to_string(certificate.error())));
     }
 
-    // A new ephemeral key and two ECDH for every handshake: on the node's
-    // executor, so that a burst of handshakes does not hold owner_, which
-    // serves every connection. The static key does not change once loaded.
+    // A new ephemeral key and two ECDH for every handshake. They are posted to
+    // handshakes_, and the flight they make is posted back to owner_: owner_,
+    // which serves every connection, is free while they run. (co_spawn on the
+    // pool would run them inline here: it dispatches, and owner_ is already
+    // on a thread of that pool.) This frame waits for the answer, so `first`
+    // outlives them, and the static key does not change once loaded.
+    using computed = std::expected<noise_response, noise_error>;
     auto const& static_key = credentials_->static_key;
-    auto response = co_await ::asio::co_spawn(executor_,
-        [&static_key, &first, shown = *certificate]()
-            -> ::asio::awaitable<std::expected<noise_response, noise_error>> {
-            noise_responder responder(noise_keypair::generate(), static_key, shown);
-            co_return responder.respond(first);
+    auto response = co_await ::asio::async_initiate<decltype(::asio::use_awaitable),
+        void(std::exception_ptr, computed)>(
+        [this, &static_key, &first, shown = *certificate](auto handler) {
+            ::asio::post(handshakes_, [this, &static_key, &first, shown,
+                    handler = std::move(handler)]() mutable {
+                std::exception_ptr thrown;
+                // Not read when something is thrown: the handshake rethrows.
+                computed answer = std::unexpected(noise_error::closed);
+                try {
+                    noise_responder responder(noise_keypair::generate(), static_key, shown);
+                    answer = responder.respond(first);
+                } catch (...) {
+                    // Delivered, not left to end the pool's thread: the
+                    // handshake rethrows it on owner_.
+                    thrown = std::current_exception();
+                }
+                ::asio::post(owner_, [handler = std::move(handler), thrown,
+                        answer = std::move(answer)]() mutable {
+                    std::move(handler)(thrown, std::move(answer));
+                });
+            });
         }, ::asio::use_awaitable);
     if ( ! response) co_return std::unexpected(std::string(to_string(response.error())));
 
@@ -446,13 +475,16 @@ template_provider::template_provider(sv2_settings const& settings,
     auto await_setup = [&]() -> ::asio::awaitable<void> {
         using namespace ::asio::experimental;
         auto const executor = co_await ::asio::this_coro::executor;
-        auto completion = co_await make_select(
-            receive(closed),
-            receive(set_up),
-            after(std::chrono::steady_clock::now() + setup_timeout)
-        ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-        auto const& [ec, selected] = completion;
-        if (selected.index == 2) {
+        auto setup_ends = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(
+                receive(closed),
+                receive(set_up)
+            ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        // The deadline is the provider's clock, so that a test says when it
+        // has passed. Whichever ends first cancels the other.
+        auto const ended = co_await (setup_ends() || clock_.wait(setup_timeout));
+        if (ended.index() == 1) {
             spdlog::debug("[sv2] Closing a connection that did not complete its setup in time");
             end_inputs();
         }
