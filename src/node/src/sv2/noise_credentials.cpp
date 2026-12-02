@@ -44,6 +44,11 @@ std::expected<noise_certificate, noise_error> sign_certificate(noise_keypair con
 // there is created; without, it must exist.
 std::expected<noise_keypair, std::string> secret_keypair(detail::posix_noise_file_operations& operations,
     std::filesystem::path const& path, bool create) {
+    // A start killed between writing a temporary and removing it left a
+    // whole key in it: removed before the key is read or made.
+    for (auto const& stale : operations.stale_temporaries(path)) {
+        (void)operations.unlink(stale);
+    }
     std::expected<hash_digest, std::string> secret = std::unexpected(std::string{});
     if (create) {
         secret = detail::load_noise_secret(operations, path,

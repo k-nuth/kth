@@ -7,7 +7,9 @@
 
 #include <kth/node/sv2/feature.hpp>
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,11 +17,16 @@
 #include <filesystem>
 #include <random>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 #if ! defined(_WIN32)
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #endif
 
@@ -166,19 +173,68 @@ struct posix_noise_file_operations {
     }
     // A fresh name beside the key, so that linking it is atomic. O_EXCL and
     // mode 0600 protect the secret from its first byte, without changing the
-    // umask while other node tasks create files.
+    // umask while other node tasks create files. The name is
+    // `<key>.tmp.<process id>.<random>`: a later start can tell what it is,
+    // and whether the process that made it still runs.
     std::expected<std::pair<int, std::filesystem::path>, int> create_temporary(
         std::filesystem::path const& path) const {
         std::random_device random;
+        auto const prefix = path.string() + ".tmp." + std::to_string(::getpid()) + ".";
         for (int attempt = 0; attempt < 16; ++attempt) {
-            auto temporary = path;
-            temporary += ".tmp." + std::to_string(random());
+            std::filesystem::path const temporary(prefix + std::to_string(random()));
             auto const fd = ::open(temporary.c_str(),
                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd != -1) return std::pair{fd, temporary};
             if (errno != EEXIST) return std::unexpected(errno);
         }
         return std::unexpected(EEXIST);
+    }
+    // The temporaries of `path` that a start killed before it removed them
+    // left behind, each holding a whole key. Only regular files of this user,
+    // never links, named `<key>.tmp.<process id>.<random>` with the id of a
+    // process that no longer runs, or of this one, which reads its keys one
+    // at a time and so has none in flight when it looks. The temporary of
+    // another start that is running is left to it. A directory that cannot
+    // be read lists nothing.
+    std::vector<std::filesystem::path> stale_temporaries(std::filesystem::path const& path) const {
+        std::vector<std::filesystem::path> stale;
+        auto directory = path.parent_path();
+        if (directory.empty()) directory = ".";
+        auto const prefix = path.filename().string() + ".tmp.";
+        // A whole decimal number, or why the text is not one.
+        auto const number = [](std::string_view text) -> std::expected<long long, std::errc> {
+            if (text.empty() || ! std::all_of(text.begin(), text.end(),
+                    [](char c) { return c >= '0' && c <= '9'; })) {
+                return std::unexpected(std::errc::invalid_argument);
+            }
+            long long value = 0;
+            auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (error != std::errc{}) return std::unexpected(error);
+            if (end != text.data() + text.size()) return std::unexpected(std::errc::invalid_argument);
+            return value;
+        };
+        std::error_code ec;
+        for (std::filesystem::directory_iterator entry(directory, ec), last;
+                ! ec && entry != last; entry.increment(ec)) {
+            auto const name = entry->path().filename().string();
+            if ( ! name.starts_with(prefix)) continue;
+            auto const rest = std::string_view(name).substr(prefix.size());
+            auto const dot = rest.find('.');
+            if (dot == std::string_view::npos) continue;
+            auto const owner = number(rest.substr(0, dot));
+            if ( ! owner || ! number(rest.substr(dot + 1)) || *owner <= 0
+                || *owner != ::pid_t(*owner)) {
+                continue;
+            }
+            struct stat status{};
+            if (::lstat(entry->path().c_str(), &status) != 0) continue;
+            if ( ! S_ISREG(status.st_mode) || status.st_uid != ::geteuid()) continue;
+            // kill with no signal only asks whether the process exists.
+            auto const process = ::pid_t(*owner);
+            if (process != ::getpid() && (::kill(process, 0) == 0 || errno != ESRCH)) continue;
+            stale.push_back(entry->path());
+        }
+        return stale;
     }
     int secure(int fd) const { return ::fchmod(fd, 0600); }
     std::expected<noise_file_status, int> inspect(int fd) const {

@@ -18,6 +18,7 @@
 #include <vector>
 
 #if ! defined(_WIN32)
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -498,6 +499,58 @@ TEST_CASE("Noise leaves no key behind when its write fails", "[sv2 noise]") {
     auto const read = node::detail::load_noise_secret(working, path, [] { return hash_digest{}; });
     REQUIRE(read.has_value());
     CHECK(*read == generated_secret());
+}
+
+TEST_CASE("Noise removes the temporary keys a killed start left, and only those", "[sv2 noise]") {
+    // A start killed between writing a temporary and removing it leaves a
+    // whole key in `<key>.tmp.<process id>.<random>`. The next start removes
+    // those of a process that has ended, and of its own; nothing else.
+    credential_files files;
+    auto const ended = ::fork();
+    REQUIRE(ended != -1);
+    if (ended == 0) ::_exit(0);
+    REQUIRE(::waitpid(ended, nullptr, 0) == ended);
+    auto const key = std::filesystem::path(files.settings.static_key_file).filename().string();
+    auto const authority = std::filesystem::path(files.settings.authority_key_file).filename().string();
+    auto const temporary = [&](std::string const& base, long long owner, char const* random) {
+        return base + ".tmp." + std::to_string(owner) + "." + random;
+    };
+    std::vector<std::string> const removed{
+        temporary(key, ended, "12345"),
+        temporary(authority, ended, "7"),
+        temporary(key, ::getpid(), "99"),
+    };
+    // Process 1 runs for as long as the system does.
+    std::vector<std::string> kept{
+        temporary(key, 1, "5"),
+        key + ".tmp.5",
+        key + ".tmp.x.5",
+        key + ".tmp." + std::to_string(ended) + ".",
+        temporary("other.key", ended, "1"),
+        temporary(key, ended, "8"),
+        temporary(key, ended, "9"),
+    };
+    for (auto const& name : removed) files.write((files.directory / name).string(), fixed_key(4).secret());
+    for (size_t i = 0; i < 5; ++i) {
+        files.write((files.directory / kept[i]).string(), fixed_key(4).secret());
+    }
+    // A link and a directory with a stale temporary's name are not files it
+    // made: neither is followed or removed.
+    auto const target = files.directory / "target";
+    files.write(target.string(), fixed_key(4).secret());
+    std::filesystem::create_symlink(target, files.directory / kept[5]);
+    REQUIRE(std::filesystem::create_directory(files.directory / kept[6]));
+    kept.push_back("target");
+
+    auto const loaded = load_noise_credentials(files.settings, 100);
+    INFO(loaded.error_or(""));
+    REQUIRE(loaded.has_value());
+    auto expected = kept;
+    expected.push_back("authority.key");
+    expected.push_back("static.key");
+    std::sort(expected.begin(), expected.end());
+    CHECK(files.names() == expected);
+    CHECK(std::filesystem::file_size(target) == 32u);
 }
 
 TEST_CASE("Noise online authority signs at start-up and again past half a lifetime", "[sv2 noise]") {
