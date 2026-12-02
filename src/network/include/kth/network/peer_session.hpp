@@ -364,7 +364,7 @@ public:
     // Properties
     // -------------------------------------------------------------------------
 
-    /// Numeric peer address for wire messages; unspecified for a proxy-resolved hostname.
+    /// Tagged peer identity; unspecified for an ordinary proxy-resolved hostname.
     [[nodiscard]]
     infrastructure::config::authority const& authority() const;
 
@@ -372,7 +372,11 @@ public:
     [[nodiscard]]
     infrastructure::config::endpoint const& destination() const;
 
-    /// Hostnames resolved by a proxy have no numeric authority locally.
+    /// Whether the identity can have a peer database and ban record.
+    [[nodiscard]]
+    bool has_peer_address() const;
+
+    /// Whether the peer identity is an IP address.
     [[nodiscard]]
     bool has_numeric_authority() const;
 

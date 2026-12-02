@@ -101,6 +101,49 @@ std::optional<infrastructure::config::authority> numeric_authority(
     return *parsed;
 }
 
+// The identity a destination gives its peer: the address it was given as, or
+// the I2P or Tor v3 address that its name is. Those names are keys, not names
+// a resolver answers for, so a peer reached by one is known by it. Any other
+// name gives none.
+std::optional<infrastructure::config::authority> peer_authority(
+    infrastructure::config::endpoint const& destination)
+{
+    if (auto numeric = numeric_authority(destination)) {
+        return numeric;
+    }
+    auto const overlay = infrastructure::config::authority::parse_from(
+        canonical_peer_endpoint(destination).host(), destination.port());
+    if ( ! overlay || ! overlay->is_overlay()) {
+        return std::nullopt;
+    }
+    return *overlay;
+}
+
+// The I2P or Tor v3 address a host name is, or none when it is any other name.
+// A name that ends in .i2p or .onion, in any case and with trailing dots, is
+// one of them or is refused: it is never sent to a resolver or dialled.
+std::expected<std::optional<infrastructure::config::authority>, code> overlay_name(
+    std::string const& hostname, uint16_t port)
+{
+    // A NUL would end the name early for a resolver, after the check below.
+    if (hostname.empty() || hostname.find('\0') != std::string::npos) {
+        return std::unexpected(error::illegal_value);
+    }
+    auto reserved = hostname;
+    for (auto& c : reserved) {
+        if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
+    }
+    while ( ! reserved.empty() && reserved.back() == '.') reserved.pop_back();
+    if ( ! reserved.ends_with(".i2p") && ! reserved.ends_with(".onion")) {
+        return std::nullopt;
+    }
+    auto const address = infrastructure::config::authority::parse_from(hostname, port);
+    if ( ! address || ! address->is_overlay()) {
+        return std::unexpected(error::illegal_value);
+    }
+    return *address;
+}
+
 size_t maximum_payload(settings const& settings) {
     auto const protocol = heading::maximum_payload_size(settings.protocol_maximum,
         settings.identifier, settings.inbound_port == 48333);
@@ -138,7 +181,7 @@ peer_session::peer_session(socket_type socket, settings const& settings, bool in
     , inactivity_timer_(strand_)
     , expiration_timer_(strand_)
     , authority_(destination
-        ? numeric_authority(*destination).value_or(infrastructure::config::authority::any())
+        ? peer_authority(*destination).value_or(infrastructure::config::authority::any())
         : extract_authority(socket_))
     , destination_(destination ? canonical_peer_endpoint(*destination)
         : infrastructure::config::endpoint(authority_))
@@ -504,6 +547,10 @@ infrastructure::config::endpoint const& peer_session::destination() const {
 
 bool peer_session::has_numeric_authority() const {
     return has_numeric_authority_;
+}
+
+bool peer_session::has_peer_address() const {
+    return has_numeric_authority_ || authority_.is_overlay();
 }
 
 std::string peer_session::authority_with_agent() const {
@@ -1023,6 +1070,16 @@ awaitable_expected<peer_session::ptr> async_connect(
     if (ec) co_return std::unexpected(error::boost_to_error_code(ec));
     co_return std::make_shared<peer_session>(std::move(socket), settings, false);
 #else
+    auto const overlay = overlay_name(hostname, port);
+    if ( ! overlay) {
+        co_return std::unexpected(overlay.error());
+    }
+    // Nothing here reaches an I2P destination, and an onion one only through
+    // the proxy, as a name: neither goes anywhere else.
+    if (*overlay && ((*overlay)->is_i2p() || settings.proxy.empty() || port == 0)) {
+        co_return std::unexpected(error::operation_failed);
+    }
+
     if ( ! settings.proxy.empty()) {
 #if ! defined(KTH_WITH_SOCKS5)
         // A proxy that cannot be used must never become a direct connection:

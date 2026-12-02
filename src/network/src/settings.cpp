@@ -244,6 +244,8 @@ bool ip_in_subnet(infrastructure::message::ip_address const& target,
 permission_flags settings::get_whitelist_permissions(
     infrastructure::config::authority const& addr) const {
 
+    if (addr.is_overlay()) return permission_flags::none;
+
     // Check whitelist entries for matching address (CIDR-aware).
     for (auto const& entry : whitelist) {
         if (ip_in_subnet(addr.ip(), entry.subnet.ip(), entry.prefix_bits)) {

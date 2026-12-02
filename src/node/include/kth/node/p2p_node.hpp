@@ -25,6 +25,7 @@
 #include <kth/infrastructure.hpp>
 
 #include <kth/network/define.hpp>
+#include <kth/network/normalized_address.hpp>
 #include <kth/network/peer_database.hpp>
 #include <kth/network/peer_manager.hpp>
 #include <kth/network/peer_session.hpp>
@@ -596,6 +597,12 @@ private:
         std::string const& host, uint16_t port,
         std::shared_ptr<peer_lifecycle_channel> lifecycle_ended);
 
+    // Whether this node can dial `address`: an I2P peer never, as nothing here
+    // reaches I2P, and an onion peer only through the proxy. The peer database
+    // keeps the others, and they are not picked to connect to.
+    [[nodiscard]]
+    bool reachable(infrastructure::config::authority const& address) const;
+
     // Peer supervisor - manages all peer lifecycles (structured concurrency)
     ::asio::awaitable<void> peer_supervisor();
 
@@ -619,8 +626,9 @@ private:
     peer_database peer_db_;  // Unified peer storage (hosts, bans, and reputation)
 
     // Track IPs currently being connected to (for deduplication)
-    // Prevents multiple simultaneous connection attempts to the same IP
-    boost::concurrent_flat_set<::asio::ip::address, salted_ip_hasher> pending_connections_;
+    // Prevents multiple simultaneous connection attempts to the same IP, and
+    // to the same I2P or onion address
+    boost::concurrent_flat_set<network::normalized_address, network::salted_address_hasher> pending_connections_;
 
     // Addresses left alone for a while: the ones that could not be reached,
     // and the ones whose sessions keep ending at once.
