@@ -1425,10 +1425,8 @@ get_tx_out(method_context& ctx, request const& req) {
     );
 }
 
-// The params of a method that takes no arguments: omitted, an empty array, or
-// null, which BCHN takes as no arguments too. Clients built on rust-jsonrpc,
-// such as Rostrum, send "params":null for a call without any. Anything else is
-// refused.
+// The params of a method that takes no arguments: omitted (null params reach
+// the method as omitted) or an empty array. Anything else is refused.
 bool no_arguments(std::string_view params) {
     if (params.empty()) {
         return true;
@@ -1436,20 +1434,9 @@ bool no_arguments(std::string_view params) {
     simdjson::ondemand::parser parser;
     simdjson::padded_string padded(params);
     simdjson::ondemand::document document;
-    simdjson::ondemand::json_type type;
-    if (parser.iterate(padded).get(document) != simdjson::SUCCESS ||
-        document.type().get(type) != simdjson::SUCCESS) {
-        return false;
-    }
-    if (type == simdjson::ondemand::json_type::null) {
-        // type() names a token by its first character only, and the request
-        // parser keeps the params token without reading it, so nope or nullx
-        // gets here too; is_null() reads the whole token.
-        bool is_null = false;
-        return document.is_null().get(is_null) == simdjson::SUCCESS && is_null;
-    }
     simdjson::ondemand::array args;
-    if (document.get_array().get(args) != simdjson::SUCCESS) {
+    if (parser.iterate(padded).get(document) != simdjson::SUCCESS ||
+        document.get_array().get(args) != simdjson::SUCCESS) {
         return false;
     }
     for (auto element : args) {

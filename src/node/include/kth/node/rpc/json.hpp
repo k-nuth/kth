@@ -22,7 +22,7 @@ namespace kth::node::rpc {
 // dispatcher can echo the id back verbatim (number, string, or null).
 struct request {
     std::string method;
-    std::string params;         // raw JSON of "params" ("" when absent)
+    std::string params;         // raw JSON of "params" ("" when absent or null)
     std::string id = "null";    // raw JSON of "id"     ("null" when absent)
 };
 
