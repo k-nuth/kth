@@ -203,6 +203,22 @@ struct credential_files {
     }
 };
 
+// The public key of the secret key in a file, as the node logs it.
+std::string public_key_in(std::string const& path) {
+    data_chunk secret;
+    {
+        std::ifstream input(path, std::ios::binary);
+        std::copy(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>(),
+            std::back_inserter(secret));
+    }
+    REQUIRE(secret.size() == 32);
+    hash_digest key_secret;
+    std::copy(secret.begin(), secret.end(), key_secret.begin());
+    auto const key = noise_keypair::create(key_secret, {});
+    REQUIRE(key.has_value());
+    return encode_base16(key->public_key());
+}
+
 // The node's own operations, with one step made to fail.
 struct failing_operations : node::detail::posix_noise_file_operations {
     enum class step { none, write, short_write, sync, link, sync_directory };
@@ -757,6 +773,105 @@ TEST_CASE("Noise offline mode names the static key to sign and makes it only wit
     REQUIRE_FALSE(missing.has_value());
     CHECK(missing.error().find(files.settings.static_key_file) != std::string::npos);
     CHECK_FALSE(std::filesystem::exists(files.settings.static_key_file));
+}
+
+TEST_CASE("Noise offline mode names the static key to sign when the certificate cannot be read", "[sv2 noise]") {
+    // A file that is there but cannot be read as a certificate leaves the
+    // operator a key to sign all the same: a certificate file made empty
+    // before the first start is the same as none.
+    enum class fault { empty, wrong_size, link, directory };
+    for (auto const kind : {fault::empty, fault::wrong_size, fault::link, fault::directory}) {
+        CAPTURE(int(kind));
+        credential_files files;
+        auto const authority = fixed_key(2);
+        files.settings.certificate_file = (files.directory / "static.cert").string();
+        files.settings.authority_public_key = noise_authority_key(authority.public_key());
+        auto const valid = noise_certificate::sign(authority.secret(), fixed_key(1).public_key(), 100, 200);
+        REQUIRE(valid.has_value());
+        if (kind == fault::empty) files.write(files.settings.certificate_file, data_chunk{});
+        if (kind == fault::wrong_size) files.write(files.settings.certificate_file, data_chunk(73));
+        if (kind == fault::link) {
+            auto const target = files.directory / "real.cert";
+            files.write(target.string(), valid->bytes());
+            std::filesystem::create_symlink(target, files.settings.certificate_file);
+        }
+        if (kind == fault::directory) {
+            REQUIRE(std::filesystem::create_directory(files.settings.certificate_file));
+        }
+
+        auto const first = load_noise_credentials(files.settings, 150);
+        REQUIRE_FALSE(first.has_value());
+        REQUIRE(std::filesystem::exists(files.settings.static_key_file));
+        auto const key = public_key_in(files.settings.static_key_file);
+        CHECK(first.error().find(key) != std::string::npos);
+        CHECK(first.error().find(files.settings.certificate_file) != std::string::npos);
+        // The same key the next time.
+        auto const again = load_noise_credentials(files.settings, 150);
+        REQUIRE_FALSE(again.has_value());
+        CHECK(again.error() == first.error());
+    }
+}
+
+TEST_CASE("Noise signs an offline certificate that the node then takes", "[sv2 noise]") {
+    // kth --sv2-sign-certificate, run where the authority key is kept.
+    credential_files files;
+    auto const provider = fixed_key(1);
+    auto const authority = fixed_key(2);
+    files.write(files.settings.authority_key_file, authority.secret());
+    auto signing = files.settings;
+    // Relative: taken from the data directory, as the node takes it.
+    signing.certificate_file = "static.cert";
+    signing.certificate_validity_seconds = 1000;
+    auto const hex = encode_base16(provider.public_key());
+    auto const written = sign_noise_certificate_file(signing, files.directory, hex, 5000);
+    INFO(written.error_or(""));
+    REQUIRE(written.has_value());
+    auto const path = files.directory / "static.cert";
+    CHECK(written->find(path.string()) != std::string::npos);
+    CHECK(written->find(hex) != std::string::npos);
+    CHECK(written->find(noise_authority_key(authority.public_key())) != std::string::npos);
+    CHECK(std::filesystem::file_size(path) == noise_certificate::size);
+
+    // The node, with its static key and the authority's public key only.
+    files.write(files.settings.static_key_file, provider.secret());
+    files.settings.certificate_file = path.string();
+    files.settings.authority_public_key = noise_authority_key(authority.public_key());
+    auto const loaded = load_noise_credentials(files.settings, 5000);
+    INFO(loaded.error_or(""));
+    REQUIRE(loaded.has_value());
+    CHECK_FALSE(loaded->authority.has_value());
+    CHECK(loaded->certificate.valid_from == 5000u - 3600u);
+    CHECK(loaded->certificate.not_valid_after == 5000u + 1000u);
+
+    // An existing certificate is never replaced.
+    auto const bytes = loaded->certificate.bytes();
+    auto const again = sign_noise_certificate_file(signing, files.directory, hex, 6000);
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error().find("not replaced") != std::string::npos);
+    auto const reloaded = load_noise_credentials(files.settings, 5000);
+    REQUIRE(reloaded.has_value());
+    CHECK(reloaded->certificate.bytes() == bytes);
+
+    // What cannot be signed is refused, and nothing is written.
+    std::filesystem::remove(path);
+    auto const refused = [&](node::sv2_settings const& settings, std::string const& key,
+        char const* reason) {
+        auto const result = sign_noise_certificate_file(settings, files.directory, key, 5000);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().find(reason) != std::string::npos);
+        CHECK_FALSE(std::filesystem::exists(path));
+    };
+    refused(signing, hex.substr(1), "64 hexadecimal digits");
+    refused(signing, "not hexadecimal", "64 hexadecimal digits");
+    auto changed = signing;
+    changed.certificate_file.clear();
+    refused(changed, hex, "sv2.certificate_file");
+    changed = signing;
+    changed.certificate_validity_seconds = 0;
+    refused(changed, hex, "sv2.certificate_validity_seconds");
+    changed = signing;
+    changed.authority_key_file = (files.directory / "missing.key").string();
+    refused(changed, hex, "missing.key");
 }
 
 TEST_CASE("Noise refuses missing malformed and tampered offline certificates", "[sv2 noise]") {

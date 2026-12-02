@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include <kth/node/settings.hpp>
 #include <kth/node/sv2/noise.hpp>
@@ -66,6 +67,18 @@ struct noise_credentials {
 [[nodiscard]]
 std::expected<noise_credentials, std::string> load_noise_credentials(sv2_settings const& settings,
     uint32_t now);
+
+// `kth --sv2-sign-certificate`, for a node whose authority key is kept off
+// it (sv2.certificate_file): run where that key is. Signs a certificate for
+// the provider's static public key, in hex as the node logs it, with the
+// authority's secret key in sv2.authority_key_file, and writes it to
+// sv2.certificate_file, which must not exist yet. Relative paths are taken
+// from `data_directory`, as the node takes them. The certificate is valid
+// from an hour before `now` for sv2.certificate_validity_seconds, the window
+// the node gives the ones it signs. The answer says what was written.
+[[nodiscard]]
+std::expected<std::string, std::string> sign_noise_certificate_file(sv2_settings const& settings,
+    std::filesystem::path const& data_directory, std::string_view static_public_key, uint32_t now);
 
 } // namespace kth::node::sv2
 

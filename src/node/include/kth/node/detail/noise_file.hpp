@@ -81,18 +81,19 @@ std::expected<byte_array<Size>, std::string> read_noise_file(Operations& operati
     return bytes;
 }
 
-// Writes a new secret to `path` only while no file is there. The secret goes
-// to a temporary file beside it, created owner-only, written in full and
-// flushed to disk; then the temporary file is linked to `path`, which fails
-// if a file appeared there meanwhile, and the directory is flushed. A rename
-// would replace such a file. The temporary name is removed on every path: a
-// failed write leaves nothing at `path`, so the next start creates the key
-// again instead of refusing a short file. False when a file was already at
-// `path`, which is then left as it is.
+// Writes `bytes` to a new file at `path` only while no file is there: a
+// secret key, or a certificate signed offline. The bytes go to a temporary
+// file beside it, created owner-only, written in full and flushed to disk;
+// then the temporary file is linked to `path`, which fails if a file appeared
+// there meanwhile, and the directory is flushed. A rename would replace such
+// a file. The temporary name is removed on every path: a failed write leaves
+// nothing at `path`, so the next start creates the key again instead of
+// refusing a short file. False when a file was already at `path`, which is
+// then left as it is.
 template <typename Operations>
 [[nodiscard]]
-std::expected<bool, std::string> create_noise_secret(Operations& operations,
-    std::filesystem::path const& path, hash_digest const& secret) {
+std::expected<bool, std::string> create_noise_file(Operations& operations,
+    std::filesystem::path const& path, byte_span bytes) {
     auto const temporary = operations.create_temporary(path);
     if ( ! temporary) return std::unexpected(noise_file_error("cannot create a temporary file beside",
         path, temporary.error()));
@@ -107,8 +108,8 @@ std::expected<bool, std::string> create_noise_secret(Operations& operations,
         return std::unexpected(noise_file_error("cannot make owner-only", name, operations.error()));
     }
     size_t written = 0;
-    while (written < secret.size()) {
-        auto const count = operations.write(fd, byte_span{secret}.subspan(written));
+    while (written < bytes.size()) {
+        auto const count = operations.write(fd, bytes.subspan(written));
         if (count == -1 && operations.error() == EINTR) continue;
         if (count <= 0) {
             return std::unexpected(noise_file_error("cannot write", name,
@@ -144,7 +145,7 @@ std::expected<hash_digest, std::string> load_noise_secret(Operations& operations
     if (fd == -1 && operations.error() == ENOENT) {
         auto secret = generate();
         scope_action erase([&] { pseudo_random::wipe(secret); }, true);
-        auto const created = create_noise_secret(operations, path, secret);
+        auto const created = create_noise_file(operations, path, secret);
         if ( ! created) return std::unexpected(created.error());
         if (*created) return secret;
         // Another process created it first; that one is the key.

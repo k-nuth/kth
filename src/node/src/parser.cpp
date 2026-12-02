@@ -150,6 +150,13 @@ void add_command_options(CLI::App& app, configuration& cfg) {
     app.add_flag("--" KTH_SETTINGS_VARIABLE ",-s", cfg.settings,
         "Display all configuration settings.");
 
+#if defined(KTH_WITH_SV2)
+    app.add_option("--sv2-sign-certificate", cfg.sv2_sign_certificate,
+        "Sign a Noise certificate for this Template Provider static public key (64 hex digits, as "
+        "the node logs it) with the authority secret key in sv2.authority_key_file, write it to "
+        "sv2.certificate_file and exit. Run it where the authority key is kept.");
+#endif
+
     app.add_flag("--" KTH_VERSION_VARIABLE ",-v", cfg.version,
         "Display version information.");
 
@@ -576,6 +583,7 @@ bool parser::parse(int argc, char const* argv[], std::ostream& error) {
             merged.help = configured.help;
             merged.settings = configured.settings;
             merged.version = configured.version;
+            merged.sv2_sign_certificate = configured.sv2_sign_certificate;
 #if ! defined(KTH_DB_READONLY)
             merged.initchain = configured.initchain;
             merged.init_and_run = configured.init_and_run;

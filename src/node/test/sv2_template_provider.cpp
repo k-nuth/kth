@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -38,8 +39,11 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <kth/domain/message/transaction.hpp>
+#include <kth/infrastructure/formats/base_16.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
@@ -1347,6 +1351,29 @@ struct test_clock {
     }
 }
 
+// What the provider logs, kept for the case to read.
+struct captured_log {
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink
+        = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+    std::shared_ptr<spdlog::logger> previous = spdlog::default_logger();
+
+    captured_log() {
+        auto installed = std::make_shared<spdlog::logger>("captured", sink);
+        installed->set_level(spdlog::level::trace);
+        spdlog::set_default_logger(installed);
+    }
+    ~captured_log() { spdlog::set_default_logger(previous); }
+    captured_log(captured_log const&) = delete;
+    captured_log& operator=(captured_log const&) = delete;
+
+    [[nodiscard]] size_t count(std::string_view text) const {
+        auto const lines = sink->last_formatted();
+        return size_t(std::count_if(lines.begin(), lines.end(), [text](std::string const& line) {
+            return line.find(text) != std::string::npos;
+        }));
+    }
+};
+
 template_provider_clock provider_clock(std::shared_ptr<test_clock> clock) {
     return {
         [clock]() -> std::expected<uint32_t, noise_error> {
@@ -1760,6 +1787,60 @@ TEST_CASE("sv2 Noise listener refuses handshakes once an offline certificate exp
     noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
     fixture.write(*client, fixture.first_flight(initiator));
     fixture.require_closed(*client);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener warns before an offline certificate ends and says when it has", "[sv2 noise]") {
+    // A certificate valid from 10 seconds before the start to 90 after: less
+    // than half of its window is left 40 seconds in. The provider waits for
+    // each moment on its clock, which this case moves.
+    captured_log log;
+    noise_listener_fixture fixture;
+    auto const now = fixture.clock->unix_now;
+    auto const online = fixture.credentials();
+    REQUIRE(online.authority.has_value());
+    auto const certificate = noise_certificate::sign(online.authority->secret(),
+        online.static_key.public_key(), now - 10, now + 90);
+    REQUIRE(certificate.has_value());
+    fixture.noise_settings.certificate_file = (fixture.chain.dir() / "offline-certificate").string();
+    {
+        auto const bytes = certificate->bytes();
+        std::ofstream output(fixture.noise_settings.certificate_file, std::ios::binary);
+        std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
+        REQUIRE(output.good());
+    }
+    fixture.noise_settings.authority_public_key = noise_authority_key(fixture.authority);
+    fixture.configure(fixture.credentials());
+    auto const port = fixture.start();
+    auto const warning = "sign a new one for the static public key";
+    auto const ended = "every Noise handshake is refused";
+
+    // The watch waits for the middle of the window; nothing is said before.
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 1; }));
+    fixture.drain();
+    CHECK(log.count(warning) == 0);
+    fixture.clock->unix_now = now + 40;
+    fixture.clock->advance(40s);
+    REQUIRE(fixture.wait_until([&] { return log.count(warning) == 1; }));
+    CHECK(log.count(encode_base16(online.static_key.public_key())) >= 1);
+
+    // Handshakes complete until the end of the window.
+    fixture.clock->unix_now = now + 90;
+    auto served = fixture.connect(port);
+    (void)fixture.handshake(*served);
+    CHECK(log.count(ended) == 0);
+
+    fixture.clock->unix_now = now + 91;
+    fixture.clock->advance(51s);
+    REQUIRE(fixture.wait_until([&] { return log.count(ended) == 1; }));
+    // Refused from then on, and said once.
+    auto refused = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*refused, fixture.first_flight(initiator));
+    fixture.require_closed(*refused);
+    CHECK(log.count(ended) == 1);
+    CHECK(log.count("Refusing every Noise handshake") == 0);
+    CHECK(log.count(warning) == 1);
     fixture.stop();
 }
 

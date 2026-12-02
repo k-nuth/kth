@@ -735,6 +735,8 @@ void template_provider::stop() {
     boost::unordered_flat_set<std::shared_ptr<connection>> connections;
     // Closed to end the task that rings work_.
     mining::doorbell work_watch_ends{1};
+    // Closed to end the task that watches an offline certificate.
+    mining::doorbell certificate_watch_ends{1};
     size_t pending = 0;
     bool stopping = false;
     ::asio::steady_timer accept_retry(owner_);
@@ -742,6 +744,7 @@ void template_provider::stop() {
     auto close_owned = [&] {
         stopping = true;
         work_watch_ends.close();
+        certificate_watch_ends.close();
         std::error_code ignored;
         acceptor.close(ignored);
         try {
@@ -823,10 +826,55 @@ void template_provider::stop() {
         spdlog::info("[sv2] Stop received; closing listener and {} connections", connections.size());
         close_owned();
     };
+    // An offline certificate is renewed by its operator, who has to sign a
+    // new one and restart: warned once less than half of its window is left,
+    // and told when it has ended. Online, the node signs its own. Each moment
+    // is waited for on the provider's clock, then the time is read again.
+    auto watch_certificate = [&]() -> ::asio::awaitable<void> {
+        using namespace ::asio::experimental;
+        if ( ! credentials_ || credentials_->authority) co_return;
+        auto const certificate = credentials_->certificate;
+        auto const static_key = encode_base16(credentials_->static_key.public_key());
+        auto const half = certificate.valid_from + (certificate.not_valid_after - certificate.valid_from) / 2;
+        auto const executor = co_await ::asio::this_coro::executor;
+        auto stopped = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(receive(certificate_watch_ends))
+                .async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        // False once the listener stops, or when the clock cannot be read.
+        auto reached = [&](uint64_t moment) -> ::asio::awaitable<bool> {
+            for (;;) {
+                auto const now = clock_.now();
+                if ( ! now) {
+                    spdlog::error("[sv2] Cannot watch the Noise certificate in {}: {}",
+                        settings_.certificate_file, to_string(now.error()));
+                    co_return false;
+                }
+                if (*now >= moment) co_return true;
+                auto const waited = co_await (stopped()
+                    || clock_.wait(std::chrono::seconds(moment - *now)));
+                if (waited.index() == 0) co_return false;
+            }
+        };
+        if ( ! co_await reached(half)) co_return;
+        if (auto const now = clock_.now(); now && *now <= certificate.not_valid_after) {
+            spdlog::warn("[sv2] The Noise certificate in {} ends at {}, in {} seconds; sign a new "
+                "one for the static public key {} and restart before then", settings_.certificate_file,
+                certificate.not_valid_after, certificate.not_valid_after - *now, static_key);
+        }
+        if ( ! co_await reached(uint64_t{certificate.not_valid_after} + 1)) co_return;
+        if ( ! certificate_refusal_logged_) {
+            certificate_refusal_logged_ = true;
+            spdlog::error("[sv2] The Noise certificate in {} ended at {}: every Noise handshake is "
+                "refused until a new one, signed for the static public key {}, is in place and the "
+                "node restarted", settings_.certificate_file, certificate.not_valid_after, static_key);
+        }
+    };
     // Turns each ring of the node's work changes into a wake for every
     // connection; each reads the chain again.
     co_await (accept_connections() && receive_stop()
-        && mining::ring_on_work_changes(work_changes_, work_, work_watch_ends));
+        && mining::ring_on_work_changes(work_changes_, work_, work_watch_ends)
+        && watch_certificate());
     spdlog::info("[sv2] Listener stopped; all connections joined");
     if (failure) std::rethrow_exception(failure);
 }

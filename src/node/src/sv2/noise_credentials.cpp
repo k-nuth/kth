@@ -65,22 +65,23 @@ std::expected<noise_keypair, std::string> secret_keypair(detail::posix_noise_fil
     return std::move(*key);
 }
 
-// The certificate in a file, or the error number of an open that failed, so
-// that a certificate not written yet can be told from one that cannot be read.
-std::expected<noise_certificate, std::pair<int, std::string>> certificate_file(
+// The certificate in a file, or why there is none: not written yet, or a
+// file that cannot be read as one.
+std::expected<noise_certificate, std::string> certificate_file(
     detail::posix_noise_file_operations& operations, std::filesystem::path const& path) {
     // A certificate is public and needs no private mode, but must be a regular
     // file too: a FIFO or a device must not stall the start.
     auto const fd = operations.open_read(path);
     if (fd == -1) {
         auto const code = operations.error();
-        return std::unexpected(std::pair{code, detail::noise_file_error("cannot open", path, code)});
+        if (code == ENOENT) return std::unexpected("there is no certificate at " + path.string());
+        return std::unexpected(detail::noise_file_error("cannot open", path, code));
     }
     auto const bytes = detail::read_noise_file<noise_certificate::size>(operations, fd, path, false);
-    if ( ! bytes) return std::unexpected(std::pair{0, bytes.error()});
+    if ( ! bytes) return std::unexpected(bytes.error());
     auto const certificate = noise_certificate::parse(*bytes);
     if ( ! certificate) {
-        return std::unexpected(std::pair{0, path.string() + ": " + std::string(to_string(certificate.error()))});
+        return std::unexpected(path.string() + ": " + std::string(to_string(certificate.error())));
     }
     return *certificate;
 }
@@ -140,16 +141,17 @@ std::expected<noise_credentials, std::string> load_offline(sv2_settings const& s
         return std::unexpected("sv2.authority_public_key is " + std::string(to_string(pinned.error())));
     }
     auto const certificate = certificate_file(operations, settings.certificate_file);
-    if ( ! certificate && certificate.error().first == ENOENT) {
-        // No certificate yet: the static key is made (or read) so that there
-        // is one to sign, and its public key is the answer.
+    if ( ! certificate) {
+        // No certificate that names a key: none there yet, or a file that
+        // cannot be read as one (empty, the wrong size, a link, unreadable).
+        // The static key is made, or read, so that there is one to sign, and
+        // its public key is in the answer.
         auto const static_key = secret_keypair(operations, settings.static_key_file, true);
-        if ( ! static_key) return std::unexpected(static_key.error());
-        return std::unexpected("there is no certificate at " + settings.certificate_file
-            + "; sign one with the authority key for the static public key "
-            + encode_base16(static_key->public_key()) + " and start again");
+        if ( ! static_key) return std::unexpected(certificate.error() + "; " + static_key.error());
+        return std::unexpected(certificate.error() + "; sign a certificate with the authority key "
+            "for the static public key " + encode_base16(static_key->public_key()) + ", put it at "
+            + settings.certificate_file + " and start again");
     }
-    if ( ! certificate) return std::unexpected(certificate.error().second);
     // A certificate names one static key. A missing key file is not made
     // again: a new key would never match it.
     auto static_key = secret_keypair(operations, settings.static_key_file, false);
@@ -176,6 +178,55 @@ std::filesystem::path anchored(std::string const& path, std::filesystem::path co
 }
 
 } // namespace
+
+std::expected<std::string, std::string> sign_noise_certificate_file(sv2_settings const& settings,
+    std::filesystem::path const& data_directory, std::string_view static_public_key, uint32_t now) {
+#if ! defined(_WIN32)
+    auto const static_public = decode_base16<32>(static_public_key);
+    if ( ! static_public) {
+        return std::unexpected(std::string("the static public key to sign must be 64 hexadecimal "
+            "digits, as the node logs it"));
+    }
+    if (settings.certificate_file.empty()) {
+        return std::unexpected(std::string("sv2.certificate_file names the file to write"));
+    }
+    if (settings.certificate_validity_seconds == 0) {
+        return std::unexpected(std::string("sv2.certificate_validity_seconds must be positive"));
+    }
+    if (settings.certificate_validity_seconds > std::numeric_limits<uint32_t>::max() - now) {
+        return std::unexpected(std::string("sv2.certificate_validity_seconds reaches past the last "
+            "certificate timestamp"));
+    }
+    auto const authority_file = anchored(settings.authority_key_file, data_directory,
+        "sv2_authority_key");
+    auto const certificate_path = anchored(settings.certificate_file, data_directory, "");
+    detail::posix_noise_file_operations operations;
+    auto const authority = secret_keypair(operations, authority_file, false);
+    if ( ! authority) return std::unexpected(authority.error());
+    auto const certificate = sign_certificate(*authority, *static_public, now,
+        settings.certificate_validity_seconds);
+    if ( ! certificate) {
+        return std::unexpected("cannot sign a certificate: " + std::string(to_string(certificate.error())));
+    }
+    auto const bytes = certificate->bytes();
+    auto const written = detail::create_noise_file(operations, certificate_path, bytes);
+    if ( ! written) return std::unexpected(written.error());
+    if ( ! *written) {
+        return std::unexpected(certificate_path.string() + " already exists, and is not replaced");
+    }
+    return "wrote " + certificate_path.string() + ": a certificate for the static public key "
+        + encode_base16(*static_public) + ", valid from " + std::to_string(certificate->valid_from)
+        + " to " + std::to_string(certificate->not_valid_after) + ", signed by the authority "
+        + noise_authority_key(authority->public_key());
+#else
+    (void)settings;
+    (void)data_directory;
+    (void)static_public_key;
+    (void)now;
+    return std::unexpected(std::string("Noise key files need POSIX owner-only permissions, "
+        "which this build does not have"));
+#endif
+}
 
 std::expected<noise_certificate, noise_error> noise_credentials::certificate_at(uint32_t now) {
     if ( ! authority) {
