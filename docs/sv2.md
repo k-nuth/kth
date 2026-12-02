@@ -11,7 +11,8 @@ with the Conan option `sv2`, off by default.
 conan install . -o sv2=True ...
 ```
 
-A build without it refuses to start with `sv2.enabled = true`.
+A build without it refuses to start with `sv2.enabled = true` or
+`sv2.noise = true`.
 
 ## Running
 
@@ -36,8 +37,7 @@ localhost or another trusted interface.
 With `sv2.noise = true` every connection completes the
 `Noise_NX_Secp256k1+EllSwift_ChaChaPoly_SHA256` handshake (sv2-spec 4) before
 `SetupConnection`, and both the six-byte frame header and every payload are
-then encrypted and authenticated. There is no plaintext fallback: a client that
-sends anything else is closed. Pools and Job Declarators that reach their
+then encrypted and authenticated. Pools and Job Declarators that reach their
 Template Provider over a network need it.
 
 ```ini
@@ -45,9 +45,17 @@ sv2.enabled = true
 sv2.noise   = true
 ```
 
+There is no plaintext fallback. The first 64 bytes a client sends are always
+taken as its handshake key, so a plaintext client never gets an SV2 message:
+one that sends fewer than 64 bytes gets no answer and is closed at the setup
+deadline below, or when it closes its side; one that sends 64 bytes or more
+gets the provider's 234-byte handshake answer, and is closed when the bytes
+after them fail as an encrypted frame, or at the setup deadline.
+
 Noise is off by default, so a node that served plaintext clients keeps serving
 them after an upgrade. Turning it on is a step for the operator anyway: every
-client has to be given the authority public key below.
+client has to be given the authority public key below. A build without the
+option refuses `sv2.noise = true`, as it refuses `sv2.enabled = true`.
 
 A connection has 30 seconds to complete the handshake, `SetupConnection` and its
 first `CoinbaseOutputConstraints`. Noise does not authenticate the client, so a
@@ -56,8 +64,9 @@ deadline as one that never sends its constraints.
 
 ### Keys
 
-On the first start with Noise, Knuth creates two raw 32-byte secp256k1 secret
-keys with owner-only permissions (`0600`) in its data directory (`db.directory`):
+On the first start with Noise and no `sv2.certificate_file`, Knuth creates two
+raw 32-byte secp256k1 secret keys with owner-only permissions (`0600`) in its
+data directory (`db.directory`):
 
 - `sv2_static_key`, the provider's static key;
 - `sv2_authority_key`, the authority's key, which signs the provider's
@@ -67,14 +76,17 @@ They are kept with the chain, so a node started from another directory keeps
 its identity. Other paths can be given with `sv2.static_key_file` and
 `sv2.authority_key_file`; a relative path is taken from the data directory, and
 its parent directory must exist. A key is written to a temporary file beside
-it, flushed to disk and only then given its name, so a write that fails or is
-interrupted never leaves a short key behind.
+it, `<key>.tmp.<process id>.<random>`, flushed to disk and only then given its
+name, so a write that fails or is interrupted never leaves a short key behind.
+A start that is killed before it removes the temporary file leaves it, with the
+whole key in it; the next start removes it, unless the process that wrote it
+still runs.
 
-An existing key file must hold exactly one valid secret key, belong to the
-node's user and have no group or other permissions. The file itself must not
-be a symbolic link; the directories on its path may be. A file that does not
-pass is refused and never replaced. Back up both keys: a new authority key
-changes what every client has to pin.
+An existing key file must hold exactly one valid secret key, be a regular file,
+belong to the node's user and have no group or other permissions. The file
+itself must not be a symbolic link; the directories on its path may be. A file
+that does not pass is refused and never replaced. Back up both keys: a new
+authority key changes what every client has to pin.
 
 Startup logs `Noise authority public key: <key>`. Give that key to the Job
 Declarator or pool over a trusted channel and configure it as the client's
@@ -86,50 +98,82 @@ take a URL carry the key in its path, for example:
 stratum2+tcp://your-node:8442/<authority-public-key>
 ```
 
-`sv2.authority_public_key` may also be set beside the authority key file; the
-node then refuses to start if the file holds another key.
+`sv2.authority_public_key` may also be set beside the authority key file. The
+node then never creates an authority key: the file must already hold the
+secret key of that public key, and the node refuses to start without it or
+with another key in it.
 
 ### Certificates
 
 With the authority key on the node, Knuth signs a certificate for its static
-key at start-up and signs a new one when less than half of its lifetime is
-left, so every handshake shows one with at least half a lifetime ahead and a
-node that runs for months keeps working. Each certificate starts one hour
-before the node's clock, so a client whose clock is a little behind still takes
-it, and lasts `sv2.certificate_validity_seconds` (default 2592000, 30 days).
+key at start-up. Each certificate starts one hour before the node's clock, so a
+client whose clock is a little behind still takes it, and ends
+`sv2.certificate_validity_seconds` (default 2592000, 30 days) after it. The
+first handshake once less than half of `sv2.certificate_validity_seconds` is
+left before that end signs a new one, so every handshake shows a certificate
+with at least half a lifetime ahead and a node that runs for months keeps
+working.
 
-To keep the authority key off the node, give a certificate signed elsewhere
+### Certificates signed offline
+
+To keep the authority key off the node, give it a certificate signed elsewhere
 and the authority public key instead:
 
 ```ini
-sv2.certificate_file     = provider.cert
+sv2.certificate_file     = provider.cert   # provider.cert in the data directory
 sv2.authority_public_key = <authority-public-key>
 ```
 
-Knuth then never opens or creates an authority key file. The certificate file
-holds exactly the 74 bytes of `SIGNATURE_NOISE_MESSAGE` (sv2-spec 4.5.2): the
-version as a little-endian U16 (zero), `valid_from` and `not_valid_after` as
-U32, then a 64-byte BIP340 signature by the authority of the SHA-256 of the
-first ten bytes followed by the provider's 32-byte x-only static public key.
-BIP340 is not the Schnorr scheme of BCH transactions.
+A relative `sv2.certificate_file` is taken from the data directory, as the key
+files are. Knuth then never opens or creates an authority key file. The
+certificate file must be a regular file, and not a symbolic link itself, holding
+exactly the 74 bytes of `SIGNATURE_NOISE_MESSAGE` (sv2-spec 4.5.2): the version
+as a little-endian U16 (zero), `valid_from` and `not_valid_after` as U32, then a
+64-byte BIP340 signature by the authority of the SHA-256 of the first ten bytes
+followed by the provider's 32-byte x-only static public key. BIP340 is not the
+Schnorr scheme of BCH transactions.
 
-The first start with `sv2.certificate_file` and no certificate there yet creates
-the static key and stops with an error that gives its public key in hex: that
-is the key to sign. Once a certificate is there, a missing static key file is
-not created again, since a new key could not match it. On every start the
-signature, the version, the validity window and the static key are checked
-before the listener is bound, and the log gives the static public key and the
-end of the certificate. When an offline certificate expires while the node
-runs, every handshake is refused and the log says so; put a renewed one in
-place and restart before then.
+The steps:
+
+1. Start the node with these settings. With no certificate there yet, or a file
+   there that cannot be read as one, it creates the static key and stops with
+   an error that gives its public key in hex: that is the key to sign.
+2. Where the authority key is kept, sign that key with the same binary:
+
+   ```text
+   kth --sv2-sign-certificate <static public key> \
+       --sv2.authority_key_file /secure/sv2_authority_key \
+       --sv2.certificate_file /secure/provider.cert
+   ```
+
+   It reads the authority's secret key, writes the certificate and exits; it
+   opens no database. The certificate is valid from an hour before that
+   machine's clock for `sv2.certificate_validity_seconds`. It never replaces an
+   existing file, and relative paths are taken from `db.directory` as on the
+   node.
+3. Copy the certificate to `sv2.certificate_file` on the node and start it.
+
+Once a certificate is there, a missing static key file is not created again,
+since a new key could not match it. On every start the signature, the version,
+the validity window and the static key are checked before the chain starts,
+and the log gives the static public key and the end of the certificate. Each
+handshake then checks only the validity window. Once less than half of the
+window is left, or at start-up when it already is, the log warns and names the
+static key to sign again. When the certificate ends while the node runs, every
+handshake is refused, and the log says so once; put a renewed one in place and
+restart before then.
 
 ### Start-up checks
 
 With `sv2.enabled` and `sv2.noise`, the node does not start when its keys or
-its certificate cannot be used: a malformed or unreadable key file, one others
-can read, an authority public key that is malformed or does not match, an
-invalid, expired or mismatched certificate, or a certificate lifetime of zero.
-The log gives the reason.
+its certificate cannot be used. What needs no file is refused when the
+configuration is read, before anything starts: a malformed
+`sv2.authority_public_key`, `sv2.certificate_file` without it, or a lifetime
+of zero for the certificates the node signs. The keys and the certificate are
+read before the chain starts, so a node that cannot use them refuses before it
+opens its database: a malformed or unreadable key file, one others can read, a
+pinned authority key whose file is missing or holds another key, or an
+invalid, expired or mismatched certificate. The log gives the reason.
 
 Key files need POSIX owner-only permissions. A build for Windows refuses
 `sv2.noise`; plaintext still works there.

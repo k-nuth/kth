@@ -48,7 +48,8 @@ struct KND_API sv2_settings {
     bool noise = false;
     /// The Noise key and certificate files. Empty or relative paths are taken
     /// from the data directory: sv2_static_key and sv2_authority_key there by
-    /// default, created on the first start with `noise`.
+    /// default, each created when absent on a start with `noise` (docs/sv2.md
+    /// says when one is not).
     std::string static_key_file;
     std::string authority_key_file;
     /// A certificate signed offline (74 bytes, sv2-spec 4.5.2). With one, the
@@ -56,7 +57,8 @@ struct KND_API sv2_settings {
     /// is required.
     std::string certificate_file;
     /// The authority public key in the sv2-spec 4.7 encoding: required with
-    /// `certificate_file`, and checked against `authority_key_file` otherwise.
+    /// `certificate_file`; otherwise `authority_key_file` must already hold
+    /// its secret key.
     std::string authority_public_key;
     /// The lifetime of the certificates the node signs.
     uint32_t certificate_validity_seconds = 30 * 24 * 60 * 60;

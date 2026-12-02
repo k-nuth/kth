@@ -28,9 +28,10 @@ struct noise_credentials {
     // certificates. Absent with a certificate signed offline.
     std::optional<noise_keypair> authority;
     uint32_t certificate_validity_seconds = 0;
-    // The certificate handshakes show. Online, signed at start-up and signed
-    // again once less than half of its lifetime is left; offline, the one in
-    // sv2.certificate_file.
+    // The certificate handshakes show. Online, signed at start-up and again
+    // at the first handshake once less than half of
+    // certificate_validity_seconds is left before its end; offline, the one
+    // in sv2.certificate_file.
     noise_certificate certificate;
 
     // The certificate for a handshake at `now`: an online one is signed again
