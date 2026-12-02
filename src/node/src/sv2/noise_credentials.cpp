@@ -28,9 +28,14 @@ std::expected<noise_certificate, noise_error> sign_certificate(noise_keypair con
     hash_digest const& static_public, uint32_t now, uint32_t validity) {
     auto const from = now - std::min(now, clock_margin_seconds);
     auto const until = now + std::min(validity, std::numeric_limits<uint32_t>::max() - now);
+    // BIP340's auxiliary randomness, which masks the secret key in the nonce
+    // derivation: not kept once the signature is made.
     hash_digest auxiliary{};
     pseudo_random::fill_bytes(std::as_writable_bytes(std::span{auxiliary}));
-    return noise_certificate::sign(authority.secret(), static_public, from, until, auxiliary);
+    auto signed_certificate = noise_certificate::sign(authority.secret(), static_public, from,
+        until, auxiliary);
+    pseudo_random::wipe(auxiliary);
+    return signed_certificate;
 }
 
 #if ! defined(_WIN32)
@@ -55,6 +60,7 @@ std::expected<noise_keypair, std::string> secret_keypair(detail::posix_noise_fil
     hash_digest entropy{};
     pseudo_random::fill_bytes(std::as_writable_bytes(std::span{entropy}));
     auto key = noise_keypair::create(*secret, entropy);
+    pseudo_random::wipe(entropy);
     if ( ! key) return std::unexpected(path.string() + " does not hold a secp256k1 secret key");
     return std::move(*key);
 }

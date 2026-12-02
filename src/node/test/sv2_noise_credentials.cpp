@@ -11,6 +11,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <system_error>
@@ -178,7 +179,7 @@ struct credential_files {
 
     void write(std::string const& path, byte_span bytes) {
         std::ofstream output(path, std::ios::binary | std::ios::trunc);
-        output.write(reinterpret_cast<char const*>(bytes.data()), std::streamsize(bytes.size()));
+        std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
         output.close();
         REQUIRE(output.good());
         std::filesystem::permissions(path, std::filesystem::perms::owner_read
@@ -668,12 +669,13 @@ TEST_CASE("Noise offline mode names the static key to sign and makes it only wit
     auto const first = load_noise_credentials(files.settings, 150);
     REQUIRE_FALSE(first.has_value());
     CHECK(files.names() == std::vector<std::string>{"static.key"});
-    data_chunk secret(32);
+    data_chunk secret;
     {
         std::ifstream input(files.settings.static_key_file, std::ios::binary);
-        input.read(reinterpret_cast<char*>(secret.data()), std::streamsize(secret.size()));
-        REQUIRE(input.good());
+        std::copy(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>(),
+            std::back_inserter(secret));
     }
+    REQUIRE(secret.size() == 32);
     hash_digest key_secret;
     std::copy(secret.begin(), secret.end(), key_secret.begin());
     auto const provider = noise_keypair::create(key_secret, {});

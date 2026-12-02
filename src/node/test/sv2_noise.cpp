@@ -60,12 +60,11 @@ noise_keys handshake() {
     REQUIRE(first);
     auto const second = responder.respond(*first);
     REQUIRE(second);
-    REQUIRE(initiator.finish(*second));
-    REQUIRE(initiator.keys());
-    REQUIRE(responder.keys());
-    CHECK(initiator.keys()->initiator_to_responder == responder.keys()->initiator_to_responder);
-    CHECK(initiator.keys()->responder_to_initiator == responder.keys()->responder_to_initiator);
-    return *initiator.keys();
+    auto const keys = initiator.finish(second->flight);
+    REQUIRE(keys);
+    CHECK(keys->initiator_to_responder == second->keys.initiator_to_responder);
+    CHECK(keys->responder_to_initiator == second->keys.responder_to_initiator);
+    return *keys;
 }
 
 data_chunk frame(size_t size, uint8_t type = 0x71) {
@@ -136,8 +135,6 @@ TEST_CASE("sv2 noise fixed handshake matches its derived transcript", "[sv2 nois
         "d51805e0db453d1bd78f823d9647a18b9399933dd24362de35e69fb92b124d8e");
     noise_initiator initiator(keypair(1), keypair(4).public_key(), now);
     noise_responder responder(keypair(2), keypair(3), cert);
-    REQUIRE_FALSE(initiator.keys());
-    REQUIRE_FALSE(responder.keys());
     auto const first = initiator.start();
     REQUIRE(first);
     CHECK(first->size() == noise_initiator::flight_size);
@@ -146,8 +143,8 @@ TEST_CASE("sv2 noise fixed handshake matches its derived transcript", "[sv2 nois
         "886d626782ac56802494197fe7ef79782c18007cb6f984ec4f42b20b504fce2");
     auto const second = responder.respond(*first);
     REQUIRE(second);
-    CHECK(second->size() == noise_responder::flight_size);
-    CHECK(encode_base16(*second) ==
+    CHECK(second->flight.size() == noise_responder::flight_size);
+    CHECK(encode_base16(second->flight) ==
         "032e60917768a3f77bdaa25c3f291bf425b1416d67b22da48021bfcd508be8d6a"
         "8c3a5d674d012582483ee25ef47e891ac0f7374ba0a4fb006ae198175aa3b00"
         "6d76bf70a68c247a586268e94b181fa020a89f1ffa6139050ec39fcc4e7e3248e"
@@ -156,16 +153,15 @@ TEST_CASE("sv2 noise fixed handshake matches its derived transcript", "[sv2 nois
         "b29acfab4fda5899026ced46aa22dc68544c1dd89c1a698d65f83316fa78f1ed6"
         "3e6af58ef5f1d259e5186d9534e78dccddbb3c076b3e72b1b6fa3b2251c4e0"
         "a121557e301260074a2");
-    REQUIRE(initiator.finish(*second));
-    REQUIRE(initiator.keys());
-    REQUIRE(responder.keys());
-    CHECK(encode_base16(initiator.keys()->initiator_to_responder) ==
+    auto const keys = initiator.finish(second->flight);
+    REQUIRE(keys);
+    CHECK(encode_base16(keys->initiator_to_responder) ==
         "b353d8554e15e69e9ef7b7d24ecce7dcf569b169cd1f4f108e613ba39ae0804e");
-    CHECK(encode_base16(initiator.keys()->responder_to_initiator) ==
+    CHECK(encode_base16(keys->responder_to_initiator) ==
         "2cfaf4454b56d19f9bd984af648a47417e9458bd3381905a1c498672f7c20c9b");
-    CHECK(initiator.keys()->initiator_to_responder == responder.keys()->initiator_to_responder);
-    CHECK(initiator.keys()->responder_to_initiator == responder.keys()->responder_to_initiator);
-    auto const again = initiator.finish(*second);
+    CHECK(keys->initiator_to_responder == second->keys.initiator_to_responder);
+    CHECK(keys->responder_to_initiator == second->keys.responder_to_initiator);
+    auto const again = initiator.finish(second->flight);
     REQUIRE_FALSE(again);
     CHECK(again.error() == noise_error::handshake_used);
     CHECK_FALSE(initiator.start());
@@ -362,11 +358,10 @@ TEST_CASE("sv2 noise authenticates the first flight and both second flight tags"
         (*first)[position] ^= 1;
         auto const second = responder.respond(*first);
         REQUIRE(second);
-        auto const finished = initiator.finish(*second);
+        auto const finished = initiator.finish(second->flight);
         REQUIRE_FALSE(finished);
         CHECK(finished.error() == noise_error::authentication);
-        CHECK_FALSE(initiator.keys());
-        CHECK_FALSE(initiator.finish(*second));
+        CHECK_FALSE(initiator.finish(second->flight));
     }
     for (size_t const position : {size_t{0}, size_t{63}, size_t{64}, size_t{128},
                                   size_t{143}, size_t{144}, size_t{218}, size_t{233}}) {
@@ -377,9 +372,8 @@ TEST_CASE("sv2 noise authenticates the first flight and both second flight tags"
         REQUIRE(first);
         auto second = responder.respond(*first);
         REQUIRE(second);
-        (*second)[position] ^= 1;
-        CHECK_FALSE(initiator.finish(*second));
-        CHECK_FALSE(initiator.keys());
+        second->flight[position] ^= 1;
+        CHECK_FALSE(initiator.finish(second->flight));
     }
 }
 
@@ -395,8 +389,7 @@ TEST_CASE("sv2 noise initiator refuses unauthenticated or out of date certificat
             REQUIRE(first);
             auto const second = responder.respond(*first);
             REQUIRE(second);
-            CHECK_FALSE(initiator.finish(*second));
-            CHECK_FALSE(initiator.keys());
+            CHECK_FALSE(initiator.finish(second->flight));
         }
     }
     // A client whose clock is a little behind the signer's, or a little ahead of
@@ -409,8 +402,7 @@ TEST_CASE("sv2 noise initiator refuses unauthenticated or out of date certificat
         REQUIRE(first);
         auto const second = responder.respond(*first);
         REQUIRE(second);
-        CHECK(initiator.finish(*second));
-        CHECK(initiator.keys());
+        CHECK(initiator.finish(second->flight));
     }
     for (int const defect : {0, 1, 2}) {
         auto cert = certificate(defect == 0 ? 6 : 3);
@@ -422,11 +414,10 @@ TEST_CASE("sv2 noise initiator refuses unauthenticated or out of date certificat
         REQUIRE(first);
         auto const second = responder.respond(*first);
         REQUIRE(second);
-        auto const finished = initiator.finish(*second);
+        auto const finished = initiator.finish(second->flight);
         REQUIRE_FALSE(finished);
         CHECK(finished.error() == (defect == 2 ? noise_error::certificate_version
                                                : noise_error::certificate_signature));
-        CHECK_FALSE(initiator.keys());
     }
 }
 
@@ -436,7 +427,6 @@ TEST_CASE("sv2 noise handshakes are single use and require exact flight lengths"
         auto const refused = responder.respond(data_chunk(size));
         REQUIRE_FALSE(refused);
         CHECK(refused.error() == noise_error::flight_size);
-        CHECK_FALSE(responder.keys());
         auto const again = responder.respond(keypair(1).ellswift());
         REQUIRE_FALSE(again);
         CHECK(again.error() == noise_error::handshake_used);
@@ -447,7 +437,6 @@ TEST_CASE("sv2 noise handshakes are single use and require exact flight lengths"
         auto const refused = initiator.finish(data_chunk(size));
         REQUIRE_FALSE(refused);
         CHECK(refused.error() == noise_error::flight_size);
-        CHECK_FALSE(initiator.keys());
         CHECK_FALSE(initiator.finish(data_chunk(234)));
     }
     noise_initiator unstarted(keypair(1), keypair(4).public_key(), now);
@@ -662,64 +651,58 @@ TEST_CASE("sv2 noise transport preserves payload bounds and exact frame lengths"
     require_receive_closed(strict);
 }
 
-TEST_CASE("sv2 noise transport refuses exhausted nonces without wrapping", "[sv2 noise]") {
+TEST_CASE("sv2 noise cipher refuses exhausted nonces without wrapping", "[sv2 noise]") {
+    // Counting cannot reach the end of the nonces, so a cipher is set there.
+    // The transport takes every nonce from its two ciphers and asks
+    // has_nonces for all the blocks of a frame before sealing its header.
     auto const keys = handshake();
-    auto const empty = frame(0);
     auto const payload = frame(1);
     auto const limit = std::numeric_limits<uint64_t>::max();
-    auto exhausted_sender = noise_detail::transport_at(keys, true, u24_max, limit, 0);
-    auto const refused = exhausted_sender.encrypt_frame(empty);
+
+    noise_detail::noise_cipher exhausted;
+    exhausted.key = keys.initiator_to_responder;
+    exhausted.nonce = limit;
+    CHECK_FALSE(exhausted.has_nonces(1));
+    auto const refused = exhausted.encrypt({}, payload);
     REQUIRE_FALSE(refused);
     CHECK(refused.error() == noise_error::nonce_exhausted);
-    require_send_closed(exhausted_sender, empty);
-    noise_transport sender(keys, true, u24_max);
-    auto const wire = sender.encrypt_frame(empty);
-    REQUIRE(wire);
-    auto exhausted_receiver = noise_detail::transport_at(keys, false, u24_max, 0, limit);
-    auto const unopened = exhausted_receiver.feed(*wire);
-    REQUIRE_FALSE(unopened.status);
-    CHECK(unopened.status.error() == noise_error::nonce_exhausted);
-    require_receive_closed(exhausted_receiver);
+    CHECK(exhausted.nonce == limit);
 
-    auto last_sender = noise_detail::transport_at(keys, true, u24_max, limit - 1, 0);
-    auto last_receiver = noise_detail::transport_at(keys, false, u24_max, 0, limit - 1);
-    auto const last = last_sender.encrypt_frame(empty);
-    REQUIRE(last);
-    auto const received = last_receiver.feed(*last);
-    REQUIRE(received.status);
-    REQUIRE(received.frames.size() == 1);
-    CHECK(received.frames.front() == empty);
-    CHECK_FALSE(last_sender.encrypt_frame(empty));
-    CHECK_FALSE(last_receiver.feed(*last).status);
-
-    // A header and payload need two nonces. Finishing the header at the
-    // last legal nonce cannot permit its payload to wrap back to zero.
-    auto partial_sender = noise_detail::transport_at(keys, true, u24_max, limit - 1, 0);
-    CHECK_FALSE(partial_sender.encrypt_frame(payload));
-    auto sealed_header = chacha20_poly1305_encrypt(keys.initiator_to_responder,
-        nonce(limit - 1), {}, byte_span(payload).first(message_header::size));
-    sealed_header.resize(sealed_header.size() + 17);
-    auto partial_receiver = noise_detail::transport_at(keys, false, u24_max, 0, limit - 1);
-    CHECK_FALSE(partial_receiver.feed(sealed_header).status);
-    require_receive_closed(partial_receiver);
-
-    kth::node::sv2::noise_detail::noise_cipher cipher;
-    cipher.key = keys.initiator_to_responder;
-    auto const sealed = cipher.encrypt({}, payload);
+    // The last nonce seals one message, and a header and its payload, which
+    // need two, are refused there: the payload cannot wrap back to zero.
+    noise_detail::noise_cipher last;
+    last.key = keys.initiator_to_responder;
+    last.nonce = limit - 1;
+    CHECK(last.has_nonces(1));
+    CHECK_FALSE(last.has_nonces(2));
+    auto const sealed = last.encrypt({}, payload);
     REQUIRE(sealed);
-    CHECK(cipher.nonce == 1);
-    kth::node::sv2::noise_detail::noise_cipher opener;
-    opener.key = cipher.key;
+    CHECK(last.nonce == limit);
+    CHECK(*sealed == chacha20_poly1305_encrypt(keys.initiator_to_responder, nonce(limit - 1), {},
+        payload));
+    CHECK_FALSE(last.encrypt({}, payload));
+    CHECK(last.nonce == limit);
+
+    noise_detail::noise_cipher opener;
+    opener.key = keys.initiator_to_responder;
+    opener.nonce = limit - 1;
     auto bad = *sealed;
     bad.back() ^= 1;
     auto const tampered = opener.decrypt({}, bad);
     REQUIRE_FALSE(tampered);
     CHECK(tampered.error() == noise_error::authentication);
-    CHECK(opener.nonce == 0);
-    CHECK(opener.decrypt({}, *sealed));
-    CHECK(opener.nonce == 1);
-    opener.nonce = limit;
-    CHECK_FALSE(opener.decrypt({}, *sealed));
+    CHECK(opener.nonce == limit - 1);
+    auto const truncated = opener.decrypt({}, byte_span(*sealed).first(poly1305_tag_size - 1));
+    REQUIRE_FALSE(truncated);
+    CHECK(truncated.error() == noise_error::truncated);
+    CHECK(opener.nonce == limit - 1);
+    auto const opened = opener.decrypt({}, *sealed);
+    REQUIRE(opened);
+    CHECK(*opened == payload);
+    CHECK(opener.nonce == limit);
+    auto const after = opener.decrypt({}, *sealed);
+    REQUIRE_FALSE(after);
+    CHECK(after.error() == noise_error::nonce_exhausted);
     CHECK(opener.nonce == limit);
 }
 
@@ -729,7 +712,7 @@ TEST_CASE("sv2 noise errors have a description for the log", "[sv2 noise]") {
             noise_error::malformed_certificate, noise_error::certificate_version,
             noise_error::certificate_out_of_date, noise_error::certificate_signature,
             noise_error::flight_size, noise_error::handshake_used, noise_error::authentication,
-            noise_error::malformed_frame, noise_error::frame_too_large, noise_error::nonce_exhausted,
+            noise_error::truncated, noise_error::malformed_frame, noise_error::frame_too_large, noise_error::nonce_exhausted,
             noise_error::closed, noise_error::clock_out_of_range}) {
         CHECK_FALSE(to_string(error).empty());
         CHECK(to_string(error) != to_string(noise_error(int(error) + 100)));

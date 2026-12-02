@@ -15,6 +15,7 @@
 #include <exception>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1328,9 +1329,9 @@ struct noise_listener_fixture : listener_fixture {
         write(client, byte_span(*first).subspan(13));
         auto const second = read(client, noise_responder::flight_size);
         REQUIRE_FALSE(second->error);
-        REQUIRE(initiator.finish(second->bytes).has_value());
-        REQUIRE(initiator.keys().has_value());
-        return noise_transport(*initiator.keys(), true, u24_max);
+        auto const keys = initiator.finish(second->bytes);
+        REQUIRE(keys.has_value());
+        return noise_transport(*keys, true, u24_max);
     }
 
     template <typename Message>
@@ -1562,7 +1563,7 @@ TEST_CASE("sv2 Noise listener refuses handshakes once an offline certificate exp
     {
         auto const bytes = certificate->bytes();
         std::ofstream output(fixture.noise_settings.certificate_file, std::ios::binary);
-        output.write(reinterpret_cast<char const*>(bytes.data()), std::streamsize(bytes.size()));
+        std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
         REQUIRE(output.good());
     }
     fixture.noise_settings.authority_public_key = noise_authority_key(fixture.authority);

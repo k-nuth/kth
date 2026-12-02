@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +39,7 @@ enum class noise_error {
     flight_size,                // a handshake message of the wrong length
     handshake_used,             // a handshake object used again, or out of order
     authentication,             // a tag that does not authenticate its bytes
+    truncated,                  // a ciphertext shorter than its tag
     malformed_frame,            // a frame whose header does not give its payload's length
     frame_too_large,            // a received frame over the session's bound
     nonce_exhausted,            // no nonce left in that direction
@@ -111,6 +111,10 @@ struct noise_cipher {
     uint64_t nonce = 0;
     ~noise_cipher();
 
+    // Whether `count` more messages can be sealed or opened. Noise reserves
+    // UINT64_MAX for rekeying, so the last message takes UINT64_MAX - 1.
+    [[nodiscard]] bool has_nonces(uint64_t count) const;
+
     [[nodiscard]] std::expected<data_chunk, noise_error> encrypt(byte_span ad, byte_span plaintext);
     [[nodiscard]] std::expected<data_chunk, noise_error> decrypt(byte_span ad, byte_span ciphertext);
 };
@@ -130,16 +134,10 @@ struct noise_symmetric_state {
     noise_cipher cipher;
 };
 
-// A transport whose counters start at the given nonces, for the tests of
-// nonce exhaustion, which counting cannot reach. Never two senders with the
-// same key and nonce.
-[[nodiscard]] noise_transport transport_at(noise_keys const& keys, bool initiator,
-    uint32_t max_receive_payload, uint64_t send_nonce, uint64_t receive_nonce);
-
 } // namespace noise_detail
 
-// Each object performs one handshake. Failure consumes it, and keys become
-// available only after the complete flight has been authenticated.
+// Each object performs one handshake. Failure consumes it, and keys are
+// returned only once the complete flight has been authenticated.
 struct noise_initiator {
     static constexpr size_t flight_size = 64;
 
@@ -147,8 +145,8 @@ struct noise_initiator {
     noise_initiator(noise_initiator const&) = delete;
     noise_initiator& operator=(noise_initiator const&) = delete;
     [[nodiscard]] std::expected<data_chunk, noise_error> start();
-    [[nodiscard]] std::expected<void, noise_error> finish(byte_span response);
-    [[nodiscard]] std::optional<noise_keys> const& keys() const { return keys_; }
+    // The transport keys, once the responder's flight has authenticated.
+    [[nodiscard]] std::expected<noise_keys, noise_error> finish(byte_span response);
 
 private:
     noise_keypair ephemeral_;
@@ -157,7 +155,12 @@ private:
     bool started_ = false;
     bool finished_ = false;
     noise_detail::noise_symmetric_state state_;
-    std::optional<noise_keys> keys_;
+};
+
+// The responder's flight, and the transport keys it leads to.
+struct noise_response {
+    data_chunk flight;
+    noise_keys keys;
 };
 
 struct noise_responder {
@@ -167,8 +170,7 @@ struct noise_responder {
         noise_certificate certificate);
     noise_responder(noise_responder const&) = delete;
     noise_responder& operator=(noise_responder const&) = delete;
-    [[nodiscard]] std::expected<data_chunk, noise_error> respond(byte_span request);
-    [[nodiscard]] std::optional<noise_keys> const& keys() const { return keys_; }
+    [[nodiscard]] std::expected<noise_response, noise_error> respond(byte_span request);
 
 private:
     noise_keypair ephemeral_;
@@ -176,7 +178,6 @@ private:
     noise_certificate certificate_;
     bool used_ = false;
     noise_detail::noise_symmetric_state state_;
-    std::optional<noise_keys> keys_;
 };
 
 // What a read gave: the frames that authenticated, in order, and whether the
@@ -209,9 +210,6 @@ struct noise_transport {
     [[nodiscard]] noise_received feed(byte_span ciphertext);
 
 private:
-    friend noise_transport noise_detail::transport_at(noise_keys const& keys, bool initiator,
-        uint32_t max_receive_payload, uint64_t send_nonce, uint64_t receive_nonce);
-
     noise_error fail_send(noise_error error);
     noise_error fail_receive(noise_error error);
 

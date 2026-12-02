@@ -105,6 +105,7 @@ std::string_view to_string(noise_error error) {
         case noise_error::flight_size: return "a handshake message of the wrong length";
         case noise_error::handshake_used: return "a handshake already used";
         case noise_error::authentication: return "bytes that do not authenticate";
+        case noise_error::truncated: return "a ciphertext shorter than its tag";
         case noise_error::malformed_frame: return "a frame whose header does not give its length";
         case noise_error::frame_too_large: return "a frame over the payload limit";
         case noise_error::nonce_exhausted: return "no nonce left";
@@ -249,22 +250,30 @@ noise_cipher::~noise_cipher() {
     pseudo_random::wipe(key);
 }
 
+bool noise_cipher::has_nonces(uint64_t count) const {
+    return count <= nonce_limit - nonce;
+}
+
 std::expected<data_chunk, noise_error> noise_cipher::encrypt(byte_span ad, byte_span plaintext) {
     // Noise reserves UINT64_MAX for rekeying. It must never encrypt a message.
-    if (nonce == nonce_limit) return std::unexpected(noise_error::nonce_exhausted);
+    if ( ! has_nonces(1)) return std::unexpected(noise_error::nonce_exhausted);
     return chacha20_poly1305_encrypt(key, nonce_bytes(nonce++), ad, plaintext);
 }
 
 std::expected<data_chunk, noise_error> noise_cipher::decrypt(byte_span ad, byte_span ciphertext) {
-    if (nonce == nonce_limit) return std::unexpected(noise_error::nonce_exhausted);
+    if ( ! has_nonces(1)) return std::unexpected(noise_error::nonce_exhausted);
     auto result = chacha20_poly1305_decrypt(key, nonce_bytes(nonce), ad, ciphertext);
-    if ( ! result) return std::unexpected(noise_error::authentication);
+    if ( ! result) {
+        return std::unexpected(result.error() == chacha20_poly1305_error::truncated
+            ? noise_error::truncated : noise_error::authentication);
+    }
     ++nonce;
     return std::move(*result);
 }
 
 noise_symmetric_state::noise_symmetric_state() {
-    auto const name = byte_span{reinterpret_cast<uint8_t const*>(protocol.data()), protocol.size()};
+    // The protocol name as bytes, each char converted on its own.
+    data_chunk const name(protocol.begin(), protocol.end());
     chaining_key = sha256_hash(name);
     // MixHash of the empty prologue.
     hash = sha256_hash(chaining_key);
@@ -307,14 +316,6 @@ noise_keys noise_symmetric_state::split() const {
     return result;
 }
 
-noise_transport transport_at(noise_keys const& keys, bool initiator,
-    uint32_t max_receive_payload, uint64_t send_nonce, uint64_t receive_nonce) {
-    noise_transport result(keys, initiator, max_receive_payload);
-    result.send_.nonce = send_nonce;
-    result.receive_.nonce = receive_nonce;
-    return result;
-}
-
 } // namespace noise_detail
 
 noise_initiator::noise_initiator(noise_keypair ephemeral,
@@ -327,7 +328,6 @@ noise_initiator::noise_initiator(noise_keypair ephemeral,
 std::expected<data_chunk, noise_error> noise_initiator::start() {
     if (started_ || finished_) {
         finished_ = true;
-        keys_.reset();
         return std::unexpected(noise_error::handshake_used);
     }
     started_ = true;
@@ -336,10 +336,9 @@ std::expected<data_chunk, noise_error> noise_initiator::start() {
     return data_chunk(ephemeral_.ellswift().begin(), ephemeral_.ellswift().end());
 }
 
-std::expected<void, noise_error> noise_initiator::finish(byte_span response) {
+std::expected<noise_keys, noise_error> noise_initiator::finish(byte_span response) {
     auto const ready = started_ && ! finished_;
     finished_ = true;
-    keys_.reset();
     if ( ! ready) return std::unexpected(noise_error::handshake_used);
     if (response.size() != noise_responder::flight_size) {
         return std::unexpected(noise_error::flight_size);
@@ -368,8 +367,7 @@ std::expected<void, noise_error> noise_initiator::finish(byte_span response) {
     auto const verified = certificate->verify(authority_, xonly(remote_static), now_,
         certificate_clock_leeway_seconds);
     if ( ! verified) return std::unexpected(verified.error());
-    keys_ = state_.split();
-    return {};
+    return state_.split();
 }
 
 noise_responder::noise_responder(noise_keypair ephemeral, noise_keypair static_key,
@@ -379,10 +377,9 @@ noise_responder::noise_responder(noise_keypair ephemeral, noise_keypair static_k
     , certificate_(certificate)
 {}
 
-std::expected<data_chunk, noise_error> noise_responder::respond(byte_span request) {
+std::expected<noise_response, noise_error> noise_responder::respond(byte_span request) {
     auto const ready = ! used_;
     used_ = true;
-    keys_.reset();
     if ( ! ready) return std::unexpected(noise_error::handshake_used);
     if (request.size() != noise_initiator::flight_size) {
         return std::unexpected(noise_error::flight_size);
@@ -403,9 +400,9 @@ std::expected<data_chunk, noise_error> noise_responder::respond(byte_span reques
     pseudo_random::wipe(shared);
     auto const encrypted_certificate = state_.encrypt(certificate_.bytes());
     if ( ! encrypted_certificate) return std::unexpected(encrypted_certificate.error());
-    auto response = build_chunk({ephemeral_.ellswift(), *encrypted_static, *encrypted_certificate});
-    keys_ = state_.split();
-    return response;
+    return noise_response{
+        build_chunk({ephemeral_.ellswift(), *encrypted_static, *encrypted_certificate}),
+        state_.split()};
 }
 
 noise_transport::noise_transport(noise_keys const& keys, bool initiator,
@@ -456,7 +453,7 @@ std::expected<data_chunk, noise_error> noise_transport::encrypt_frame(byte_span 
     }
     auto const payload = plaintext.subspan(message_header::size);
     auto const blocks = 1 + (payload.size() + max_chunk_size - 1) / max_chunk_size;
-    if (blocks > nonce_limit - send_.nonce) {
+    if ( ! send_.has_nonces(blocks)) {
         return std::unexpected(fail_send(noise_error::nonce_exhausted));
     }
     auto bytes = send_.encrypt({}, plaintext.first(message_header::size));

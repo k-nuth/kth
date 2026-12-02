@@ -392,18 +392,12 @@ template_provider::template_provider(sv2_settings const& settings,
     // A new ephemeral key and two ECDH for every handshake: on the node's
     // executor, so that a burst of handshakes does not hold owner_, which
     // serves every connection. The static key does not change once loaded.
-    struct answer {
-        data_chunk flight;
-        noise_keys keys;
-    };
     auto const& static_key = credentials_->static_key;
     auto response = co_await ::asio::co_spawn(executor_,
         [&static_key, &first, shown = *certificate]()
-            -> ::asio::awaitable<std::expected<answer, noise_error>> {
+            -> ::asio::awaitable<std::expected<noise_response, noise_error>> {
             noise_responder responder(noise_keypair::generate(), static_key, shown);
-            auto flight = responder.respond(first);
-            if ( ! flight) co_return std::unexpected(flight.error());
-            co_return answer{std::move(*flight), *responder.keys()};
+            co_return responder.respond(first);
         }, ::asio::use_awaitable);
     if ( ! response) co_return std::unexpected(std::string(to_string(response.error())));
 
