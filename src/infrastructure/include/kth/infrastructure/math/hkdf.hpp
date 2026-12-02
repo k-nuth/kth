@@ -12,7 +12,7 @@
 #endif
 
 #include <cstddef>
-#include <optional>
+#include <expected>
 #include <utility>
 
 #include <kth/infrastructure/define.hpp>
@@ -28,11 +28,16 @@ namespace kth {
 [[nodiscard]]
 KI_API hash_digest hkdf_sha256_extract(byte_span salt, byte_span input_key);
 
-/// `length` bytes of output keying material from `prk` and `info`. At most
-/// 255 * 32 bytes can be derived; a longer request returns nullopt.
+/// Why hkdf_sha256_expand refused a request.
+enum class hkdf_error {
+    output_too_long,    // more than the 255 * 32 bytes HKDF can derive
+};
+
+/// `length` bytes of output keying material from `prk` and `info`, at most
+/// 255 * 32 of them.
 [[nodiscard]]
-KI_API std::optional<data_chunk> hkdf_sha256_expand(hash_digest const& prk, byte_span info,
-    size_t length);
+KI_API std::expected<data_chunk, hkdf_error> hkdf_sha256_expand(hash_digest const& prk,
+    byte_span info, size_t length);
 
 /// Extract, then expand to two 32-byte keys with empty info: the HKDF of the
 /// Noise framework (section 4.3), which derives a chaining key and a cipher key.

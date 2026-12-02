@@ -66,7 +66,9 @@ TEST_CASE("hkdf sha256 matches RFC 5869 appendix A", "[hkdf]") {
 TEST_CASE("hkdf sha256 refuses more than 255 blocks of output", "[hkdf]") {
     hash_digest const prk{};
     CHECK(hkdf_sha256_expand(prk, {}, 255 * 32));
-    CHECK_FALSE(hkdf_sha256_expand(prk, {}, 255 * 32 + 1));
+    auto const refused = hkdf_sha256_expand(prk, {}, 255 * 32 + 1);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() == hkdf_error::output_too_long);
     auto const none = hkdf_sha256_expand(prk, {}, 0);
     REQUIRE(none);
     CHECK(none->empty());

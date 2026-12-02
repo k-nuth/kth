@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include <kth/infrastructure/math/hash.hpp>
+#include <kth/infrastructure/utility/assert.hpp>
 #include <kth/infrastructure/utility/pseudo_random.hpp>
 
 namespace kth {
@@ -25,6 +26,32 @@ byte_span not_null(byte_span bytes) {
     return bytes.empty() ? byte_span{&nothing, 0} : bytes;
 }
 
+// T(i) = HMAC(prk, T(i-1) || info || i), with T(0) empty, until `output` is
+// full; it holds at most max_output bytes, so the counter does not wrap. Every
+// T(i) and the input that holds the one before it are keying material, wiped
+// once the output is complete; the last input is the longest of them.
+void expand_into(hash_digest const& prk, byte_span info, byte_span_mut output) {
+    KTH_CONTRACT(output.size() <= max_output);
+    data_chunk block;
+    block.reserve(hash_size + info.size() + 1);
+    hash_digest previous{};
+    size_t written = 0;
+    for (uint8_t counter = 1; written < output.size(); ++counter) {
+        block.clear();
+        if (counter > 1) {
+            block.insert(block.end(), previous.begin(), previous.end());
+        }
+        block.insert(block.end(), info.begin(), info.end());
+        block.push_back(counter);
+        previous = hmac_sha256_hash(block, prk);
+        auto const take = std::min(hash_size, output.size() - written);
+        std::copy_n(previous.begin(), take, output.begin() + written);
+        written += take;
+    }
+    pseudo_random::wipe(block);
+    pseudo_random::wipe(previous);
+}
+
 } // namespace
 
 hash_digest hkdf_sha256_extract(byte_span salt, byte_span input_key) {
@@ -36,40 +63,21 @@ hash_digest hkdf_sha256_extract(byte_span salt, byte_span input_key) {
     return hmac_sha256_hash(not_null(input_key), salt);
 }
 
-std::optional<data_chunk> hkdf_sha256_expand(hash_digest const& prk, byte_span info,
+std::expected<data_chunk, hkdf_error> hkdf_sha256_expand(hash_digest const& prk, byte_span info,
     size_t length) {
     if (length > max_output) {
-        return std::nullopt;
+        return std::unexpected(hkdf_error::output_too_long);
     }
-
-    // T(i) = HMAC(prk, T(i-1) || info || i), with T(0) empty. Every T(i) and
-    // the input that holds the one before it are keying material, wiped once
-    // the output is complete; the last input is the longest of them.
-    data_chunk output;
-    output.reserve(length);
-    data_chunk block;
-    block.reserve(hash_size + info.size() + 1);
-    hash_digest previous{};
-    for (uint8_t counter = 1; output.size() < length; ++counter) {
-        block.clear();
-        if (counter > 1) {
-            block.insert(block.end(), previous.begin(), previous.end());
-        }
-        block.insert(block.end(), info.begin(), info.end());
-        block.push_back(counter);
-        previous = hmac_sha256_hash(block, prk);
-        auto const take = std::min(hash_size, length - output.size());
-        output.insert(output.end(), previous.begin(), previous.begin() + take);
-    }
-    pseudo_random::wipe(block);
-    pseudo_random::wipe(previous);
+    data_chunk output(length);
+    expand_into(prk, info, output);
     return output;
 }
 
 std::pair<hash_digest, hash_digest> hkdf_sha256_pair(hash_digest const& chaining_key,
     byte_span input_key) {
     auto prk = hkdf_sha256_extract(chaining_key, input_key);
-    auto keys = *hkdf_sha256_expand(prk, {}, 2 * hash_size);
+    byte_array<2 * hash_size> keys;
+    expand_into(prk, {}, keys);
     std::pair<hash_digest, hash_digest> result;
     std::copy_n(keys.begin(), hash_size, result.first.begin());
     std::copy_n(keys.begin() + hash_size, hash_size, result.second.begin());

@@ -336,7 +336,9 @@ TEST_CASE("chacha20 poly1305 refuses anything it did not seal", "[chacha20poly13
         CAPTURE(position);
         auto changed = sealed;
         changed[position] ^= 0x01;
-        CHECK_FALSE(chacha20_poly1305_decrypt(key, nonce, aad, changed));
+        auto const refused = chacha20_poly1305_decrypt(key, nonce, aad, changed);
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error() == chacha20_poly1305_error::authentication);
     }
 
     // Different associated data, a different nonce, a different key.
@@ -351,9 +353,17 @@ TEST_CASE("chacha20 poly1305 refuses anything it did not seal", "[chacha20poly13
     other_key[0] ^= 0x01;
     CHECK_FALSE(chacha20_poly1305_decrypt(other_key, nonce, aad, sealed));
 
-    // Too short to hold a tag, and a tag alone with nothing it covers.
-    CHECK_FALSE(chacha20_poly1305_decrypt(key, nonce, aad, data_chunk(poly1305_tag_size - 1)));
-    CHECK_FALSE(chacha20_poly1305_decrypt(key, nonce, aad, data_chunk(poly1305_tag_size)));
+    // Too short to hold a tag, and a tag alone with nothing it covers: each
+    // with its own reason.
+    for (size_t const size : {size_t{0}, poly1305_tag_size - 1}) {
+        CAPTURE(size);
+        auto const truncated = chacha20_poly1305_decrypt(key, nonce, aad, data_chunk(size));
+        REQUIRE_FALSE(truncated);
+        CHECK(truncated.error() == chacha20_poly1305_error::truncated);
+    }
+    auto const tag_alone = chacha20_poly1305_decrypt(key, nonce, aad, data_chunk(poly1305_tag_size));
+    REQUIRE_FALSE(tag_alone);
+    CHECK(tag_alone.error() == chacha20_poly1305_error::authentication);
 }
 
 TEST_CASE("chacha20 poly1305 round-trips empty plaintext and associated data", "[chacha20poly1305]") {
