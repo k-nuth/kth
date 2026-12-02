@@ -33,6 +33,9 @@
 
 #include <kth/node/full_node.hpp>
 #include <kth/node/settings.hpp>
+#if defined(KTH_WITH_SV2)
+#include <kth/node/sv2/noise_credentials.hpp>
+#endif
 
 namespace kth::node {
 
@@ -367,9 +370,12 @@ void add_settings(CLI::App& app, configuration& cfg) {
         "Address the Template Provider binds to (default 127.0.0.1).");
     app.add_option("--sv2.port", cfg.sv2.port,
         "TCP port for the Template Provider (default 8442).");
-#if defined(KTH_WITH_SV2)
+    // Known to every build: a build without the feature refuses it (see
+    // check_sv2) rather than ignore it in a configuration file.
     app.add_option("--sv2.noise", cfg.sv2.noise,
-        "Require the Noise handshake and encrypted frames on every connection (default false).");
+        "Require the Noise handshake and encrypted frames on every connection (default false). "
+        "Needs a build with the option sv2.");
+#if defined(KTH_WITH_SV2)
     app.add_option("--sv2.static_key_file", cfg.sv2.static_key_file,
         "The provider's 32-byte static secret key, owner-only (default sv2_static_key in the data "
         "directory, created on the first start with sv2.noise). A relative path is taken from the "
@@ -440,12 +446,27 @@ bool check_compact_filters(configuration const& cfg, std::ostream& error) {
 }
 
 // A build without the feature has no Template Provider, so it does not start
-// as if it listened.
+// as if it listened, nor take sv2.noise as if it encrypted anything. With
+// the feature, the Noise settings that need no file are refused here, before
+// the node starts anything; the keys and the certificate are read before the
+// chain starts (full_node::start).
 bool check_sv2([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
 #if ! defined(KTH_WITH_SV2)
     if (cfg.sv2.enabled) {
         error << "Error: sv2.enabled needs a build with the option sv2." << std::endl;
         return false;
+    }
+    if (cfg.sv2.noise) {
+        error << "Error: sv2.noise needs a build with the option sv2." << std::endl;
+        return false;
+    }
+#else
+    if (cfg.sv2.enabled && cfg.sv2.noise) {
+        auto const checked = sv2::check_noise_settings(cfg.sv2);
+        if ( ! checked) {
+            error << "Error: " << checked.error() << "." << std::endl;
+            return false;
+        }
     }
 #endif
     return true;

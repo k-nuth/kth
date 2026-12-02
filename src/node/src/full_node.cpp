@@ -168,6 +168,27 @@ full_node::~full_node() {
     }
 #endif
 
+#if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
+    // The Noise keys and certificate are read and checked before the chain
+    // starts: a node asked for Noise with keys or a certificate it cannot use
+    // refuses before it opens its database or reloads its mempool. What needs
+    // no file was already refused by the parser.
+    std::optional<sv2::noise_credentials> noise_identity;
+    if (sv2_settings_.enabled && sv2_settings_.noise) {
+        auto const now = sv2::noise_clock();
+        auto loaded = now
+            ? sv2::load_noise_credentials(sv2_settings_, *now)
+            : std::expected<sv2::noise_credentials, std::string>(
+                std::unexpected(std::string(sv2::to_string(now.error()))));
+        if ( ! loaded) {
+            spdlog::error("[node] Cannot start the Stratum V2 Template Provider over Noise: {}",
+                loaded.error());
+            co_return error::operation_failed;
+        }
+        noise_identity = std::move(*loaded);
+    }
+#endif
+
     // Start the blockchain (pass disk magic for block file storage)
     if (!chain_.start(get_disk_magic(network_type_))) {
         spdlog::error("[node] Failure starting blockchain.");
@@ -269,27 +290,6 @@ full_node::~full_node() {
             },
         });
     }
-
-#if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
-    // The Noise credentials are loaded and checked before anything else
-    // starts: a node asked for Noise with keys or a certificate it cannot use
-    // does not start without its listener.
-    std::optional<sv2::noise_credentials> noise_identity;
-    if (sv2_settings_.enabled && sv2_settings_.noise) {
-        auto const now = sv2::noise_clock();
-        auto loaded = now
-            ? sv2::load_noise_credentials(sv2_settings_, *now)
-            : std::expected<sv2::noise_credentials, std::string>(
-                std::unexpected(std::string(sv2::to_string(now.error()))));
-        if ( ! loaded) {
-            spdlog::error("[node] Cannot start the Stratum V2 Template Provider over Noise: {}",
-                loaded.error());
-            (void)chain_.stop();
-            co_return error::operation_failed;
-        }
-        noise_identity = std::move(*loaded);
-    }
-#endif
 
 // The gRPC server binds first: if it cannot, nothing else has started yet.
 #if defined(KTH_WITH_GRPC) && ! defined(__EMSCRIPTEN__)

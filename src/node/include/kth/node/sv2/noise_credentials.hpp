@@ -50,9 +50,16 @@ struct noise_credentials {
 [[nodiscard]] sv2_settings with_noise_files(sv2_settings settings,
     std::filesystem::path const& data_directory);
 
-// Loads and checks everything before the listener is bound, so that a node
-// with credentials it cannot use does not start. Key files are created only
-// when absent, and never replaced; a pinned sv2.authority_public_key needs its
+// The Noise settings that need no file: a lifetime of zero for the
+// certificates the node signs, a malformed sv2.authority_public_key, and a
+// certificate file without it. The parser refuses these before the node
+// starts anything; load_noise_credentials checks them again for a
+// configuration built by hand.
+[[nodiscard]] std::expected<void, std::string> check_noise_settings(sv2_settings const& settings);
+
+// Loads and checks everything before the chain starts, so that a node with
+// credentials it cannot use does not start. Key files are created only when
+// absent, and never replaced; a pinned sv2.authority_public_key needs its
 // key file to exist already. With sv2.certificate_file, the static key is
 // created only while there is no certificate yet, and the error then names
 // the static public key the operator signs.

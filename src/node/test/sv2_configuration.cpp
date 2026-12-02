@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -106,7 +107,53 @@ TEST_CASE("sv2 Noise settings parse and default to plaintext", "[configuration t
 
     node::parser offline(domain::config::network::regtest);
     char const* argv[]{"kth", "--network", "regtest", "--sv2.enabled=true", "--sv2.noise=true",
-        "--sv2.certificate_file", "provider.cert"};
-    REQUIRE(offline.parse(7, argv, error));
+        "--sv2.certificate_file", "provider.cert",
+        "--sv2.authority_public_key", "9bXiEd8boQVhq7WddEcERUL5tyyJVFYdU8th3HfbNXK3Yw6GRXh"};
+    INFO(error.str());
+    REQUIRE(offline.parse(9, argv, error));
     CHECK(offline.configured.sv2.certificate_file == "provider.cert");
+}
+
+TEST_CASE("sv2 Noise settings that need no file are refused by the parser", "[configuration tests][parser][sv2 noise]") {
+    // Refused before the node starts anything: no database, no key file.
+    struct refusal {
+        std::vector<std::string> settings;
+        char const* reason;
+    };
+    std::vector<refusal> const refusals{
+        {{"sv2.authority_public_key=not-an-authority-key"}, "sv2.authority_public_key is"},
+        {{"sv2.certificate_validity_seconds=0"}, "sv2.certificate_validity_seconds must be positive"},
+        {{"sv2.certificate_file=provider.cert"}, "sv2.certificate_file needs sv2.authority_public_key"},
+    };
+    for (auto const& refused : refusals) {
+        CAPTURE(refused.settings.front());
+        std::vector<std::string> args{"kth", "--network", "regtest", "--sv2.enabled=true",
+            "--sv2.noise=true"};
+        for (auto const& setting : refused.settings) args.push_back("--" + setting);
+        std::vector<char const*> argv;
+        for (auto const& arg : args) argv.push_back(arg.c_str());
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(int(argv.size()), argv.data(), error));
+        CHECK(error.str().find(refused.reason) != std::string::npos);
+
+        std::string text = "sv2.enabled=true\nsv2.noise=true\n";
+        for (auto const& setting : refused.settings) text += setting + "\n";
+        config_file file("sv2_noise_refused", text);
+        node::parser from_file(domain::config::network::regtest);
+        std::ostringstream file_error;
+        CHECK_FALSE(from_file.parse_from_file(file.path(), file_error));
+        CHECK(file_error.str().find(refused.reason) != std::string::npos);
+
+        // Without Noise, or with the provider off, they are not read.
+        for (auto const* off : {"sv2.enabled=true\nsv2.noise=false\n",
+                                "sv2.enabled=false\nsv2.noise=true\n"}) {
+            std::string unread_text = off;
+            for (auto const& setting : refused.settings) unread_text += setting + "\n";
+            config_file unread("sv2_noise_unread", unread_text);
+            node::parser plain(domain::config::network::regtest);
+            std::ostringstream plain_error;
+            CHECK(plain.parse_from_file(unread.path(), plain_error));
+        }
+    }
 }

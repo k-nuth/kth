@@ -9,16 +9,25 @@
 
 #include <test_helpers.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
+#include <string_view>
 
 #if ! defined(_WIN32)
 #include <unistd.h>
 #endif
 
 #include "child_process_harness.hpp"
+
+#include <asio/co_spawn.hpp>
+#include <asio/io_context.hpp>
+#include <asio/use_future.hpp>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <kth/node/configuration.hpp>
 #include <kth/node/executor/executor.hpp>
@@ -116,6 +125,54 @@ TEST_CASE("executor child: a node asked for Noise with credentials it cannot use
 TEST_CASE("a node asked for Noise with credentials it cannot use does not start", "[sv2 noise][executor]") {
     require_clean_child(run_child(
         "executor child: a node asked for Noise with credentials it cannot use does not start"));
+}
+
+TEST_CASE("a node refuses Noise credentials it cannot use before it opens its database", "[sv2 noise][node]") {
+    // A configuration built by hand, which no parser checked, with a static
+    // key file others can read: a refusal that needs the file. The directory
+    // holds no database, so a start that got as far as opening one fails
+    // too, with the same code. What the node wrote tells the two apart: it
+    // refuses for the key before the chain starts.
+    auto const base = claimed_dir("kth_sv2_noise_before_chain");
+    auto cfg = make_noise_config(base);
+    std::filesystem::create_directories(cfg.database.directory);
+    auto const key = cfg.database.directory / "sv2_static_key";
+    {
+        std::ofstream output(key, std::ios::binary);
+        output << std::string(32, '\x01');
+    }
+    std::filesystem::permissions(key, std::filesystem::perms::owner_read
+        | std::filesystem::perms::owner_write | std::filesystem::perms::group_read,
+        std::filesystem::perm_options::replace);
+    cfg.network.threads = 0;
+
+    auto const sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(256);
+    auto const previous = spdlog::default_logger();
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>("captured", sink));
+    code result;
+    {
+        node::full_node node{cfg};
+        ::asio::io_context io;
+        auto started = ::asio::co_spawn(io, node.start(), ::asio::use_future);
+        io.run();
+        result = started.get();
+    }
+    spdlog::set_default_logger(previous);
+    auto const lines = sink->last_formatted();
+    auto const wrote = [&lines](std::string_view text) {
+        return std::ranges::any_of(lines, [text](std::string const& line) {
+            return line.find(text) != std::string::npos;
+        });
+    };
+    CHECK(result == error::operation_failed);
+    CHECK(wrote("Cannot start the Stratum V2 Template Provider over Noise"));
+    CHECK(wrote(key.string()));
+    CHECK_FALSE(wrote("Failed to open database"));
+    CHECK_FALSE(wrote("Failure starting blockchain"));
+    // The key is left as it was.
+    CHECK(contents(key) == std::string(32, '\x01'));
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
 }
 
 TEST_CASE("executor child: a node keeps its Noise keys in its data directory", "[.executor-child]") {

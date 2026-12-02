@@ -87,9 +87,6 @@ std::expected<noise_certificate, std::pair<int, std::string>> certificate_file(
 
 std::expected<noise_credentials, std::string> load_online(sv2_settings const& settings,
     uint32_t now, detail::posix_noise_file_operations& operations) {
-    if (settings.certificate_validity_seconds == 0) {
-        return std::unexpected(std::string("sv2.certificate_validity_seconds must be positive"));
-    }
     if (settings.certificate_validity_seconds > std::numeric_limits<uint32_t>::max() - now) {
         return std::unexpected(std::string("sv2.certificate_validity_seconds reaches past the last "
             "certificate timestamp"));
@@ -140,8 +137,7 @@ std::expected<noise_credentials, std::string> load_offline(sv2_settings const& s
     uint32_t now, detail::posix_noise_file_operations& operations) {
     auto const pinned = noise_parse_authority_key(settings.authority_public_key);
     if ( ! pinned) {
-        return std::unexpected("sv2.certificate_file needs sv2.authority_public_key, the key that "
-            "signed it; it is " + std::string(to_string(pinned.error())));
+        return std::unexpected("sv2.authority_public_key is " + std::string(to_string(pinned.error())));
     }
     auto const certificate = certificate_file(operations, settings.certificate_file);
     if ( ! certificate && certificate.error().first == ENOENT) {
@@ -222,8 +218,29 @@ sv2_settings with_noise_files(sv2_settings settings, std::filesystem::path const
     return settings;
 }
 
+std::expected<void, std::string> check_noise_settings(sv2_settings const& settings) {
+    if (settings.certificate_file.empty()) {
+        // Only the certificates the node signs have this lifetime.
+        if (settings.certificate_validity_seconds == 0) {
+            return std::unexpected(std::string("sv2.certificate_validity_seconds must be positive"));
+        }
+    } else if (settings.authority_public_key.empty()) {
+        return std::unexpected(std::string("sv2.certificate_file needs sv2.authority_public_key, "
+            "the key that signed it"));
+    }
+    if ( ! settings.authority_public_key.empty()) {
+        auto const parsed = noise_parse_authority_key(settings.authority_public_key);
+        if ( ! parsed) {
+            return std::unexpected("sv2.authority_public_key is " + std::string(to_string(parsed.error())));
+        }
+    }
+    return {};
+}
+
 std::expected<noise_credentials, std::string> load_noise_credentials(sv2_settings const& settings,
     uint32_t now) {
+    auto const checked = check_noise_settings(settings);
+    if ( ! checked) return std::unexpected(checked.error());
 #if ! defined(_WIN32)
     if (settings.static_key_file.empty()) {
         return std::unexpected(std::string("sv2.static_key_file is empty"));
