@@ -216,9 +216,9 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--net.i2psam", cfg.network.i2psam,
         "I2P SAM 3.1 bridge as numeric IP:port; empty disables I2P.");
     app.add_option("--net.i2p_accept_incoming", cfg.network.i2p_accept_incoming,
-        "Accept I2P peers and keep a persistent destination (default true).");
+        "Accept I2P peers, with a destination kept in net.i2p_private_key_file (default true).");
     app.add_option("--net.i2p_private_key_file", cfg.network.i2p_private_key_file,
-        "I2P private key file; defaults to i2p_private_key next to the database.");
+        "I2P private key file, read with net.i2p_accept_incoming; default i2p_private_key in the directory of net.hosts_file.");
     app.add_option("--net.channel_handshake_seconds", cfg.network.channel_handshake_seconds);
     app.add_option("--net.channel_heartbeat_minutes", cfg.network.channel_heartbeat_minutes);
     app.add_option("--net.channel_inactivity_minutes", cfg.network.channel_inactivity_minutes);
@@ -486,21 +486,21 @@ bool check_standardness_policy([[maybe_unused]] configuration const& cfg, [[mayb
 
 bool check_i2p_bridge([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
 #if ! defined(__EMSCRIPTEN__)
+    if (cfg.network.i2psam.empty()) {
+        return true;
+    }
 #if ! defined(KTH_WITH_I2P)
     // A build without the feature has no SAM client. Taking the setting and
     // going on would leave the node without the I2P peers it was asked for.
-    if ( ! cfg.network.i2psam.empty()) {
-        error << "Error: net.i2psam needs a build with the option i2p." << std::endl;
+    error << "Error: net.i2psam needs a build with the option i2p." << std::endl;
+    return false;
+#else
+    // The same check the node makes its session with.
+    if ( ! network::sam_bridge_endpoint(cfg.network.i2psam)) {
+        error << "Error: net.i2psam requires a numeric IP and nonzero port." << std::endl;
         return false;
     }
 #endif
-    if ( ! cfg.network.i2psam.empty()) {
-        auto const bridge = authority::parse_from(cfg.network.i2psam);
-        if ( ! bridge || bridge->is_overlay() || bridge->port() == 0) {
-            error << "Error: net.i2psam requires a numeric IP and nonzero port." << std::endl;
-            return false;
-        }
-    }
 #endif
     return true;
 }

@@ -270,7 +270,6 @@ TEST_CASE("configured peer child: lead the reply to getaddr with the public addr
     auto settings = announcing_settings(context, dir, listener.local_endpoint().port(), *self);
     // The only session is the inbound one this case hands the node.
     settings.peers.clear();
-    settings.inbound_connections = 8;
     auto remote_settings = settings;
     remote_settings.services = domain::message::version::service::node_network;
 

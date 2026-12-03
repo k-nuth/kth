@@ -19,8 +19,11 @@ auto const peer = normalized_address(::asio::ip::make_address("203.0.113.7"));
 auto const other = normalized_address(::asio::ip::make_address("203.0.113.8"));
 outbound_retry::clock::time_point const t0{};
 
+// A test key is always 52 base32 characters, so it parses.
 normalized_address i2p(std::string const& key) {
-    return normalized_address(kth::infrastructure::config::authority::parse_from(key + ".b32.i2p", 0).value());
+    auto const address = kth::infrastructure::config::authority::parse_from(key + ".b32.i2p", 0);
+    REQUIRE(address);
+    return normalized_address(*address);
 }
 
 } // namespace

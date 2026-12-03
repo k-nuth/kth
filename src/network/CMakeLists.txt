@@ -222,7 +222,7 @@ if(KTH_WITH_SOCKS5 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         include/kth/network/socks5.hpp)
 endif()
 
-# I2P peers through a router's SAM bridge. An optional feature: built only when
+# I2P peers through the SAM bridge of a router. An optional feature: built only when
 # asked for (docs/optional-features.md). Not in the browser node.
 if(KTH_WITH_I2P AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_WITH_I2P)

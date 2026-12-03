@@ -212,19 +212,15 @@ TEST_CASE("overlay destinations never enter DNS or direct TCP", "[socks5][i2p]")
     auto const i2p = std::string(52, 'a') + ".b32.i2p";
     std::string const onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
     for (bool proxy_enabled : {false, true}) {
-        for (bool sam_configured : {false, true}) {
-            fake_socks5 proxy;
-            proxy.start();
-            network::settings settings(domain::config::network::regtest);
-            settings.proxy = proxy_enabled ? proxy.proxy() : "";
-            settings.i2psam = sam_configured ? proxy.proxy() : "";
-            // A configured bridge without an active session cannot send an I2P
-            // name to the SOCKS proxy, even when both transports are configured.
-            auto result = proxy.run(async_connect(proxy.ctx.get_executor(), i2p, 0, settings, 1s));
-            REQUIRE( ! result);
-            CHECK(result.error() == error::operation_failed);
-            CHECK( ! proxy.accepted);
-        }
+        fake_socks5 proxy;
+        proxy.start();
+        network::settings settings(domain::config::network::regtest);
+        settings.proxy = proxy_enabled ? proxy.proxy() : "";
+        // An I2P name is never sent to the SOCKS proxy, which cannot reach it.
+        auto result = proxy.run(async_connect(proxy.ctx.get_executor(), i2p, 0, settings, 1s));
+        REQUIRE( ! result);
+        CHECK(result.error() == error::operation_failed);
+        CHECK( ! proxy.accepted);
     }
     for (auto const& host : {i2p, onion, std::string("bad.b32.i2p"), std::string("bad.onion")}) {
         fake_socks5 proxy;

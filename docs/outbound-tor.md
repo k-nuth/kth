@@ -39,9 +39,12 @@ the proxy's socket address. Numeric peers retain their per-peer database and ban
 records. Tor v3 onion addresses are validated, kept in the peer database, and
 retain their own ban and misbehavior records. They are sent to the proxy as
 domain-name CONNECT requests and are never resolved locally or dialled directly.
-Learned onion peers are kept and relayed in `addrv2` even without a proxy; automatic
-selection skips them until a proxy is configured. Overlay addresses are never
-included in legacy `addr` messages. Other hostname destinations have distinct runtime identities but no peer
+Onion addresses that seeds announce are kept and relayed in `addrv2` even without
+a proxy; automatic selection skips them until a proxy is configured, and drops
+one that cannot be reached, as it drops an IP address. I2P addresses are kept
+and relayed the same way, and dialled only through a SAM bridge
+([i2p.md](i2p.md)), never through this proxy. Legacy `addr` messages carry IP
+addresses only. Other hostname destinations have distinct runtime identities but no peer
 database records, bans, misbehavior scores, performance samples, or cooldowns
 because their numeric addresses are unknown. An error that would ban a numeric
 peer on its own disconnects a hostname peer.
@@ -61,5 +64,4 @@ own address. Inbound I2P peers still reach it through the SAM bridge
 
 These options affect P2P traffic. They do not change RPC or mining services.
 `onion`/`onlynet` options and an inbound Tor service are not provided.
-[I2P support](i2p.md) uses its own SAM bridge and takes precedence over the
-SOCKS proxy for I2P destinations.
+[I2P support](i2p.md) uses its own SAM bridge, never this proxy.

@@ -39,8 +39,6 @@
 
 namespace kth::network {
 
-class sam_session;
-
 using kth::awaitable_expected;
 
 // =============================================================================
@@ -690,8 +688,25 @@ awaitable_expected<peer_session::ptr> async_connect(
     std::string const& hostname,
     uint16_t port,
     settings const& settings,
+    std::chrono::seconds timeout);
+
+#if defined(KTH_WITH_I2P)
+struct sam_session;
+
+/// Connect as above, and reach an I2P name (port 0) through `sam`. The connect
+/// holds its own share of the session, so the session outlives it whatever its
+/// owner does meanwhile; with none, an I2P name is refused as above. The SAM
+/// route is given `timeout`, or sam_minimum_deadline when that is longer:
+/// building I2P tunnels takes longer than a TCP connection.
+[[nodiscard]]
+awaitable_expected<peer_session::ptr> async_connect(
+    ::asio::any_io_executor executor,
+    std::string const& hostname,
+    uint16_t port,
+    settings const& settings,
     std::chrono::seconds timeout,
-    sam_session* sam = nullptr);
+    std::shared_ptr<sam_session> sam);
+#endif
 
 /// Connect to a peer by authority (address:port)
 [[nodiscard]]
@@ -699,8 +714,7 @@ awaitable_expected<peer_session::ptr> async_connect(
     ::asio::any_io_executor executor,
     infrastructure::config::authority const& authority,
     settings const& settings,
-    std::chrono::seconds timeout,
-    sam_session* sam = nullptr);
+    std::chrono::seconds timeout);
 
 /// Accept a single incoming connection
 /// @param acceptor An already-listening TCP acceptor

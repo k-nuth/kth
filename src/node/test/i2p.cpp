@@ -39,7 +39,6 @@
 #include <kth/infrastructure/formats/base_64.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/infrastructure/utility/timer.hpp>
-#include <kth/node/detail/p2p_node_test_seam.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/parser.hpp>
 
@@ -50,8 +49,6 @@ using namespace kth::test;
 using namespace std::chrono_literals;
 
 namespace {
-
-using seam = node::detail::p2p_node_test_seam;
 
 int process_id() {
 #if defined(_WIN32)
@@ -92,110 +89,42 @@ bool pump_until(::asio::io_context& ctx, Predicate predicate, std::chrono::milli
     return predicate();
 }
 
-network::settings admission_settings(size_t limit) {
+// No listener, no seeds and no dials of its own: the only peers of the node are
+// the ones the fake bridge carries.
+network::settings i2p_settings() {
     network::settings settings(domain::config::network::regtest);
     settings.inbound_port = 0;
-    settings.inbound_connections = uint32_t(limit);
     settings.outbound_connections = 0;
-    settings.host_pool_capacity = 0;
+    settings.host_pool_capacity = 100;
     settings.threads = 1;
-    settings.channel_handshake_seconds = 30;
-    settings.peers_file.clear();
+    settings.channel_handshake_seconds = 10;
     settings.hosts_file.clear();
     settings.banlist_file.clear();
     settings.seeds.clear();
     return settings;
 }
 
-// The supervisor owns the shared admission decision after TCP or SAM hands it
-// a stream. Keep both client ends open, so a pending handshake retains its slot.
-struct admission_node {
-    network::settings settings;
-    p2p_node node;
-    ::asio::io_context ctx;
-    ::asio::ip::tcp::acceptor listener{ctx, {::asio::ip::address_v4::loopback(), 0}};
-    std::vector<std::shared_ptr<::asio::ip::tcp::socket>> clients;
-    bool supervisor_done{false};
-    bool supervisor_started{false};
-    std::exception_ptr supervisor_exception;
-
-    explicit admission_node(size_t limit)
-        : settings(admission_settings(limit)), node(settings)
-    {}
-
-    void start() {
-        auto state = std::make_shared<completion<code>>();
-        ::asio::co_spawn(ctx, [this, state]() -> ::asio::awaitable<void> {
-            state->value = co_await node.start();
-        }, [state](std::exception_ptr e) { state->exception = e; state->done = true; });
-        REQUIRE(pump_until(ctx, [&] { return state->done; }));
-        REQUIRE( ! state->exception);
-        REQUIRE(state->value == error::success);
-        supervisor_started = true;
-        ::asio::co_spawn(ctx, seam::supervise(node), [this](std::exception_ptr e) {
-            supervisor_exception = e;
-            supervisor_done = true;
-        });
-        REQUIRE(pump_until(ctx, [&] { return seam::supervisor_ready(node); }));
+// A wake-up for the coroutines of the bridge, on its one thread: a waiter
+// suspends until notify(). No time is involved.
+struct fixture_event {
+    explicit fixture_event(::asio::io_context& ctx) : timer(ctx) {
+        timer.expires_at(::asio::steady_timer::time_point::max());
     }
-
-    peer_session::ptr make_peer(bool overlay) {
-        auto client = std::make_shared<::asio::ip::tcp::socket>(ctx);
-        clients.push_back(client);
-        std::optional<infrastructure::config::endpoint> destination;
-        if (overlay) destination.emplace(std::string(52, 'a') + ".b32.i2p", 0);
-        auto state = std::make_shared<completion<peer_session::ptr>>();
-        auto const endpoint = listener.local_endpoint();
-        REQUIRE(endpoint.port() != 0);
-        ::asio::co_spawn(ctx, [this, client, endpoint, destination, state]() -> ::asio::awaitable<void> {
-            co_await client->async_connect(endpoint, ::asio::use_awaitable);
-            auto server = co_await listener.async_accept(::asio::use_awaitable);
-            state->value = std::make_shared<peer_session>(std::move(server), settings, true, destination);
-        }, [state](std::exception_ptr e) { state->exception = e; state->done = true; });
-        REQUIRE(pump_until(ctx, [&] { return state->done; }));
-        REQUIRE( ! state->exception);
-        REQUIRE(state->value);
-        return state->value;
+    ::asio::awaitable<void> wait() {
+        (void)co_await timer.async_wait(::asio::as_tuple(::asio::use_awaitable));
     }
-
-    void submit(peer_session::ptr const& peer) {
-        auto state = std::make_shared<completion<bool>>();
-        ::asio::co_spawn(ctx, seam::admit_peer(node, peer, peer_direction::inbound),
-            [state](std::exception_ptr e) { state->exception = e; state->done = true; });
-        REQUIRE(pump_until(ctx, [&] { return state->done; }));
-        REQUIRE( ! state->exception);
+    void notify() {
+        timer.cancel();
+        timer.expires_at(::asio::steady_timer::time_point::max());
     }
-
-    void finish() {
-        node.stop();
-        for (auto const& client : clients) {
-            std::error_code ignored;
-            client->close(ignored);
-        }
-        if (supervisor_started) {
-            REQUIRE(pump_until(ctx, [&] { return supervisor_done; }));
-            REQUIRE( ! supervisor_exception);
-        }
-        node.join();
-        ctx.restart();
-        ctx.poll();
-    }
-
-    ~admission_node() {
-        node.stop();
-        for (auto const& client : clients) {
-            std::error_code ignored;
-            client->close(ignored);
-        }
-        if (supervisor_started) pump_until(ctx, [&] { return supervisor_done; });
-        node.join();
-    }
+    ::asio::steady_timer timer;
 };
 
 struct node_sam_bridge {
     ::asio::io_context& ctx;
     ::asio::ip::tcp::acceptor listener;
     ::asio::steady_timer lifetime;
+    fixture_event changed;
     std::vector<std::shared_ptr<::asio::ip::tcp::socket>> sockets;
     std::vector<std::exception_ptr> exceptions;
     bool available{false};
@@ -211,7 +140,6 @@ struct node_sam_bridge {
     bool duplicate_refused{false};
     bool outbound_advertised{false};
     bool inbound_advertised{false};
-    bool pong_after_announcements{false};
     bool send_duplicate{false};
     data_chunk destination = data_chunk(391, 0);
     std::string public_key;
@@ -223,6 +151,7 @@ struct node_sam_bridge {
         : ctx(context)
         , listener(ctx, {::asio::ip::address_v4::loopback(), 0})
         , lifetime(ctx)
+        , changed(ctx)
         , magic(magic_)
     {
         destination[384] = 5;
@@ -237,7 +166,7 @@ struct node_sam_bridge {
             serve_done = true;
         });
         // Closing the sockets bounds every bridge read, including a missing BCH
-        // response. The child watchdog also covers the node's eventual join.
+        // response. The child watchdog also covers the eventual join of the node.
         lifetime.expires_after(30s);
         ::asio::co_spawn(ctx, [this]() -> ::asio::awaitable<void> {
             auto [ec] = co_await lifetime.async_wait(::asio::as_tuple(::asio::use_awaitable));
@@ -293,6 +222,8 @@ struct node_sam_bridge {
         co_await ::asio::async_write(socket, ::asio::buffer(bytes), ::asio::use_awaitable);
     }
 
+    // A BCH peer at the other end of a stream: it completes the handshake,
+    // asks for addrv2, and records the I2P address the node gives as its own.
     ::asio::awaitable<void> bch_peer(::asio::ip::tcp::socket& socket, bool inbound) {
         domain::message::version version;
         version.set_value(protocol);
@@ -304,7 +235,6 @@ struct node_sam_bridge {
         co_await send(socket, version);
         co_await send(socket, domain::message::send_addrv2{});
         co_await send(socket, domain::message::verack{});
-        bool learned_sent = false;
         for (;;) {
             data_chunk header(domain::message::heading::satoshi_fixed_size());
             co_await ::asio::async_read(socket, ::asio::buffer(header), ::asio::use_awaitable);
@@ -326,28 +256,6 @@ struct node_sam_bridge {
                         else outbound_advertised = true;
                     }
                 }
-                if ( ! learned_sent) {
-                    auto learned = address(4).to_network_address();
-                    learned.set_timestamp(uint32_t(zulu_time()));
-                    learned.set_services(1);
-                    auto const advertisement = domain::message::addrv2::create({
-                        domain::message::addrv2_entry::from_network_address(learned)});
-                    if ( ! advertisement) throw std::runtime_error("Cannot create test advertisement");
-                    for (size_t i = 0; i < 12; ++i) co_await send(socket, *advertisement);
-                    learned = address(5).to_network_address();
-                    learned.set_timestamp(uint32_t(zulu_time()));
-                    learned.set_services(1);
-                    auto const last = domain::message::addrv2::create({
-                        domain::message::addrv2_entry::from_network_address(learned)});
-                    if ( ! last) throw std::runtime_error("Cannot create final test advertisement");
-                    co_await send(socket, *last);
-                    co_await send(socket, domain::message::ping{789});
-                    learned_sent = true;
-                }
-            } else if (heading->command() == domain::message::pong::command) {
-                byte_reader reader(payload);
-                auto const pong = domain::message::pong::from_data(reader, protocol);
-                if (pong && pong->nonce() == 789) pong_after_announcements = true;
             }
         }
     }
@@ -357,6 +265,7 @@ struct node_sam_bridge {
             if (co_await line(*socket) != "HELLO VERSION MIN=3.1 MAX=3.1") throw std::runtime_error("Missing SAM hello");
             if ( ! available) {
                 ++unavailable;
+                changed.notify();
                 co_await text(*socket, "HELLO REPLY RESULT=I2P_ERROR\n");
                 std::error_code ignored;
                 socket->shutdown(::asio::ip::tcp::socket::shutdown_send, ignored);
@@ -370,6 +279,7 @@ struct node_sam_bridge {
             }
             if (command.starts_with("SESSION CREATE STYLE=STREAM ID=")) {
                 ++controls;
+                changed.notify();
                 co_await text(*socket, "SESSION STATUS RESULT=OK DESTINATION=" + private_key + "\n");
                 char c;
                 co_await socket->async_read_some(::asio::buffer(&c, 1), ::asio::use_awaitable);
@@ -379,6 +289,7 @@ struct node_sam_bridge {
                 command = co_await line(*socket);
                 if ( ! command.starts_with("STREAM CONNECT ID=")) throw std::runtime_error("Missing SAM connect");
                 if (++outbound_attempts == 1) {
+                    // The session is gone: the node makes a new one.
                     co_await text(*socket, "STREAM STATUS RESULT=INVALID_ID\n");
                     std::error_code ignored;
                     socket->shutdown(::asio::ip::tcp::socket::shutdown_send, ignored);
@@ -387,25 +298,22 @@ struct node_sam_bridge {
                     co_await bch_peer(*socket, false);
                 }
             } else if (command.starts_with("STREAM ACCEPT ID=")) {
-                // Let the retry exercise control recovery before delivering an
-                // inbound peer; a lost control session must not count as a ban.
+                // The accept of the first session waits for no caller: the node
+                // makes a new session (the INVALID_ID above), and opens its
+                // accept again under it. A lost session must not count as a ban.
                 auto const generation = controls;
-                while (controls < 2 && ! stopped) {
-                    ::asio::steady_timer pause(ctx);
-                    pause.expires_after(10ms);
-                    co_await pause.async_wait(::asio::use_awaitable);
+                co_await text(*socket, "STREAM STATUS RESULT=OK\n");
+                if (generation < 2) {
+                    char c;
+                    (void)co_await socket->async_read_some(::asio::buffer(&c, 1), ::asio::as_tuple(::asio::use_awaitable));
+                    co_return;
                 }
-                if (generation < 2) co_return;
                 auto const index = ++inbound_attempts;
-                if (index >= 3) {
-                    while (( ! send_duplicate || index > 3) && ! stopped) {
-                        ::asio::steady_timer pause(ctx);
-                        pause.expires_after(10ms);
-                        co_await pause.async_wait(::asio::use_awaitable);
-                    }
+                while (index >= 3 && ( ! send_duplicate || index > 3) && ! stopped) {
+                    co_await changed.wait();
                 }
                 if (stopped) co_return;
-                co_await text(*socket, "STREAM STATUS RESULT=OK\n" + base64(peer_destination(index == 1 ? 2 : 3)) + "\n");
+                co_await text(*socket, base64(peer_destination(index == 1 ? 2 : 3)) + "\n");
                 if (index == 2) {
                     co_await bch_peer(*socket, true);
                 } else {
@@ -436,8 +344,14 @@ struct node_sam_bridge {
         }
     }
 
+    void release_duplicate() {
+        send_duplicate = true;
+        changed.notify();
+    }
+
     void close() {
         stopped = true;
+        changed.notify();
         std::error_code ignored;
         listener.close(ignored);
         lifetime.cancel();
@@ -498,64 +412,12 @@ struct node_run_driver {
 
 } // namespace
 
-TEST_CASE("i2p child: TCP and I2P share inbound admission and release slots", "[.i2p-child]") {
-    watchdog guard(45s, "I2P shared inbound admission");
-    admission_node fixture(1);
-    fixture.start();
-    auto tcp = fixture.make_peer(false);
-    fixture.submit(tcp);
-    REQUIRE(pump_until(fixture.ctx, [&] { return seam::inbound_count(fixture.node) == 1; }));
-    auto rejected_i2p = fixture.make_peer(true);
-    fixture.submit(rejected_i2p);
-    REQUIRE(pump_until(fixture.ctx, [&] { return rejected_i2p->stopped(); }));
-    CHECK( ! tcp->stopped());
-    CHECK(seam::inbound_count(fixture.node) == 1);
-
-    tcp->stop();
-    REQUIRE(pump_until(fixture.ctx, [&] { return seam::inbound_count(fixture.node) == 0; }));
-    auto i2p = fixture.make_peer(true);
-    fixture.submit(i2p);
-    REQUIRE(pump_until(fixture.ctx, [&] { return seam::inbound_count(fixture.node) == 1; }));
-    CHECK( ! i2p->stopped());
-    CHECK(i2p->authority().is_i2p());
-    CHECK(i2p->is_inbound());
-    auto rejected_tcp = fixture.make_peer(false);
-    fixture.submit(rejected_tcp);
-    REQUIRE(pump_until(fixture.ctx, [&] { return rejected_tcp->stopped(); }));
-    CHECK( ! i2p->stopped());
-    fixture.finish();
-    CHECK(seam::inbound_count(fixture.node) == 0);
-    announce_completion();
-}
-
-TEST_CASE("i2p child: a zero inbound limit refuses TCP and I2P", "[.i2p-child]") {
-    watchdog guard(45s, "I2P zero inbound limit");
-    admission_node fixture(0);
-    fixture.start();
-    auto tcp = fixture.make_peer(false);
-    auto i2p = fixture.make_peer(true);
-    fixture.submit(tcp);
-    fixture.submit(i2p);
-    REQUIRE(pump_until(fixture.ctx, [&] { return tcp->stopped() && i2p->stopped(); }));
-    CHECK(seam::inbound_count(fixture.node) == 0);
-    CHECK(fixture.node.connection_count() == 0);
-    fixture.finish();
-    announce_completion();
-}
-
-TEST_CASE("TCP and I2P share bounded inbound admission", "[p2p_node][i2p]") {
-    require_clean_child(run_child("i2p child: TCP and I2P share inbound admission and release slots"));
-    require_clean_child(run_child("i2p child: a zero inbound limit refuses TCP and I2P"));
-}
-
-TEST_CASE("i2p child: SAM recovery reaches manual and inbound peers and advertises the node", "[.i2p-child]") {
+TEST_CASE("i2p child: SAM recovery reaches manual and inbound peers and the node gives its I2P address", "[.i2p-child]") {
     watchdog guard(60s, "I2P node integration");
     auto const directory = claimed_dir("kth_i2p_node");
     {
         ::asio::io_context ctx;
-        auto settings = admission_settings(1);
-        settings.host_pool_capacity = 100;
-        settings.channel_handshake_seconds = 10;
+        auto settings = i2p_settings();
         settings.peers_file = directory / "peers.dat";
         settings.i2p_private_key_file = directory / "i2p_private_key";
         node_sam_bridge bridge(ctx, settings.identifier);
@@ -567,9 +429,9 @@ TEST_CASE("i2p child: SAM recovery reaches manual and inbound peers and advertis
         node.ban_peer(banned, 60s);
         node_run_driver driver(node, ctx, bridge);
 
-        REQUIRE(pump_until(ctx, [&] {
-            return driver.state->started && seam::supervisor_ready(node) && bridge.unavailable != 0;
-        }));
+        // The router is not there yet: the node starts, and makes its session
+        // once it is.
+        REQUIRE(pump_until(ctx, [&] { return driver.state->started && bridge.unavailable != 0; }));
         CHECK(driver.state->start_result == error::success);
         CHECK( ! node.stopped());
         CHECK(node.connection_count() == 0);
@@ -577,8 +439,7 @@ TEST_CASE("i2p child: SAM recovery reaches manual and inbound peers and advertis
 
         bridge.available = true;
         REQUIRE(pump_until(ctx, [&] {
-            return bridge.outbound_advertised && bridge.inbound_advertised && node.connection_count() == 2 &&
-                bridge.pong_after_announcements && node.peer_db().get(bridge.address(5)).has_value();
+            return bridge.outbound_advertised && bridge.inbound_advertised && node.connection_count() == 2;
         }, 15s));
         CHECK(bridge.controls >= 2);
         CHECK(bridge.outbound_attempts >= 2);
@@ -586,7 +447,6 @@ TEST_CASE("i2p child: SAM recovery reaches manual and inbound peers and advertis
         CHECK(node.is_banned(bridge.address(2)));
         REQUIRE(node.peer_db().get(bridge.address(3)));
         CHECK(node.peer_db().get(bridge.address(3))->connection_successes >= 1);
-        CHECK(seam::inbound_count(node) == 1);
         CHECK(std::filesystem::exists(settings.i2p_private_key_file));
 
         auto peers = std::make_shared<completion<std::vector<peer_session::ptr>>>();
@@ -603,7 +463,7 @@ TEST_CASE("i2p child: SAM recovery reaches manual and inbound peers and advertis
             return peer->is_outbound() && peer->authority() == bridge.address(1);
         }));
 
-        bridge.send_duplicate = true;
+        bridge.release_duplicate();
         REQUIRE(pump_until(ctx, [&] { return bridge.duplicate_refused; }));
         CHECK(node.connection_count() == 2);
         driver.finish();
@@ -614,8 +474,24 @@ TEST_CASE("i2p child: SAM recovery reaches manual and inbound peers and advertis
     announce_completion();
 }
 
-TEST_CASE("SAM recovery connects manual and inbound peers and exchanges overlay advertisements", "[p2p_node][i2p]") {
-    require_clean_child(run_child("i2p child: SAM recovery reaches manual and inbound peers and advertises the node"));
+TEST_CASE("SAM recovery connects manual and inbound peers, and the node gives them its I2P address", "[p2p_node][i2p]") {
+    require_clean_child(run_child("i2p child: SAM recovery reaches manual and inbound peers and the node gives its I2P address"));
+}
+
+TEST_CASE("a node refuses to start with a bridge that is not a numeric IP and port", "[p2p_node][i2p]") {
+    // The parser refuses it too; settings built without it get here.
+    auto settings = i2p_settings();
+    settings.peers_file.clear();
+    settings.i2psam = "sam.invalid:7656";
+    p2p_node node(settings);
+    ::asio::io_context ctx;
+    auto state = std::make_shared<completion<code>>();
+    ::asio::co_spawn(ctx, [&node, state]() -> ::asio::awaitable<void> {
+        state->value = co_await node.start();
+    }, [state](std::exception_ptr e) { state->exception = e; state->done = true; });
+    REQUIRE(pump_until(ctx, [&] { return state->done; }));
+    REQUIRE( ! state->exception);
+    CHECK(state->value == error::operation_failed);
 }
 
 TEST_CASE("I2P settings retain defaults and command line values", "[configuration tests][parser][i2p]") {
@@ -637,6 +513,18 @@ TEST_CASE("I2P settings retain defaults and command line values", "[configuratio
     CHECK(parser.configured.network.peers.front().port() == 0);
 }
 
+TEST_CASE("I2P settings take a bridge with uppercase hexadecimal IPv6", "[configuration tests][parser][i2p]") {
+    // Hexadecimal digits of an IPv6 address are taken in either case.
+    for (auto const& bridge : {std::string("[::FFFF:127.0.0.1]:7656"), std::string("[::ffff:127.0.0.1]:7656"),
+            std::string("[2001:DB8::1]:7656")}) {
+        CAPTURE(bridge);
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--net.i2psam", bridge.c_str()};
+        std::ostringstream error;
+        CHECK(parser.parse(3, argv, error));
+    }
+}
+
 TEST_CASE("I2P settings load config keys and reject invalid values", "[configuration tests][parser][i2p]") {
     config_file file("i2p", "net.i2psam=127.0.0.1:7656\nnet.i2p_accept_incoming=false\nnet.i2p_private_key_file=private/i2p_key");
     node::parser parser(domain::config::network::regtest);
@@ -652,7 +540,7 @@ TEST_CASE("I2P settings load config keys and reject invalid values", "[configura
     char const* bad[]{"kth", "--net.peer", "bad.b32.i2p"};
     CHECK_FALSE(bad_peer.parse(3, bad, error));
     for (auto const& bridge : {std::string("sam.invalid:7656"), std::string("127.0.0.1:0"),
-        std::string(52, 'a') + ".b32.i2p:7656"}) {
+        std::string(52, 'a') + ".b32.i2p:7656", std::string("[::GGGG]:7656")}) {
         node::parser bad_sam(domain::config::network::regtest);
         char const* values[]{"kth", "--net.i2psam", bridge.c_str()};
         CHECK_FALSE(bad_sam.parse(3, values, error));

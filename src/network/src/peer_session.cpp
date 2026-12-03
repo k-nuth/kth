@@ -122,6 +122,31 @@ std::optional<infrastructure::config::authority> peer_authority(
     return *overlay;
 }
 
+// The I2P or Tor v3 address a host name is, or none when it is any other name.
+// A name that ends in .i2p or .onion, in any case and with trailing dots, is
+// one of them or is refused: it is never sent to a resolver or dialled.
+std::expected<std::optional<infrastructure::config::authority>, code> overlay_name(
+    std::string const& hostname, uint16_t port)
+{
+    // A NUL would end the name early for a resolver, after the check below.
+    if (hostname.empty() || hostname.find('\0') != std::string::npos) {
+        return std::unexpected(error::illegal_value);
+    }
+    auto reserved = hostname;
+    for (auto& c : reserved) {
+        if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
+    }
+    while ( ! reserved.empty() && reserved.back() == '.') reserved.pop_back();
+    if ( ! reserved.ends_with(".i2p") && ! reserved.ends_with(".onion")) {
+        return std::nullopt;
+    }
+    auto const address = infrastructure::config::authority::parse_from(hostname, port);
+    if ( ! address || ! address->is_overlay()) {
+        return std::unexpected(error::illegal_value);
+    }
+    return *address;
+}
+
 size_t maximum_payload(settings const& settings) {
     auto const protocol = heading::maximum_payload_size(settings.protocol_maximum,
         settings.identifier, settings.inbound_port == 48333);
@@ -1032,8 +1057,7 @@ awaitable_expected<peer_session::ptr> async_connect(
     std::string const& hostname,
     uint16_t port,
     settings const& settings,
-    std::chrono::seconds timeout,
-    sam_session* sam)
+    std::chrono::seconds timeout)
 {
     using namespace ::asio::experimental::awaitable_operators;
 
@@ -1049,44 +1073,14 @@ awaitable_expected<peer_session::ptr> async_connect(
     if (ec) co_return std::unexpected(error::boost_to_error_code(ec));
     co_return std::make_shared<peer_session>(std::move(socket), settings, false);
 #else
-    if (hostname.empty() || hostname.find('\0') != std::string::npos) {
-        co_return std::unexpected(error::illegal_value);
+    auto const overlay = overlay_name(hostname, port);
+    if ( ! overlay) {
+        co_return std::unexpected(overlay.error());
     }
-    auto reserved_host = hostname;
-    for (auto& c : reserved_host) {
-        if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
-    }
-    while ( ! reserved_host.empty() && reserved_host.back() == '.') reserved_host.pop_back();
-    bool const i2p_name = reserved_host.ends_with(".i2p");
-    bool const onion_name = reserved_host.ends_with(".onion");
-    // Refuse reserved overlay names before either DNS or a direct connection.
-    // Invalid names must not escape through the ordinary hostname path.
-    if (i2p_name || onion_name) {
-        auto const address = infrastructure::config::authority::parse_from(hostname, port);
-        if ( ! address || ! address->is_overlay()) {
-            co_return std::unexpected(error::illegal_value);
-        }
-        if (address->is_i2p()) {
-#if ! defined(KTH_WITH_I2P)
-            // Only a SAM bridge reaches an I2P destination, and this build has
-            // none: the name goes nowhere else.
-            (void)sam;
-            co_return std::unexpected(error::operation_failed);
-#else
-            if (settings.i2psam.empty() || sam == nullptr || port != 0) {
-                co_return std::unexpected(error::operation_failed);
-            }
-            auto const destination = canonical_peer_endpoint(infrastructure::config::endpoint(hostname, port));
-            auto stream = co_await sam->connect(destination.host());
-            if ( ! stream) {
-                co_return std::unexpected(stream.error());
-            }
-            co_return std::make_shared<peer_session>(std::move(*stream), settings, false, destination);
-#endif
-        }
-        if (settings.proxy.empty() || port == 0) {
-            co_return std::unexpected(error::operation_failed);
-        }
+    // Nothing here reaches an I2P destination, and an onion one only through
+    // the proxy, as a name: neither goes anywhere else.
+    if (*overlay && ((*overlay)->is_i2p() || settings.proxy.empty() || port == 0)) {
+        co_return std::unexpected(error::operation_failed);
     }
 
     if ( ! settings.proxy.empty()) {
@@ -1247,20 +1241,47 @@ awaitable_expected<peer_session::ptr> async_connect(
 #endif
 }
 
+#if defined(KTH_WITH_I2P)
+awaitable_expected<peer_session::ptr> async_connect(
+    ::asio::any_io_executor executor,
+    std::string const& hostname,
+    uint16_t port,
+    settings const& settings,
+    std::chrono::seconds timeout,
+    std::shared_ptr<sam_session> sam)
+{
+    // Anything but a valid I2P name takes the route above, refusals included.
+    auto const overlay = overlay_name(hostname, port);
+    if ( ! overlay || ! *overlay || ! (*overlay)->is_i2p()) {
+        co_return co_await async_connect(executor, hostname, port, settings, timeout);
+    }
+    // Only the bridge reaches an I2P destination, and SAM 3.1 has no ports.
+    if ( ! sam || port != 0) {
+        co_return std::unexpected(error::operation_failed);
+    }
+    auto const peer = **overlay;
+    auto stream = co_await sam->connect(peer,
+        std::max<std::chrono::steady_clock::duration>(timeout, sam_minimum_deadline));
+    if ( ! stream) {
+        co_return std::unexpected(stream.error());
+    }
+    co_return std::make_shared<peer_session>(std::move(*stream), settings, false,
+        infrastructure::config::endpoint(peer));
+}
+#endif
+
 awaitable_expected<peer_session::ptr> async_connect(
     ::asio::any_io_executor executor,
     infrastructure::config::authority const& authority,
     settings const& settings,
-    std::chrono::seconds timeout,
-    sam_session* sam)
+    std::chrono::seconds timeout)
 {
     co_return co_await async_connect(
         executor,
         authority.to_hostname(),
         authority.port(),
         settings,
-        timeout,
-        sam);
+        timeout);
 }
 
 awaitable_expected<peer_session::ptr> async_accept(

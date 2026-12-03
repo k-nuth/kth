@@ -114,7 +114,7 @@ class KthRecipe(KnuthConanFileV2):
         # Outbound connections through a SOCKS5 proxy (Tor). Not part of the
         # consensus protocol, so off unless asked for.
         "socks5": [True, False],
-        # I2P peers through a router's SAM bridge. Not part of the consensus
+        # I2P peers through the SAM bridge of a router. Not part of the consensus
         # protocol, so off unless asked for.
         "i2p": [True, False],
         # Serving wallets that load a bloom filter (BIP37). Not part of the

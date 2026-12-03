@@ -21,8 +21,9 @@ namespace kth::network {
 // Normalized Address - Type-safe wrapper for normalized IP addresses
 // =============================================================================
 //
-// IP addresses are normalized (IPv4-mapped IPv6 converted to IPv4). Overlay
-// addresses keep their network suffix so they cannot share an IP's record.
+// IP addresses are normalized (IPv4-mapped IPv6 converted to IPv4). An I2P or
+// Tor v3 address keeps its network and its 32 bytes, so it never shares the
+// record of an IP, or of an address of the other network.
 //
 // =============================================================================
 
@@ -36,20 +37,32 @@ struct KN_API normalized_address {
         : addr_(normalize(addr))
     {}
 
-    /// Construct from authority (normalizes automatically)
-    explicit 
-    normalized_address(infrastructure::config::authority const& auth)
-        : addr_(auth.is_overlay() ? ::asio::ip::address{} : normalize(auth.asio_ip()))
-        , overlay_(auth.is_overlay() ? auth.to_hostname() : std::string{})
-    {}
-
-    [[nodiscard]]
-    bool is_overlay() const noexcept {
-        return ! overlay_.empty();
+    /// Construct from authority (normalizes automatically). An I2P or Tor v3
+    /// address is kept as its network and its 32 bytes, with no IP.
+    explicit
+    normalized_address(infrastructure::config::authority const& auth) {
+        auto const tagged = auth.to_network_address();
+        network_ = tagged.network();
+        if (tagged.is_overlay()) {
+            overlay_ = tagged.overlay_address();
+        } else {
+            addr_ = normalize(auth.asio_ip());
+        }
     }
 
     [[nodiscard]]
-    std::string const& overlay() const noexcept {
+    bool is_overlay() const noexcept {
+        return network_ != infrastructure::message::address_network::ip;
+    }
+
+    [[nodiscard]]
+    infrastructure::message::address_network network() const noexcept {
+        return network_;
+    }
+
+    /// The I2P or Tor v3 address; zeros for an IP.
+    [[nodiscard]]
+    infrastructure::message::overlay_address const& overlay() const noexcept {
         return overlay_;
     }
 
@@ -70,7 +83,11 @@ struct KN_API normalized_address {
     /// To string
     [[nodiscard]]
     std::string to_string() const {
-        return is_overlay() ? overlay_ : addr_.to_string();
+        if (is_overlay()) {
+            return infrastructure::config::authority(infrastructure::message::network_address(
+                0, 0, network_, overlay_, 0)).to_hostname();
+        }
+        return addr_.to_string();
     }
 
 private:
@@ -87,9 +104,12 @@ private:
     }
 
     ::asio::ip::address addr_;
-    std::string overlay_;
+    infrastructure::message::address_network network_{infrastructure::message::address_network::ip};
+    infrastructure::message::overlay_address overlay_{};
 };
 
+/// Salted like salted_ip_hasher, and also for the I2P and Tor v3 addresses
+/// that normalized_address keeps apart from IPs.
 struct KN_API salted_address_hasher {
     salted_address_hasher() noexcept {
         pseudo_random::fill(salt_);
@@ -100,9 +120,11 @@ struct KN_API salted_address_hasher {
         if ( ! address.is_overlay()) {
             return ip_hasher_(address.get());
         }
-        auto const& host = address.overlay();
+        auto const& bytes = address.overlay();
         return size_t(sip_hasher(salt_[0], salt_[1])
-            .write(reinterpret_cast<uint8_t const*>(host.data()), host.size()).finalize());
+            .write(uint64_t(address.network()))
+            .write(bytes.data(), bytes.size())
+            .finalize());
     }
 
 private:

@@ -10,7 +10,6 @@
 #include <charconv>
 #include <exception>
 #include <expected>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -32,7 +31,7 @@ std::string encode_base32(byte_span bytes) {
     constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyz234567";
     std::string result;
     uint32_t bits = 0;
-    unsigned available = 0;
+    uint32_t available = 0;
     for (auto const byte : bytes) {
         bits = (bits << 8) | byte;
         available += 8;
@@ -45,14 +44,14 @@ std::string encode_base32(byte_span bytes) {
     return result;
 }
 
-std::optional<data_chunk> decode_base32(std::string_view text) {
+std::expected<data_chunk, kth::code> decode_base32(std::string_view text) {
     constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyz234567";
     data_chunk result;
     uint32_t bits = 0;
-    unsigned available = 0;
+    uint32_t available = 0;
     for (auto const c : text) {
         auto const value = alphabet.find(c);
-        if (value == std::string_view::npos) return std::nullopt;
+        if (value == std::string_view::npos) return std::unexpected(error::illegal_value);
         bits = (bits << 5) | uint32_t(value);
         available += 5;
         if (available >= 8) {
@@ -61,7 +60,7 @@ std::optional<data_chunk> decode_base32(std::string_view text) {
         }
     }
     // Reject aliases produced by nonzero unused bits in the final character.
-    if (available != 0 && (bits & ((1u << available) - 1)) != 0) return std::nullopt;
+    if (available != 0 && (bits & ((1u << available) - 1)) != 0) return std::unexpected(error::illegal_value);
     return result;
 }
 
@@ -219,11 +218,11 @@ std::expected<authority, kth::code> authority::parse_from(std::string_view text)
                 return std::unexpected(error::illegal_value);
             }
         }
-        auto const length = i2p ? 52u : 56u;
-        auto const suffix = i2p ? 8u : 6u;
+        size_t const length = i2p ? 52 : 56;
+        size_t const suffix = i2p ? 8 : 6;
         if (host.size() != length + suffix) return std::unexpected(error::illegal_value);
         auto const decoded = decode_base32(host.substr(0, length));
-        if ( ! decoded || decoded->size() != (i2p ? 32u : 35u)) return std::unexpected(error::illegal_value);
+        if ( ! decoded || decoded->size() != (i2p ? size_t(32) : size_t(35))) return std::unexpected(error::illegal_value);
         message::overlay_address address{};
         std::copy_n(decoded->begin(), address.size(), address.begin());
         if (onion) {
@@ -235,7 +234,8 @@ std::expected<authority, kth::code> authority::parse_from(std::string_view text)
         return authority(message::network_address(0, 0,
             i2p ? message::address_network::i2p : message::address_network::torv3, address, port));
     }
-    constexpr auto pattern = ctll::fixed_string{R"(^(([0-9\.]+)|\[([0-9a-f:\.]+)\])(:([0-9]{1,5}))?$)"};
+    // The hexadecimal digits of an IPv6 address are taken in either case.
+    constexpr auto pattern = ctll::fixed_string{R"(^(([0-9\.]+)|\[([0-9a-fA-F:\.]+)\])(:([0-9]{1,5}))?$)"};
 
     auto match = ctre::match<pattern>(text);
     if ( ! match) {
