@@ -79,8 +79,10 @@ its parent directory must exist. A key is written to a temporary file beside
 it, `<key>.tmp.<process id>.<random>`, flushed to disk and only then given its
 name, so a write that fails or is interrupted never leaves a short key behind.
 A start that is killed before it removes the temporary file leaves it, with the
-whole key in it; the next start removes it, unless the process that wrote it
-still runs.
+whole key in it; the next start removes it. A start holds a lock on its
+temporary file until it has removed it, and a locked or empty one is left
+alone. Process ids are not compared: containers that share the directory each
+number their own processes.
 
 An existing key file must hold exactly one valid secret key, be a regular file,
 belong to the node's user and have no group or other permissions. The file
@@ -150,18 +152,23 @@ The steps:
    opens no database. The certificate is valid from an hour before that
    machine's clock for `sv2.certificate_validity_seconds`. It never replaces an
    existing file, and relative paths are taken from `db.directory` as on the
-   node.
+   node. A key that is not a valid public key is refused before anything is
+   read or written. The option is taken from the command line only, never from
+   a settings file. When the certificate is written but its directory cannot
+   be flushed, the error says that the file is in place.
 3. Copy the certificate to `sv2.certificate_file` on the node and start it.
 
 Once a certificate is there, a missing static key file is not created again,
 since a new key could not match it. On every start the signature, the version,
 the validity window and the static key are checked before the chain starts,
 and the log gives the static public key and the end of the certificate. Each
-handshake then checks only the validity window. Once less than half of the
-window is left, or at start-up when it already is, the log warns and names the
-static key to sign again. When the certificate ends while the node runs, every
-handshake is refused, and the log says so once; put a renewed one in place and
-restart before then.
+handshake then checks only the validity window, when its first message arrives
+and again before its answer is sent. Once less than half of the window is
+left, or at start-up when it already is, the log warns and names the static
+key to sign again. When the certificate ends while the node runs, every
+handshake is refused, and the log says so once, within a minute of the system
+clock passing the end, even when that clock is set forward; put a renewed one
+in place and restart before then.
 
 ### Start-up checks
 
