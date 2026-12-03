@@ -49,12 +49,15 @@ enum class get_result {
 
 struct KN_API peer_database {
     using clock = std::chrono::system_clock;
-    using reachability = std::function<bool(infrastructure::config::authority const&)>;
+    using address_filter = std::function<bool(infrastructure::config::authority const&)>;
     static constexpr size_t default_capacity = 10000;
 
-    /// Construct database with optional persistence file
+    /// Construct database with optional persistence file. `reachable` says
+    /// which addresses the node can dial; an address it refuses is not stored
+    /// from a peer, from the file or from hosts.cache. None means all.
     explicit
-    peer_database(kth::path file_path = {}, size_t capacity = default_capacity);
+    peer_database(kth::path file_path = {}, size_t capacity = default_capacity,
+        address_filter reachable = {});
 
     /// Destructor - saves to file
     ~peer_database();
@@ -111,15 +114,15 @@ struct KN_API peer_database {
     void clear();
 
     /// Store a network address (from seeding or addr messages)
-    /// Creates or updates the record, returns true if new
+    /// Creates or updates the record, returns true if new. An address the
+    /// node cannot reach is not stored.
     [[nodiscard]]
     bool store_address(domain::message::network_address const& addr);
 
     /// Fetch a random non-banned address for connection
     /// Returns error code if no addresses available
     [[nodiscard]]
-    code fetch_address(domain::message::network_address& out,
-        reachability const& reachable = {}) const;
+    code fetch_address(domain::message::network_address& out) const;
 
     /// Remove an address
     [[nodiscard]]
@@ -207,10 +210,12 @@ struct KN_API peer_database {
     // Query Operations
     // -------------------------------------------------------------------------
 
-    /// Get addresses suitable for connection (not banned, good reputation)
+    /// Get addresses suitable for connection (not banned, good reputation),
+    /// the most recently seen first. Addresses `include` refuses are left out
+    /// before `max_count` is applied.
     [[nodiscard]]
     std::vector<infrastructure::config::authority> get_connectable(size_t max_count,
-        reachability const& reachable = {}) const;
+        address_filter const& include = {}) const;
 
     /// Get addresses to avoid (banned or bad reputation)
     [[nodiscard]]
@@ -223,7 +228,8 @@ struct KN_API peer_database {
     // Persistence
     // -------------------------------------------------------------------------
 
-    /// Load from file
+    /// Load from file. A record the node cannot reach is left out unless it
+    /// holds a ban, which still applies if the node reaches it again.
     [[nodiscard]]
     bool load();
 
@@ -250,6 +256,7 @@ private:
     boost::concurrent_flat_map<normalized_address, peer_record, salted_address_hasher> records_;
     kth::path file_path_;
     size_t capacity_;
+    address_filter reachable_;
 };
 
 } // namespace kth::network

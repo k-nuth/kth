@@ -24,6 +24,13 @@ constexpr ip_address null_address {{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 enum class address_network : uint8_t { ip, torv3 = 4, i2p = 5 };
 using overlay_address = byte_array<32>;
 
+/// The port an address of `network` has. I2P is reached through SAM 3.1,
+/// which has no ports, so an I2P address has port 0; any other has one.
+[[nodiscard]] constexpr
+bool is_valid_port(address_network network, uint16_t port) noexcept {
+    return network == address_network::i2p ? port == 0 : port != 0;
+}
+
 struct KI_API network_address {
     using list = std::vector<network_address>;
 

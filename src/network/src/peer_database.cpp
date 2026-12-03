@@ -21,6 +21,7 @@ namespace kth::network {
 namespace {
 
 using enum domain::message::version::service;
+using infrastructure::message::is_valid_port;
 
 // BCHN-compatible service flag checks
 // See: bchn/src/protocol.h MayHaveUsefulAddressDB and HasAllDesirableServiceFlags
@@ -79,9 +80,10 @@ std::string escape_json_string(std::string_view sv) {
 // Construction / Destruction
 // =============================================================================
 
-peer_database::peer_database(kth::path file_path, size_t capacity)
+peer_database::peer_database(kth::path file_path, size_t capacity, address_filter reachable)
     : file_path_(std::move(file_path))
     , capacity_(capacity)
+    , reachable_(std::move(reachable))
 {}
 
 peer_database::~peer_database() {
@@ -208,11 +210,16 @@ bool peer_database::store_address(domain::message::network_address const& addr) 
     }
     auto const last_active = parse_timestamp(static_cast<int64_t>(msg_timestamp));
 
-    // 3. Routable check: Do not store addresses outside our network
+    // 3. Routable and reachable checks: Do not store addresses outside our
+    // network. An address this node cannot dial would never be tried, so it
+    // would never leave, and it would be handed to peers unchecked.
     // BCHN: if (fReachable) { vAddrOk.push_back(addr); }
-    // We use is_routable() as a simplified check
     if (!addr.is_routable()) {
         spdlog::debug("[peer_database] Rejected non-routable address: '{}'", authority.to_string());
+        return false;
+    }
+    if (reachable_ && ! reachable_(authority)) {
+        spdlog::debug("[peer_database] Rejected unreachable address: '{}'", authority.to_string());
         return false;
     }
 
@@ -240,9 +247,9 @@ bool peer_database::store_address(domain::message::network_address const& addr) 
         if (last_active > entry.second.last_active) {
             entry.second.last_active = last_active;
         }
-        // SAM 3.1 always uses port zero; a future port must not replace it.
-        if (authority.is_i2p() ? authority.port() == 0 :
-            entry.second.authority.port() == 0 && authority.port() != 0) {
+        // Update address if we now have a port. An overlay record was stored
+        // with its address and port, so there is nothing to fill in.
+        if ( ! authority.is_overlay() && entry.second.authority.port() == 0 && authority.port() != 0) {
             entry.second.authority = authority;
         }
         // Update services if changed
@@ -267,19 +274,16 @@ bool peer_database::store_address(domain::message::network_address const& addr) 
     return is_new;
 }
 
-code peer_database::fetch_address(domain::message::network_address& out,
-    reachability const& reachable) const
-{
+code peer_database::fetch_address(domain::message::network_address& out) const {
     // Collect non-banned addresses
     std::vector<infrastructure::config::authority> available;
     available.reserve(256);  // Reasonable pre-allocation
 
     records_.cvisit_all([&](auto const& entry) {
         auto const& authority = entry.second.authority;
-        if (entry.second.is_banned()) return;
-        if (authority.is_i2p() ? authority.port() != 0 : authority.port() == 0) return;
-        if (reachable && ! reachable(authority)) return;
-        available.push_back(authority);
+        if ( ! entry.second.is_banned() && is_valid_port(authority.network(), authority.port())) {
+            available.push_back(authority);
+        }
     });
 
     if (available.empty()) {
@@ -338,7 +342,7 @@ void peer_database::ban(::asio::ip::address const& ip_param,
 
     if (!found && records_.size() < capacity_) {
         peer_record record;
-        record.authority = infrastructure::config::authority(ip, 0);
+        record.authority = infrastructure::config::authority(*ip.ip(), 0);
         record.ip = ip;
         record.first_seen = clock::now();
         record.last_seen = record.first_seen;
@@ -598,7 +602,7 @@ double peer_database::get_peer_speed(infrastructure::config::authority const& au
 // =============================================================================
 
 std::vector<infrastructure::config::authority> peer_database::get_connectable(size_t max_count,
-    reachability const& reachable) const
+    address_filter const& include) const
 {
     std::vector<std::pair<infrastructure::config::authority, peer_database::clock::time_point>> candidates;
 
@@ -607,8 +611,8 @@ std::vector<infrastructure::config::authority> peer_database::get_connectable(si
 
         if (record.is_banned()) return;
         if (record.is_bad_for_sync()) return;
-        if (record.authority.is_i2p() ? record.authority.port() != 0 : record.authority.port() == 0) return;
-        if (reachable && ! reachable(record.authority)) return;
+        if ( ! is_valid_port(record.authority.network(), record.authority.port())) return;
+        if (include && ! include(record.authority)) return;
 
         candidates.emplace_back(record.authority, record.last_seen);
     });
@@ -664,6 +668,7 @@ bool peer_database::load() {
     std::string line;
     size_t loaded = 0;
     size_t errors = 0;
+    size_t unreachable = 0;
 
     while (std::getline(file, line)) {
         if (line.empty() || line[0] == '#') {
@@ -671,17 +676,21 @@ bool peer_database::load() {
         }
 
         auto record = parse_line(line, parser);
-        if (record) {
+        if ( ! record) {
+            ++errors;
+        } else if ( ! record->is_banned() && reachable_ && ! reachable_(record->authority)) {
+            // Stored when the node could reach it, as through a proxy it no
+            // longer has: nothing would dial it now, so nothing would remove it.
+            ++unreachable;
+        } else {
             auto const ip = normalized_address(record->authority);
             records_.insert_or_assign(ip, *record);
             ++loaded;
-        } else {
-            ++errors;
         }
     }
 
-    spdlog::info("[peer_database] Loaded {} peers from {} ({} errors)",
-        loaded, file_path_.string(), errors);
+    spdlog::info("[peer_database] Loaded {} peers from {} ({} errors, {} unreachable)",
+        loaded, file_path_.string(), errors, unreachable);
 
     return true;
 }
@@ -732,7 +741,7 @@ std::optional<peer_record> peer_database::parse_line(std::string_view line, simd
     }
     auto parsed_auth = infrastructure::config::authority::parse_from(
         std::string_view{endpoint_result.value()});
-    if ( ! parsed_auth || (parsed_auth->port() == 0 && ! parsed_auth->is_i2p())) {
+    if ( ! parsed_auth || ! is_valid_port(parsed_auth->network(), parsed_auth->port())) {
         return std::nullopt;
     }
     record.authority = std::move(*parsed_auth);
@@ -824,7 +833,8 @@ size_t peer_database::import_hosts_cache(kth::path const& file_path) {
 
         try {
             auto parsed = infrastructure::config::authority::parse_from(line);
-            if ( ! parsed || (parsed->port() == 0 && ! parsed->is_i2p())) continue;
+            if ( ! parsed || ! is_valid_port(parsed->network(), parsed->port())) continue;
+            if (reachable_ && ! reachable_(*parsed)) continue;
 
             auto const& address = *parsed;
             auto const ip = normalized_address(address);
@@ -880,7 +890,7 @@ size_t peer_database::import_banlist(kth::path const& file_path) {
                     auto ban_until = parse_timestamp(ban_until_result.value());
                     if (clock::now() < ban_until) {  // Not expired
                         peer_record record;
-                        record.authority = infrastructure::config::authority(ip, 0);
+                        record.authority = infrastructure::config::authority(*ip.ip(), 0);
                         record.ip = ip;
                         record.first_seen = clock::now();
                         record.last_seen = record.first_seen;
@@ -943,7 +953,7 @@ size_t peer_database::import_banlist(kth::path const& file_path) {
             std::from_chars(reason_str.data(), reason_str.data() + reason_str.size(), reason_int);
 
             peer_record record;
-            record.authority = infrastructure::config::authority(ip, 0);
+            record.authority = infrastructure::config::authority(*ip.ip(), 0);
             record.ip = ip;
             record.first_seen = clock::now();
             record.last_seen = record.first_seen;

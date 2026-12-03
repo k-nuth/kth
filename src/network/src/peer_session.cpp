@@ -129,12 +129,7 @@ std::expected<std::optional<infrastructure::config::authority>, code> overlay_na
     if (hostname.empty() || hostname.find('\0') != std::string::npos) {
         return std::unexpected(error::illegal_value);
     }
-    auto reserved = hostname;
-    for (auto& c : reserved) {
-        if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
-    }
-    while ( ! reserved.empty() && reserved.back() == '.') reserved.pop_back();
-    if ( ! reserved.ends_with(".i2p") && ! reserved.ends_with(".onion")) {
+    if ( ! infrastructure::config::authority::is_overlay_name(hostname)) {
         return std::nullopt;
     }
     auto const address = infrastructure::config::authority::parse_from(hostname, port);

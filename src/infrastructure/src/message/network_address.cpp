@@ -123,10 +123,9 @@ inline bool is_ipv6_unspecified(ip_address const& ip) {
 } // anonymous namespace
 
 bool network_address::is_routable() const {
-    if (network_ == address_network::i2p) return port_ == 0;
-    if (network_ == address_network::torv3) return port_ != 0;
+    if ( ! is_valid_port(network_, port_)) return false;
+    if (is_overlay()) return true;
     if (!is_valid()) return false;
-    if (port_ == 0) return false;
 
     // Check for non-routable addresses
     // IPv4-mapped addresses

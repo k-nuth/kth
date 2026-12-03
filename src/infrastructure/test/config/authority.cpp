@@ -63,6 +63,23 @@ TEST_CASE("authority validates Tor v3 checksum and version", "[authority][onion]
     REQUIRE( ! zero_port->to_network_address().is_routable());
 }
 
+// A name in these domains is parsed as an address or refused, never resolved:
+// the suffix is matched without case and without the trailing dots of a
+// fully qualified name.
+TEST_CASE("authority tells I2P and onion names from other hostnames", "[authority][i2p][onion]") {
+    CHECK(authority::is_overlay_name("x.onion"));
+    CHECK(authority::is_overlay_name("X.ONION."));
+    CHECK(authority::is_overlay_name("a.b32.i2p.."));
+    CHECK(authority::is_overlay_name("x.I2P"));
+    CHECK_FALSE(authority::is_overlay_name("example.com"));
+    CHECK_FALSE(authority::is_overlay_name("onion"));
+    CHECK_FALSE(authority::is_overlay_name("i2p"));
+    CHECK_FALSE(authority::is_overlay_name("x.onionx"));
+    CHECK_FALSE(authority::is_overlay_name("x.i2p.example"));
+    CHECK_FALSE(authority::is_overlay_name(""));
+    CHECK_FALSE(authority::is_overlay_name("..."));
+}
+
 // tools.ietf.org/html/rfc4291#section-2.2
 #define KI_AUTHORITY_IPV4_ADDRESS                        "1.2.240.1"
 #define KI_AUTHORITY_IPV6_UNSPECIFIED_ADDRESS            "::"

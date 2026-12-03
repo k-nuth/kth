@@ -8,6 +8,7 @@
 #include <asio/ip/address.hpp>
 
 #include <array>
+#include <optional>
 #include <string>
 
 #include <kth/infrastructure.hpp>
@@ -18,7 +19,7 @@
 namespace kth::network {
 
 // =============================================================================
-// Normalized Address - Type-safe wrapper for normalized IP addresses
+// Normalized Address - the key of a peer: a normalized IP, or an I2P or Tor v3 address
 // =============================================================================
 //
 // IP addresses are normalized (IPv4-mapped IPv6 converted to IPv4). An I2P or
@@ -66,14 +67,14 @@ struct KN_API normalized_address {
         return overlay_;
     }
 
-    /// Access the underlying normalized address
+    /// The normalized IP; none for an I2P or Tor v3 address, which has no IP.
+    /// There is no conversion to an IP: an overlay address would become the
+    /// unspecified one, and every overlay peer would share its record.
     [[nodiscard]]
-    ::asio::ip::address const& get() const noexcept {
-        return addr_;
-    }
-
-    /// Implicit conversion to asio::ip::address
-    operator ::asio::ip::address const&() const noexcept {
+    std::optional<::asio::ip::address> ip() const noexcept {
+        if (is_overlay()) {
+            return std::nullopt;
+        }
         return addr_;
     }
 
@@ -117,8 +118,8 @@ struct KN_API salted_address_hasher {
 
     [[nodiscard]]
     size_t operator()(normalized_address const& address) const noexcept {
-        if ( ! address.is_overlay()) {
-            return ip_hasher_(address.get());
+        if (auto const ip = address.ip()) {
+            return ip_hasher_(*ip);
         }
         auto const& bytes = address.overlay();
         return size_t(sip_hasher(salt_[0], salt_[1])

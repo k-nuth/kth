@@ -541,6 +541,11 @@ public:
     bool is_slow_peer(infrastructure::config::authority const& authority,
                       double threshold_ms = 500.0) const;
 
+    /// Check if a peer is slow, by its record: an IP, I2P or onion peer has
+    /// one, and a hostname reached through the proxy has none, so it is not.
+    [[nodiscard]]
+    bool is_slow_peer(peer_session::ptr const& peer, double threshold_ms = 500.0) const;
+
     /// Get peer's average download speed (ms per block), 0.0 if unknown
     [[nodiscard]]
     double get_peer_speed(infrastructure::config::authority const& authority) const;
@@ -571,8 +576,10 @@ public:
         int score,
         std::string_view reason = {});
 
-    /// Record block download performance for a peer
-    void record_peer_performance(
+    /// Record block download performance for a peer, under its record: an IP,
+    /// I2P or onion peer has one, and a hostname reached through the proxy has
+    /// none. Returns whether a sample was recorded.
+    bool record_peer_performance(
         peer_session::ptr const& peer,
         uint32_t blocks,
         uint32_t time_ms);
@@ -599,7 +606,7 @@ private:
 
     // Whether this node can dial `address`: an I2P peer never, as nothing here
     // reaches I2P, and an onion peer only through the proxy. The peer database
-    // keeps the others, and they are not picked to connect to.
+    // stores no other address.
     [[nodiscard]]
     bool reachable(infrastructure::config::authority const& address) const;
 

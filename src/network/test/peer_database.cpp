@@ -10,6 +10,7 @@
 #include <fstream>
 #include <random>
 #include <stdexcept>
+#include <vector>
 
 #include <kth/network/peer_database.hpp>
 #include <kth/domain/message/address.hpp>
@@ -799,7 +800,7 @@ TEST_CASE("peer_database overlay reputation and bans use the network address", "
     CHECK( ! unwritable.is_banned(i2p_auth));
 }
 
-TEST_CASE("peer_database filters unreachable overlays before selecting peers", "[peer_database][i2p]") {
+TEST_CASE("peer_database selects only addresses with the port of their network", "[peer_database][i2p]") {
     using namespace domain::message;
     auto const i2p = addrv2_entry::create(0, 1, bip155_network::i2p, data_chunk(32, 1), 0);
     auto const onion = addrv2_entry::create(0, 1, bip155_network::torv3, data_chunk(32, 1), 8333);
@@ -807,21 +808,12 @@ TEST_CASE("peer_database filters unreachable overlays before selecting peers", "
     REQUIRE(onion);
     auto const i2p_address = *i2p->to_network_address();
     auto const onion_address = *onion->to_network_address();
-    auto const i2p_auth = infrastructure::config::authority(i2p_address);
     peer_database db;
     REQUIRE(db.store_address(i2p_address));
     REQUIRE(db.store_address(onion_address));
-    auto const i2p_only = [](infrastructure::config::authority const& address) { return address.is_i2p(); };
-    auto const none = [](infrastructure::config::authority const&) { return false; };
-    auto const connectable = db.get_connectable(1, i2p_only);
-    REQUIRE(connectable.size() == 1);
-    CHECK(connectable.front() == i2p_auth);
+    CHECK(db.get_connectable(10).size() == 2);
     domain::message::network_address selected;
-    CHECK(db.fetch_address(selected, i2p_only) == error::success);
-    CHECK(infrastructure::config::authority(selected) == i2p_auth);
-    CHECK(db.get_connectable(1, none).empty());
-    CHECK(db.fetch_address(selected, none) == error::not_found);
-    CHECK(db.size() == 2);
+    CHECK(db.fetch_address(selected) == error::success);
 
     auto bad_ip = auth("8.8.8.8:0").to_network_address();
     bad_ip.set_services(1);
@@ -829,19 +821,134 @@ TEST_CASE("peer_database filters unreachable overlays before selecting peers", "
     auto bad_onion = onion_address;
     bad_onion.set_port(0);
     CHECK( ! db.store_address(bad_onion));
-    peer_database invalid;
-    (void)invalid.get_or_create(infrastructure::config::authority(bad_ip));
-    (void)invalid.get_or_create(infrastructure::config::authority(bad_onion));
-    CHECK(invalid.get_connectable(100).empty());
-    CHECK(invalid.fetch_address(selected) == error::not_found);
-    CHECK(db.remove_address(i2p_address));
-    CHECK(db.get_connectable(1, i2p_only).empty());
     auto future_i2p = i2p_address;
     future_i2p.set_port(8333);
     CHECK( ! db.store_address(future_i2p));
-    (void)db.get_or_create(infrastructure::config::authority(future_i2p));
-    CHECK(db.get_connectable(1, i2p_only).empty());
-    CHECK(db.fetch_address(selected, i2p_only) == error::not_found);
+    CHECK(db.size() == 2);
+
+    // Records that reach the database another way are still not selected.
+    peer_database invalid;
+    (void)invalid.get_or_create(infrastructure::config::authority(bad_ip));
+    (void)invalid.get_or_create(infrastructure::config::authority(bad_onion));
+    (void)invalid.get_or_create(infrastructure::config::authority(future_i2p));
+    CHECK(invalid.size() == 3);
+    CHECK(invalid.get_connectable(100).empty());
+    CHECK(invalid.fetch_address(selected) == error::not_found);
+
+    // Nor are they loaded, an I2P address with a port included.
+    temp_file_guard guard;
+    {
+        std::ofstream file(guard.path);
+        REQUIRE(file.is_open());
+        auto const i2p_host = infrastructure::config::authority(i2p_address).to_hostname();
+        auto const onion_host = infrastructure::config::authority(onion_address).to_hostname();
+        file << "{\"endpoint\":\"" << i2p_host << ":8333\"}\n";
+        file << "{\"endpoint\":\"" << onion_host << ":0\"}\n";
+        file << "{\"endpoint\":\"8.8.8.8:0\"}\n";
+        file << "{\"endpoint\":\"" << i2p_host << "\"}\n";
+        file << "{\"endpoint\":\"" << onion_host << ":8333\"}\n";
+    }
+    peer_database loaded(guard.path);
+    REQUIRE(loaded.load());
+    CHECK(loaded.size() == 2);
+    CHECK(loaded.exists(infrastructure::config::authority(i2p_address)));
+    CHECK(loaded.exists(infrastructure::config::authority(onion_address)));
+}
+
+// A node without a proxy reaches neither I2P nor onion addresses: none is
+// stored, whether a peer sends it, the file holds it or hosts.cache does.
+TEST_CASE("peer_database stores no address its node cannot reach", "[peer_database][i2p][onion]") {
+    using namespace domain::message;
+    auto const timestamp = uint32_t(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    auto const i2p = addrv2_entry::create(timestamp, 1, bip155_network::i2p, data_chunk(32, 1), 0);
+    auto const onion = addrv2_entry::create(timestamp, 1, bip155_network::torv3, data_chunk(32, 1), 8333);
+    auto const banned_onion = addrv2_entry::create(timestamp, 1, bip155_network::torv3, data_chunk(32, 2), 8333);
+    REQUIRE(i2p);
+    REQUIRE(onion);
+    REQUIRE(banned_onion);
+    auto const i2p_address = *i2p->to_network_address();
+    auto const onion_address = *onion->to_network_address();
+    auto const i2p_auth = infrastructure::config::authority(i2p_address);
+    auto const onion_auth = infrastructure::config::authority(onion_address);
+    auto const banned_auth = infrastructure::config::authority(*banned_onion->to_network_address());
+    auto ip_address = auth("8.8.8.8:8333").to_network_address();
+    ip_address.set_services(1);
+    ip_address.set_timestamp(timestamp);
+    auto const ip_only = [](infrastructure::config::authority const& address) { return ! address.is_overlay(); };
+
+    temp_file_guard guard;
+    {
+        // Written by a node that reached all of them.
+        peer_database db(guard.path);
+        REQUIRE(db.store_address(i2p_address));
+        REQUIRE(db.store_address(onion_address));
+        REQUIRE(db.store_address(ip_address));
+        db.ban(banned_auth, std::chrono::hours(1));
+        REQUIRE(db.save());
+    }
+    peer_database db(guard.path, peer_database::default_capacity, ip_only);
+    REQUIRE(db.load());
+    CHECK(db.exists(auth("8.8.8.8:8333")));
+    CHECK( ! db.exists(i2p_auth));
+    CHECK( ! db.exists(onion_auth));
+    // A ban is kept: it applies again when the node reaches onions again.
+    CHECK(db.is_banned(banned_auth));
+    CHECK(db.size() == 2);
+    CHECK( ! db.store_address(i2p_address));
+    CHECK( ! db.store_address(onion_address));
+    CHECK(db.size() == 2);
+    CHECK(db.get_connectable(10) == std::vector<infrastructure::config::authority>{auth("8.8.8.8:8333")});
+
+    auto const hosts = guard.directory / "hosts.cache";
+    {
+        std::ofstream file(hosts);
+        REQUIRE(file.is_open());
+        file << i2p_auth.to_string() << "\n" << onion_auth.to_string() << "\n" << "9.9.9.9:8333\n";
+    }
+    peer_database imported({}, peer_database::default_capacity, ip_only);
+    CHECK(imported.import_hosts_cache(hosts) == 1);
+    CHECK(imported.exists(auth("9.9.9.9:8333")));
+    CHECK(imported.size() == 1);
+
+    // Behind a proxy the node reaches onions, and still no I2P address.
+    peer_database proxied({}, peer_database::default_capacity,
+        [](infrastructure::config::authority const& address) { return ! address.is_i2p(); });
+    CHECK( ! proxied.store_address(i2p_address));
+    CHECK(proxied.store_address(onion_address));
+    CHECK(proxied.exists(onion_auth));
+    CHECK(proxied.size() == 1);
+}
+
+// A peer that gets addr, not addrv2, cannot be sent overlay addresses: the
+// newer ones must not take the places of an older IP before the limit.
+TEST_CASE("peer_database applies a filter before the limit", "[peer_database][onion]") {
+    using namespace domain::message;
+    auto const timestamp = uint32_t(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    auto ip_address = auth("8.8.8.8:8333").to_network_address();
+    ip_address.set_services(1);
+    ip_address.set_timestamp(timestamp);
+    peer_database db;
+    REQUIRE(db.store_address(ip_address));
+    for (uint8_t i = 1; i <= 3; ++i) {
+        auto const onion = addrv2_entry::create(timestamp, 1, bip155_network::torv3, data_chunk(32, i), 8333);
+        REQUIRE(onion);
+        REQUIRE(db.store_address(*onion->to_network_address()));
+    }
+    auto record = db.get(auth("8.8.8.8:8333"));
+    REQUIRE(record);
+    record->last_seen -= std::chrono::hours(1);
+    REQUIRE(db.update(*record));
+
+    auto const newest = db.get_connectable(3);
+    REQUIRE(newest.size() == 3);
+    for (auto const& address : newest) {
+        CHECK(address.is_overlay());
+    }
+    auto const legacy = db.get_connectable(3,
+        [](infrastructure::config::authority const& address) { return ! address.is_overlay(); });
+    CHECK(legacy == std::vector<infrastructure::config::authority>{auth("8.8.8.8:8333")});
 }
 
 TEST_CASE("peer_database keeps IPv4 mapped normalization with overlay keys", "[peer_database][i2p]") {
@@ -854,4 +961,11 @@ TEST_CASE("peer_database keeps IPv4 mapped normalization with overlay keys", "[p
     db.ban(mapped, std::chrono::hours(1));
     CHECK(db.is_banned(v4));
     CHECK(db.size() == 1);
+
+    // Only an IP key has an IP; an overlay key has none to fall back to.
+    CHECK(normalized_address(mapped).ip() == ::asio::ip::make_address("8.8.8.8"));
+    auto const onion = domain::message::addrv2_entry::create(0, 1,
+        domain::message::bip155_network::torv3, data_chunk(32, 1), 8333);
+    REQUIRE(onion);
+    CHECK( ! normalized_address(infrastructure::config::authority(*onion->to_network_address())).ip());
 }

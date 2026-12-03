@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <exception>
 #include <expected>
@@ -19,6 +18,8 @@
 
 #include <kth/infrastructure/error.hpp>
 #include <kth/infrastructure/formats/base_16.hpp>
+#include <kth/infrastructure/formats/base_32.hpp>
+#include <kth/infrastructure/math/hash.hpp>
 #include <kth/infrastructure/utility/asio.hpp>
 #include <kth/infrastructure/utility/assert.hpp>
 #include <kth/infrastructure/utility/string.hpp>
@@ -27,84 +28,15 @@ namespace kth::infrastructure::config {
 
 namespace {
 
-std::string encode_base32(byte_span bytes) {
-    constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyz234567";
-    std::string result;
-    uint32_t bits = 0;
-    uint32_t available = 0;
-    for (auto const byte : bytes) {
-        bits = (bits << 8) | byte;
-        available += 8;
-        while (available >= 5) {
-            available -= 5;
-            result.push_back(alphabet[(bits >> available) & 31]);
-        }
-    }
-    if (available != 0) result.push_back(alphabet[(bits << (5 - available)) & 31]);
-    return result;
-}
-
-std::expected<data_chunk, kth::code> decode_base32(std::string_view text) {
-    constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyz234567";
-    data_chunk result;
-    uint32_t bits = 0;
-    uint32_t available = 0;
-    for (auto const c : text) {
-        auto const value = alphabet.find(c);
-        if (value == std::string_view::npos) return std::unexpected(error::illegal_value);
-        bits = (bits << 5) | uint32_t(value);
-        available += 5;
-        if (available >= 8) {
-            available -= 8;
-            result.push_back(uint8_t(bits >> available));
-        }
-    }
-    // Reject aliases produced by nonzero unused bits in the final character.
-    if (available != 0 && (bits & ((1u << available) - 1)) != 0) return std::unexpected(error::illegal_value);
-    return result;
-}
-
+// rend-spec-v3, "Encoding onion addresses":
+// CHECKSUM = SHA3-256(".onion checksum" | PUBKEY | VERSION)[:2]
 std::array<uint8_t, 2> onion_checksum(message::overlay_address const& key) {
     constexpr std::string_view prefix = ".onion checksum";
-    std::array<uint64_t, 25> state{};
     data_chunk input(prefix.begin(), prefix.end());
     input.insert(input.end(), key.begin(), key.end());
     input.push_back(3);
-    for (size_t i = 0; i < input.size(); ++i) state[i / 8] ^= uint64_t(input[i]) << (8 * (i % 8));
-    // SHA3-256 uses a 136-byte rate and the SHA-3 domain separator.
-    state[input.size() / 8] ^= uint64_t(0x06) << (8 * (input.size() % 8));
-    state[16] ^= uint64_t(0x80) << 56;
-    constexpr std::array<uint64_t, 24> constants{
-        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
-        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
-        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
-        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
-        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008};
-    constexpr std::array<int, 25> rotations{
-        0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14};
-    for (auto const constant : constants) {
-        std::array<uint64_t, 5> columns{};
-        for (size_t x = 0; x < 5; ++x) {
-            for (size_t y = 0; y < 5; ++y) columns[x] ^= state[x + 5 * y];
-        }
-        std::array<uint64_t, 25> permuted{};
-        for (size_t x = 0; x < 5; ++x) {
-            auto const delta = columns[(x + 4) % 5] ^ std::rotl(columns[(x + 1) % 5], 1);
-            for (size_t y = 0; y < 5; ++y) {
-                auto const index = x + 5 * y;
-                permuted[y + 5 * ((2 * x + 3 * y) % 5)] = std::rotl(state[index] ^ delta, rotations[index]);
-            }
-        }
-        for (size_t x = 0; x < 5; ++x) {
-            for (size_t y = 0; y < 5; ++y) {
-                state[x + 5 * y] = permuted[x + 5 * y] ^
-                    ((~permuted[(x + 1) % 5 + 5 * y]) & permuted[(x + 2) % 5 + 5 * y]);
-            }
-        }
-        state[0] ^= constant;
-    }
-    return {uint8_t(state[0]), uint8_t(state[0] >> 8)};
+    auto const digest = sha3_256_hash(input);
+    return {digest[0], digest[1]};
 }
 
 } // namespace
@@ -202,6 +134,20 @@ authority authority::any() noexcept {
 }
 
 // ---- parse_from -----------------------------------------------------------
+
+// static
+bool authority::is_overlay_name(std::string_view host) noexcept {
+    while ( ! host.empty() && host.back() == '.') {
+        host.remove_suffix(1);
+    }
+    auto const ends_with = [host](std::string_view suffix) {
+        return host.size() >= suffix.size() && std::equal(suffix.begin(), suffix.end(),
+            host.end() - suffix.size(), [](char lower, char c) {
+                return lower == ((c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : c);
+            });
+    };
+    return ends_with(".i2p") || ends_with(".onion");
+}
 
 // static
 std::expected<authority, kth::code> authority::parse_from(std::string_view text) {

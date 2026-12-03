@@ -53,6 +53,15 @@ struct KI_API authority {
     std::expected<authority, kth::code> parse_from(std::string_view host, uint16_t port);
 
     /**
+     * Whether `host` is an I2P or Tor v3 name: it ends in `.i2p` or
+     * `.onion`, in any case and with any trailing dots. Such a name is the
+     * address itself, not one a resolver answers for, so it is parsed as an
+     * address or refused, and never resolved.
+     */
+    [[nodiscard]] static
+    bool is_overlay_name(std::string_view host) noexcept;
+
+    /**
      * Wrap a wire-protocol network_address.
      * (Kept implicit to preserve existing kth-network call sites.)
      */
@@ -74,6 +83,7 @@ struct KI_API authority {
     [[nodiscard]] std::string           to_hostname() const;
     [[nodiscard]] std::string           to_string() const;
     [[nodiscard]] message::network_address to_network_address() const;
+    [[nodiscard]] message::address_network network() const { return network_; }
     [[nodiscard]] bool is_i2p() const { return network_ == message::address_network::i2p; }
     [[nodiscard]] bool is_tor_v3() const { return network_ == message::address_network::torv3; }
     [[nodiscard]] bool is_overlay() const { return network_ != message::address_network::ip; }
