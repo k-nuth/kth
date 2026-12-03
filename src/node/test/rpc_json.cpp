@@ -77,10 +77,28 @@ TEST_CASE("parse_request rejects malformed json", "[rpc json]") {
         CHECK(req.error().error.code == int(error_code::parse_error));
         CHECK(req.error().id == "null");
     }
+    // Not JSON at all is a parse error; JSON that is no request is an invalid request.
+    auto const garbage = parse_request("not json");
+    REQUIRE_FALSE(garbage.has_value());
+    REQUIRE(garbage.error().error.code == int(kth::node::rpc::error_code::parse_error));
+    auto const number = parse_request("123");
+    REQUIRE_FALSE(number.has_value());
+    REQUIRE(number.error().error.code == int(kth::node::rpc::error_code::invalid_request));
+    // An integer too large for 64 bits is JSON: the request is read, and its
+    // method decides what the number means.
+    auto const big = parse_request(R"({"method":"getblockheader","params":[99999999999999999999],"id":4})");
+    REQUIRE(big.has_value());
+    CHECK(big->params == "[99999999999999999999]");
+    // Past such a number the body is still checked for what it is.
+    auto const cut = parse_request(R"({"method":"getblockheader","params":[99999999999999999999)");
+    REQUIRE_FALSE(cut.has_value());
+    CHECK(cut.error().error.code == int(kth::node::rpc::error_code::parse_error));
 }
 
 TEST_CASE("parse_request rejects missing method", "[rpc json]") {
-    REQUIRE_FALSE(parse_request(R"({"id":1})").has_value());
+    auto const missing = parse_request(R"({"id":1})");
+    REQUIRE_FALSE(missing.has_value());
+    REQUIRE(missing.error().error.code == int(kth::node::rpc::error_code::invalid_request));
 }
 
 TEST_CASE("parse_request keeps the id of a request it refuses", "[rpc json]") {

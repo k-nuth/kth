@@ -33,6 +33,18 @@ std::expected<request, request_error> parse_request(std::string_view body) {
     simdjson::ondemand::parser parser;
     simdjson::padded_string padded(body);
 
+    // The whole body first: what is not JSON is a parse error, as JSON-RPC
+    // says, even where the on-demand reader would stop before reaching it
+    // (it reads "not json" as a document that is no object). An integer too
+    // large for 64 bits is JSON all the same, though this parser stops there:
+    // the method that reads it says what it makes of it, as getblockheader
+    // answers that it is no height.
+    simdjson::dom::parser validator;
+    if (auto const parsed = validator.parse(padded).error();
+            parsed != simdjson::SUCCESS && parsed != simdjson::BIGINT_ERROR) {
+        return parse_error();
+    }
+
     simdjson::ondemand::document doc;
     if (parser.iterate(padded).get(doc) != simdjson::SUCCESS) {
         return parse_error();
@@ -59,6 +71,7 @@ std::expected<request, request_error> parse_request(std::string_view body) {
     if (id_read == simdjson::SUCCESS && ! copy_raw(id, req.id)) {
         return parse_error();
     }
+    req.has_id = id_read == simdjson::SUCCESS;
 
     // "method" is mandatory and must be a string.
     std::string_view method;
