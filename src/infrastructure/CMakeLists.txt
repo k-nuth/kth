@@ -783,6 +783,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     ${kth_test_sources}
     test/machine/big_number_generated_tests.cpp
     test/machine/big_number_openssl_tests.cpp
+    test/machine/big_number_small_integers.cpp
   )
 
   target_include_directories(kth_infrastructure_test PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>)
