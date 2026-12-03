@@ -84,6 +84,15 @@ TEST_CASE("parse_request rejects malformed json", "[rpc json]") {
     auto const number = parse_request("123");
     REQUIRE_FALSE(number.has_value());
     REQUIRE(number.error().error.code == int(kth::node::rpc::error_code::invalid_request));
+    // An integer too large for 64 bits is JSON: the request is read, and its
+    // method decides what the number means.
+    auto const big = parse_request(R"({"method":"getblockheader","params":[99999999999999999999],"id":4})");
+    REQUIRE(big.has_value());
+    CHECK(big->params == "[99999999999999999999]");
+    // Past such a number the body is still checked for what it is.
+    auto const cut = parse_request(R"({"method":"getblockheader","params":[99999999999999999999)");
+    REQUIRE_FALSE(cut.has_value());
+    CHECK(cut.error().error.code == int(kth::node::rpc::error_code::parse_error));
 }
 
 TEST_CASE("parse_request rejects missing method", "[rpc json]") {
