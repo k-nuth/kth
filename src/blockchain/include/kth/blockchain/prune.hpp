@@ -5,6 +5,7 @@
 #ifndef KTH_BLOCKCHAIN_PRUNE_HPP
 #define KTH_BLOCKCHAIN_PRUNE_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -13,6 +14,9 @@
 #include <kth/database/block_store.hpp>
 #include <kth/database/databases/result_code.hpp>
 #include <kth/database/header_index.hpp>
+#if defined(KTH_CURRENCY_BCH)
+#include <kth/domain/chain/block_ticks.hpp>
+#endif
 
 namespace kth::blockchain {
 
@@ -62,6 +66,38 @@ uint32_t first_height_with_undo(uint32_t trusted_height, uint32_t built_height,
     return above_checkpoint > above_pruned ? above_checkpoint : above_pruned;
 }
 
+#if defined(KTH_CURRENCY_BCH)
+/// CHIP-2025-03 v1.3.0: NODE_NETWORK_LIMITED minimum serving window in ticks:
+/// 172,800 ticks (288 ten-minute blocks pre-activation, 2,880 one-minute blocks
+/// post-activation, and the exact tick-sum boundary across H_a).
+inline constexpr uint64_t network_limited_keep_ticks = 288ULL * domain::chain::base_block_interval;
+
+/// Highest height whose data may be removed under a branch's tick schedule:
+/// retains at least `keep_blocks` blocks AND at least `network_limited_keep_ticks`
+/// (172,800) ticks of blocks ending at `built_height`.
+[[nodiscard]] inline
+uint32_t prune_height(uint32_t built_height, uint32_t keep_blocks,
+                      domain::chain::block_ticks const& ticks) {
+    if (keep_blocks == 0) return 0;
+    auto const by_blocks = prune_height(built_height, keep_blocks);
+    auto const tip_tick = ticks.height_to_tick(built_height);
+    if (tip_tick <= network_limited_keep_ticks) return 0;
+    auto const by_ticks = static_cast<uint32_t>(
+        ticks.tick_to_height(tip_tick - network_limited_keep_ticks));
+    return std::min(by_blocks, by_ticks);
+}
+
+/// Tick-aware variant of first_height_with_undo.
+[[nodiscard]] inline
+uint32_t first_height_with_undo(uint32_t trusted_height, uint32_t built_height,
+                                uint32_t keep_blocks,
+                                domain::chain::block_ticks const& ticks) {
+    auto const above_checkpoint = trusted_height + 1;
+    auto const above_pruned = prune_height(built_height, keep_blocks, ticks) + 1;
+    return above_checkpoint > above_pruned ? above_checkpoint : above_pruned;
+}
+#endif
+
 /// Remove the block files every block of which is at or below the prune height
 /// of `built_height`.
 ///
@@ -77,6 +113,16 @@ uint32_t first_height_with_undo(uint32_t trusted_height, uint32_t built_height,
 std::expected<prune_result, database::result_code>
 prune_block_files(database::header_index& index, database::block_store& store,
                   uint32_t built_height, uint32_t keep_blocks);
+
+#if defined(KTH_CURRENCY_BCH)
+/// Tick-aware variant honoring the CHIP-2025-03 172,800-tick NODE_NETWORK_LIMITED
+/// retention floor in addition to `keep_blocks`.
+[[nodiscard]] KB_API
+std::expected<prune_result, database::result_code>
+prune_block_files(database::header_index& index, database::block_store& store,
+                  uint32_t built_height, uint32_t keep_blocks,
+                  domain::chain::block_ticks const& ticks);
+#endif
 
 } // namespace kth::blockchain
 

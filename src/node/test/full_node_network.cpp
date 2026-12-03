@@ -61,4 +61,31 @@ TEST_CASE("full node retains explicit tempnet context when wire identity is shar
     CHECK(state->network() == config.net);
 }
 
+TEST_CASE("pruning full node advertises NODE_NETWORK_LIMITED instead of NODE_NETWORK",
+          "[node][network_context][prune]") {
+    using service = domain::message::version::service;
+    auto const full_bit = uint64_t(service::node_network);
+    auto const limited_bit = uint64_t(service::node_network_limited);
+
+    {
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream errors;
+        char const* argv[]{"kth", "--network", "regtest"};
+        REQUIRE(parser.parse(3, argv, errors));
+        node::full_node unpruned(parser.configured);
+        CHECK((unpruned.network_settings().services & full_bit) != 0);
+        CHECK((unpruned.network_settings().services & limited_bit) == 0);
+    }
+
+    {
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream errors;
+        char const* argv[]{"kth", "--network", "regtest", "--db.prune_keep_blocks", "288"};
+        REQUIRE(parser.parse(5, argv, errors));
+        node::full_node pruned(parser.configured);
+        CHECK((pruned.network_settings().services & full_bit) == 0);
+        CHECK((pruned.network_settings().services & limited_bit) != 0);
+    }
+}
+
 #endif
