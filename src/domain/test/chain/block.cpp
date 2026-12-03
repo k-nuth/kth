@@ -876,5 +876,40 @@ TEST_CASE("mainnet coinbase collision protection uses the exact TXID and height 
     CHECK_FALSE(escaped.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, 3'708'179));
     CHECK_FALSE(escaped.has_forbidden_coinbase_shape(kth::domain::config::network::regtest, 1));
     CHECK_FALSE(chain::block{}.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, 3'708'179));
+
+    // CHIP-2025-03 v1.3.0 (gate_delayed_ha_exempt): mainnet's fixed collision
+    // heights are lower bounds, never applied at or below H_a.
+    auto const uniform = chain::block_ticks{};
+    CHECK_FALSE(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, uniform, 1'983'702));
+    CHECK_FALSE(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, uniform, 3'708'179));
+    CHECK_FALSE(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::regtest, uniform, 1));
+
+    // Normal activation well below both mainnet gates (CHIP illustration H_a = 1,003,670).
+    auto const normal = chain::block_ticks::activated_at(1'003'670);
+    CHECK_FALSE(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, normal, 1'983'701));
+    CHECK(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, normal, 1'983'702));
+    CHECK_FALSE(other.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, normal, 1'983'702));
+    CHECK_FALSE(other.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, normal, 3'708'178));
+    CHECK(other.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, normal, 3'708'179));
+
+    // Delayed activation at the named-TXID height: H_a = 1,983,702 exempts 1,983,702,
+    // while H_a = 1,983,701 governs 1,983,702.
+    auto const at_named = chain::block_ticks::activated_at(1'983'702);
+    CHECK_FALSE(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, at_named, 1'983'702));
+    CHECK(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, at_named, 3'708'179));
+    auto const before_named = chain::block_ticks::activated_at(1'983'701);
+    CHECK(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, before_named, 1'983'702));
+
+    // Delayed activation past the shape gate (CHIP vector gate_delayed_ha_exempt: H_a = 4,000,000).
+    auto const delayed = chain::block_ticks::activated_at(4'000'000);
+    CHECK_FALSE(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, delayed, 1'983'702));
+    CHECK_FALSE(candidate.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, delayed, 3'708'179));
+    CHECK_FALSE(other.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, delayed, 3'708'179));
+    CHECK_FALSE(other.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, delayed, 4'000'000));
+    CHECK(other.has_forbidden_coinbase_shape(kth::domain::config::network::mainnet, delayed, 4'000'001));
+
+    // Non-mainnet networks remain exempt at H_a and governed from H_a + 1.
+    CHECK_FALSE(other.has_forbidden_coinbase_shape(kth::domain::config::network::chipnet, normal, 1'003'670));
+    CHECK(other.has_forbidden_coinbase_shape(kth::domain::config::network::chipnet, normal, 1'003'671));
 }
 #endif
