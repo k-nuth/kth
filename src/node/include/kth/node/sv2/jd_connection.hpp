@@ -5,6 +5,8 @@
 #ifndef KTH_NODE_SV2_JD_CONNECTION_HPP
 #define KTH_NODE_SV2_JD_CONNECTION_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -35,9 +37,12 @@ struct jd_connection {
     static constexpr uint32_t max_send_payload_size = u24_max;
     static constexpr size_t max_queued_frames = 8;
 
+    // `handshakes` computes the Noise key generation and ECDH, off this
+    // connection's strand: `executor` when empty.
     jd_connection(::asio::any_io_executor executor, std::string host,
         uint16_t port, hash_digest authority,
-        std::chrono::milliseconds timeout = std::chrono::seconds(10));
+        std::chrono::milliseconds timeout = std::chrono::seconds(10),
+        ::asio::any_io_executor handshakes = {});
 
     // A false handler result ends the connection. The return value explains
     // its terminal outcome; it is also delivered for failures before ready.
@@ -54,6 +59,7 @@ private:
         std::function<bool()> ready, std::function<bool(data_chunk)> received);
 
     ::asio::strand<::asio::any_io_executor> owner_;
+    ::asio::any_io_executor const handshakes_;
     std::string const host_;
     uint16_t const port_;
     hash_digest const authority_;

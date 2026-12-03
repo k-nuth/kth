@@ -10,13 +10,17 @@
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <stop_token>
 #include <utility>
 
 #include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/deferred.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
+#include <asio/experimental/channel_select.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 
 #include <boost/smart_ptr/make_shared.hpp>
@@ -98,16 +102,19 @@ constexpr auto hash_rate_hold = std::chrono::seconds(1);
 } // namespace
 
 jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor executor,
-    blockchain::block_chain* chain)
+    blockchain::block_chain* chain, mining::work_bell* work,
+    ::asio::any_io_executor handshakes)
     : owner_(::asio::make_strand(executor))
+    // One deadline covers connecting, the Noise handshake and each response,
+    // as the listener's setup timeout covers its handshake.
     , mining_(owner_, endpoint(settings.jd.mining_address).host,
         endpoint(settings.jd.mining_address).port,
         authority(settings.jd.mining_authority_public_key),
-        std::chrono::seconds(settings.handshake_timeout_seconds))
+        std::chrono::seconds(settings.jd.response_timeout_seconds), handshakes)
     , declaration_(owner_, endpoint(settings.jd.jds_address).host,
         endpoint(settings.jd.jds_address).port,
         authority(settings.jd.jds_authority_public_key),
-        std::chrono::seconds(settings.handshake_timeout_seconds))
+        std::chrono::seconds(settings.jd.response_timeout_seconds), handshakes)
     , mining_session_(jd_peer::mining, endpoint(settings.jd.mining_address).host,
         endpoint(settings.jd.mining_address).port, settings.jd.user_identity,
         settings.jd.mode == "full-template")
@@ -116,6 +123,7 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         settings.jd.mode == "full-template")
     , jobs_(settings.jd.user_identity, settings.jd.mode == "full-template")
     , chain_(chain)
+    , work_(work)
     , response_timeout_(settings.jd.response_timeout_seconds)
     , declaration_wake_(owner_)
     , hash_rate_wake_(owner_)
@@ -237,53 +245,35 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
 ::asio::awaitable<void> jd_client::run_owned() {
     using namespace ::asio::experimental::awaitable_operators;
 
-    // Subscribe before the first snapshot so a completed transition cannot
-    // leave the declaration loop asleep on an older tip. The channel's
-    // executor is this strand: a completion, including the close notice, is
-    // posted there. Chain stop closes subscribers and then stops the chain
-    // executor, so a receive posted on that executor never resumes.
-    auto tips = chain_
-        ? chain_->subscribe_blockchain(::asio::any_io_executor(owner_))
-        : nullptr;
-    // The hook is stored on the client, so it has to own the channel.
-    // Invoked only on owner_.
-    auto const end_tips = [tips] {
-        if (tips) {
-            tips->cancel();
-            tips->close();
-        }
-    };
-    detail::scope_action cleanup([&] {
-        end_tips();
-        cancel_tips_ = {};
-        if (chain_) chain_->unsubscribe_blockchain(tips);
-    }, true);
-    cancel_tips_ = end_tips;
-    if (chain_ && ! tips) {
-        stop();
-        co_return;
-    }
-    auto receive_tips = [&]() -> ::asio::awaitable<void> {
-        if ( ! tips) co_return;
+    // Each ring of the mining work has the declarations read the tip again.
+    // The watch is taken before that wake, so a change after the read it
+    // leads to finds it.
+    auto receive_work = [&]() -> ::asio::awaitable<void> {
+        using namespace ::asio::experimental;
+        if ( ! work_) co_return;
+        auto const executor = co_await ::asio::this_coro::executor;
+        // In this order: a stop ends the wait even when the work changed too.
+        channel_select_options options;
+        options.biased = true;
         while ( ! stopped_) {
-            auto [error, height, incoming, outgoing] = co_await tips->async_receive(
-                ::asio::as_tuple(::asio::use_awaitable));
-            if (stopped_) co_return;
-            if (error || chain_->stopped()) {
-                stop();
-                co_return;
-            }
+            auto const watched = work_->watch();
             wake_declarations();
+            auto completion = co_await make_select(
+                receive(work_watch_ends_),
+                receive(*watched)
+            ).async_wait(executor, options, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+            auto const& [ec, selected] = completion;
+            if (selected.index == 0) co_return;
         }
     };
     auto declarations = [&]() -> ::asio::awaitable<void> {
-        // Drop the subscription before the join observes this child finishing.
-        detail::scope_action finish(end_tips, true);
+        // End the wait for work before the join observes this child finishing.
+        detail::scope_action finish([this] { work_watch_ends_.close(); }, true);
         co_await declare_templates();
     };
     co_await (serve(mining_, mining_session_, "pool")
         && serve(declaration_, declaration_session_, "JDS")
-        && declarations() && receive_tips() && report_hash_rate());
+        && declarations() && receive_work() && report_hash_rate());
 }
 
 void jd_client::wake_declarations() {
@@ -427,14 +417,14 @@ void jd_client::stop() {
             pending_solutions_.clear();
             wake_declarations();
             hash_rate_wake_.cancel();
-            if (cancel_tips_) cancel_tips_();
+            work_watch_ends_.close();
             if (pool_live_) publish_solo();
         } else {
             ::asio::post(owner_, [this] {
                 pending_solutions_.clear();
                 wake_declarations();
                 hash_rate_wake_.cancel();
-                if (cancel_tips_) cancel_tips_();
+                work_watch_ends_.close();
                 if (pool_live_) publish_solo();
             });
         }

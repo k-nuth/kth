@@ -5,12 +5,13 @@
 #ifndef KTH_NODE_SV2_JD_CLIENT_HPP
 #define KTH_NODE_SV2_JD_CLIENT_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -28,6 +29,7 @@
 #include <boost/smart_ptr/shared_ptr.hpp>
 
 #include <kth/infrastructure/utility/broadcaster.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/settings.hpp>
 #include <kth/node/sv2/jd_connection.hpp>
 #include <kth/node/sv2/jd_declaration.hpp>
@@ -53,8 +55,15 @@ struct jd_notice {
 // the listener and its solo mining sessions have independent lifetimes.
 struct jd_client {
     // settings have passed validate_jd_settings and solo payout validation.
+    // `work` rings on every change of the mining work, on the strand
+    // `executor` is (the listener's), so this client's strand, which runs on
+    // it, may watch it; each ring has the declarations read the tip again.
+    // Without a chain nothing is declared, and `work` may be absent too.
+    // `handshakes` computes each upstream's Noise key generation and ECDH,
+    // off `executor`: `executor` when empty.
     jd_client(sv2_settings const& settings, ::asio::any_io_executor executor,
-        blockchain::block_chain* chain = nullptr);
+        blockchain::block_chain* chain = nullptr, mining::work_bell* work = nullptr,
+        ::asio::any_io_executor handshakes = {});
 
     ::asio::awaitable<void> run();
     void stop();
@@ -122,6 +131,7 @@ private:
     jd_session declaration_session_;
     jd_declaration jobs_;
     blockchain::block_chain* const chain_;
+    mining::work_bell* const work_;
     std::chrono::seconds const response_timeout_;
     std::optional<std::chrono::steady_clock::time_point> job_deadline_;
     ::asio::steady_timer declaration_wake_;
@@ -131,11 +141,9 @@ private:
     bool hash_rate_held_ = false;
     // Each downstream connection's summed channel hash rate, by connection salt.
     std::map<uint64_t, double> hash_rates_;
-    // Installed and cleared by run_owned(), and invoked only on owner_.
-    // Client stop has to finish a parked receive. The channel is created on
-    // owner_, so the close notice is posted there rather than on the chain
-    // executor that stop() then shuts down.
-    std::function<void()> cancel_tips_;
+    // Closed on owner_ by stop(), and once the declarations end: it ends the
+    // wait for work_ to ring.
+    mining::doorbell work_watch_ends_{1};
     ::asio::experimental::concurrent_channel<void(std::error_code, int)> ready_;
     boost::atomic_shared_ptr<jd_notice> notice_;
     broadcaster<int> publications_;
