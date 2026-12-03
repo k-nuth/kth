@@ -12,10 +12,12 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <utility>
 
 #include <asio/as_tuple.hpp>
+#include <asio/async_result.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/deferred.hpp>
@@ -23,6 +25,7 @@
 #include <asio/experimental/channel.hpp>
 #include <asio/experimental/channel_select.hpp>
 #include <asio/ip/address.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
@@ -33,12 +36,19 @@
 
 #include <kth/blockchain/interface/block_chain.hpp>
 #include <kth/domain/chain/compact.hpp>
+#include <kth/domain/chain/output.hpp>
 #include <kth/domain/machine/operation.hpp>
+#include <kth/infrastructure/formats/base_16.hpp>
 #include <kth/infrastructure/machine/number.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/node/detail/scope_action.hpp>
 #include <kth/node/mining/block_submit.hpp>
+#include <kth/node/mining/work.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_client.hpp>
+#include <kth/node/sv2/jd_settings.hpp>
+#include <kth/node/sv2/mining_messages.hpp>
+#include <kth/node/sv2/mining_session.hpp>
 
 namespace kth::node::sv2 {
 
@@ -51,7 +61,7 @@ template <typename Message>
 data_chunk frame(Message const& message) {
     auto const payload = to_data_chunk(message);
     auto bytes = to_data_chunk(message_header{0, Message::message_type,
-        static_cast<uint32_t>(payload.size())});
+        uint32_t(payload.size())});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
 }
@@ -69,6 +79,17 @@ std::optional<Message> parse(byte_span payload) {
 
 hash_digest merkle_parent(hash_digest const& left, hash_digest const& right) {
     return bitcoin_hash(build_chunk({left, right}));
+}
+
+bool mining_setup(message_header const& header, byte_span payload) {
+    if (header.extension_type != 0 || header.msg_type != setup_connection::message_type
+        || header.msg_length != payload.size()) {
+        return false;
+    }
+    byte_reader source(payload);
+    auto const message = setup_connection::from_data(source);
+    return message && source.is_exhausted()
+        && message->protocol == setup_connection::protocol_mining;
 }
 
 std::vector<hash_digest> coinbase_merkle_path(std::vector<transaction_const_ptr> const& txs) {
@@ -94,6 +115,25 @@ auto find_entry(Entries& entries, uint64_t id) {
     auto const it = std::find_if(entries.begin(), entries.end(),
         [id](auto const& item) { return item.id == id; });
     return it == entries.end() ? nullptr : &*it;
+}
+
+// Each frame of a response is sealed on its own (sv2-spec 4.5.3): one
+// response may hold NewTemplate and SetNewPrevHash together.
+std::expected<data_chunk, noise_error> seal(noise_transport& transport, byte_span frames) {
+    data_chunk sealed;
+    while ( ! frames.empty()) {
+        auto const header = from_data_chunk<message_header>(
+            frames.first(std::min(frames.size(), message_header::size)));
+        if ( ! header || frames.size() - message_header::size < header->msg_length) {
+            return std::unexpected(noise_error::malformed_frame);
+        }
+        auto const size = message_header::size + header->msg_length;
+        auto bytes = transport.encrypt_frame(frames.first(size));
+        if ( ! bytes) return std::unexpected(bytes.error());
+        sealed.insert(sealed.end(), bytes->begin(), bytes->end());
+        frames = frames.subspan(size);
+    }
+    return sealed;
 }
 
 } // namespace
@@ -142,7 +182,7 @@ template_provider_session::set_template(blockchain::mining_template value) {
         + uint64_t{constraints_->coinbase_output_max_additional_size};
     auto const target = domain::chain::compact::from_compact(value.bits);
     auto const height = infrastructure::machine::number::from_int(
-        static_cast<int64_t>(value.height));
+        int64_t(value.height));
     if (size_reserve > value.size_limit
         || constraints_->coinbase_output_max_additional_sigops > value.sigchecks_limit
         || ! target || ! height) {
@@ -180,7 +220,7 @@ template_provider_session::set_template(blockchain::mining_template value) {
     hash_digest target_bytes{};
     auto big = target->big();
     for (auto& byte : target_bytes) {
-        byte = static_cast<uint8_t>(big & 0xffu);
+        byte = uint8_t(big & 0xffu);
         big >>= 8;
     }
     auto bytes = frame(message);
@@ -331,24 +371,110 @@ template_provider_session::result template_provider_session::process(
     }
 }
 
+::asio::awaitable<void> steady_wait(std::chrono::steady_clock::duration duration) {
+    ::asio::steady_timer timer(co_await ::asio::this_coro::executor, duration);
+    (void)co_await timer.async_wait(::asio::as_tuple(::asio::use_awaitable));
+}
+
 template_provider::template_provider(sv2_settings const& settings,
     ::asio::any_io_executor executor, blockchain::block_chain& chain,
-    mining::doorbell& work_changes)
+    mining::doorbell& work_changes, std::optional<noise_credentials> credentials,
+    template_provider_clock clock, ::asio::any_io_executor handshakes,
+    domain::config::network network)
     : settings_(settings)
+    , network_(network)
     , chain_(chain)
+    , clock_(std::move(clock))
+    , handshakes_(handshakes ? std::move(handshakes) : executor)
     , owner_(::asio::make_strand(executor))
     , stop_requests_(owner_, 1)
     , listening_(owner_, 1)
     , work_changes_(work_changes)
+    , credentials_(std::move(credentials))
 {}
 
+::asio::awaitable<std::expected<noise_keys, std::string>> template_provider::noise_handshake(
+    ::asio::ip::tcp::socket& socket) {
+    byte_array<noise_initiator::flight_size> first{};
+    auto [read_error, count] = co_await ::asio::async_read(socket, ::asio::buffer(first),
+        ::asio::as_tuple(::asio::use_awaitable));
+    if (read_error) {
+        co_return std::unexpected("its first flight did not arrive: " + read_error.message());
+    }
+    auto const now = clock_.now();
+    if ( ! now) co_return std::unexpected(std::string(to_string(now.error())));
+    auto const certificate = credentials_->certificate_at(*now);
+    if ( ! certificate) {
+        // Only a certificate signed offline is refused here, and every later
+        // handshake for the same reason until it is renewed: said once.
+        if ( ! certificate_refusal_logged_) {
+            certificate_refusal_logged_ = true;
+            spdlog::error("[sv2] Refusing every Noise handshake: the certificate in {} is {}; "
+                "sign a new one and restart", settings_.certificate_file,
+                to_string(certificate.error()));
+        }
+        co_return std::unexpected("the certificate of this provider is "
+            + std::string(to_string(certificate.error())));
+    }
+
+    // A new ephemeral key and two ECDH for every handshake. They are posted to
+    // handshakes_, and the flight they make is posted back to owner_: owner_,
+    // which serves every connection, is free while they run. (co_spawn on the
+    // pool would run them inline here: it dispatches, and owner_ is already
+    // on a thread of that pool.) This frame waits for the answer, so `first`
+    // outlives them, and the static key does not change once loaded.
+    using computed = std::expected<noise_response, noise_error>;
+    auto const& static_key = credentials_->static_key;
+    auto response = co_await ::asio::async_initiate<decltype(::asio::use_awaitable),
+        void(std::exception_ptr, computed)>(
+        [this, &static_key, &first, shown = *certificate](auto handler) {
+            ::asio::post(handshakes_, [this, &static_key, &first, shown,
+                    handler = std::move(handler)]() mutable {
+                std::exception_ptr thrown;
+                // Not read when something is thrown: the handshake rethrows.
+                computed answer = std::unexpected(noise_error::closed);
+                try {
+                    noise_responder responder(noise_keypair::generate(), static_key, shown);
+                    answer = responder.respond(first);
+                } catch (...) {
+                    // Delivered, not left to end the pool's thread: the
+                    // handshake rethrows it on owner_.
+                    thrown = std::current_exception();
+                }
+                ::asio::post(owner_, [handler = std::move(handler), thrown,
+                        answer = std::move(answer)]() mutable {
+                    std::move(handler)(thrown, std::move(answer));
+                });
+            });
+        }, ::asio::use_awaitable);
+    if ( ! response) co_return std::unexpected(std::string(to_string(response.error())));
+
+    auto [write_error, written] = co_await ::asio::async_write(socket,
+        ::asio::buffer(response->flight), ::asio::as_tuple(::asio::use_awaitable));
+    if (write_error) {
+        co_return std::unexpected("its answer could not be sent: " + write_error.message());
+    }
+    co_return response->keys;
+}
+
 ::asio::awaitable<void> template_provider::serve_connection(::asio::ip::tcp::socket& socket,
-    mining::doorbell& closed) {
+    mining::doorbell& closed, jd_client* upstream) {
     using namespace ::asio::experimental::awaitable_operators;
 
+    // Taken before the first await so two connections cannot share a salt.
+    auto const connection_salt = next_salt_++;
     template_provider_session session;
+    // Set by dispatch when the first frame is a Mining Protocol
+    // SetupConnection and mining is on; the connection then never uses
+    // `session`. Only dispatch changes either.
+    std::optional<mining_session> miner;
+    bool decided = false;
+    // With Noise, set by read_frames once the handshake completes and before
+    // it queues a frame. dispatch writes only in answer to a frame, so it
+    // never writes before the handshake is done.
+    std::optional<noise_transport> transport;
 
-    enum class event_kind { frame, tip, end };
+    enum class event_kind { frame, tip, work, end };
     struct event {
         event_kind kind = event_kind::end;
         message_header header;
@@ -358,6 +484,7 @@ template_provider::template_provider(sv2_settings const& settings,
     // queue complete frames and tip wake-ups, so a tip cannot cancel a partial
     // read or interleave its messages with a transaction-data response.
     ::asio::experimental::channel<void(std::error_code, event)> inbox(owner_, 8);
+    auto publications = upstream ? upstream->subscribe_publications() : nullptr;
     // Closing a channel does not wake an operation already waiting on it in
     // the pinned Asio; cancelling first does.
     auto const end_inputs = [&] {
@@ -365,31 +492,110 @@ template_provider::template_provider(sv2_settings const& settings,
         socket.close(ignored);
         inbox.cancel();
         inbox.close();
+        if (publications) {
+            publications->cancel();
+            publications->close();
+        }
         closed.close();
     };
-    detail::scope_action cleanup(end_inputs, true);
+    detail::scope_action cleanup([&] {
+        end_inputs();
+        if (upstream) upstream->unsubscribe_publications(publications);
+    }, true);
 
     // Rung by dispatch once the client has sent its coinbase constraints:
     // from then on it is a client waiting for work, for as long as it likes.
+    // A Mining client is set up once its SetupConnection succeeded.
     mining::doorbell set_up{1};
+    // Rung by dispatch once a Mining client has opened its first channel.
+    mining::doorbell channel_opened{1};
     auto await_setup = [&]() -> ::asio::awaitable<void> {
         using namespace ::asio::experimental;
         auto const executor = co_await ::asio::this_coro::executor;
-        auto completion = co_await make_select(
-            receive(closed),
-            receive(set_up),
-            after(std::chrono::steady_clock::now() + setup_timeout)
-        ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-        auto const& [ec, selected] = completion;
-        if (selected.index == 2) {
+        auto setup_ends = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(
+                receive(closed),
+                receive(set_up)
+            ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        // The deadline is the provider's clock, so that a test says when it
+        // has passed. Whichever ends first cancels the other.
+        auto const ended = co_await (setup_ends() || clock_.wait(setup_timeout));
+        if (ended.index() == 1) {
             spdlog::debug("[sv2] Closing a connection that did not complete its setup in time");
+            end_inputs();
+            co_return;
+        }
+        // Until its first channel, a Mining connection only holds one of the
+        // listener's slots (sv2-spec 5.3.2). Template Distribution has no
+        // channels. Only that first wait is limited: a connection whose
+        // channels all close later stays open.
+        if ( ! miner || ! miner->awaiting_channel()) co_return;
+        auto channel_ends = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(
+                receive(closed),
+                receive(channel_opened)
+            ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        auto const opened = co_await (channel_ends()
+            || clock_.wait(std::chrono::seconds(settings_.mining.open_channel_timeout_seconds)));
+        if (opened.index() == 1) {
+            spdlog::info("[sv2] Closing a Mining connection that opened no channel within {} seconds",
+                settings_.mining.open_channel_timeout_seconds);
             end_inputs();
         }
     };
 
     auto read_frames = [&]() -> ::asio::awaitable<void> {
         std::array<uint8_t, message_header::size> header_bytes{};
-        for (;;) {
+        std::array<uint8_t, 8192> encrypted{};
+        // Within the setup timeout, like the rest of the setup: a client that
+        // never completes the handshake is closed by await_setup.
+        if (credentials_) {
+            auto keys = co_await noise_handshake(socket);
+            if (keys) {
+                transport.emplace(*keys, false, template_provider_session::max_payload_size);
+            } else {
+                spdlog::debug("[sv2] Closing a connection whose Noise handshake failed: {}",
+                    keys.error());
+            }
+        }
+        // After a failed handshake nothing is read: the end is its only input.
+        while ( ! credentials_ || transport) {
+            if (transport) {
+                auto [read_error, size] = co_await socket.async_read_some(
+                    ::asio::buffer(encrypted), ::asio::as_tuple(::asio::use_awaitable));
+                if (read_error) break;
+                auto received = transport->feed(byte_span(encrypted).first(size));
+                // The frames that authenticated go to dispatch before a
+                // failure after them is acted on. One whose header does not
+                // parse closes the connection, as in plaintext: what follows
+                // it is not read.
+                bool unparsed = false;
+                for (auto& bytes : received.frames) {
+                    auto const header = from_data_chunk<message_header>(
+                        byte_span(bytes).first(message_header::size));
+                    if ( ! header) {
+                        unparsed = true;
+                        break;
+                    }
+                    data_chunk payload(bytes.begin() + message_header::size, bytes.end());
+                    auto [error] = co_await inbox.async_send(std::error_code{},
+                        event{event_kind::frame, *header, std::move(payload)},
+                        ::asio::as_tuple(::asio::use_awaitable));
+                    if (error) co_return;
+                }
+                if (unparsed) {
+                    spdlog::debug("[sv2] Closing a Noise connection: a frame header that does not parse");
+                    break;
+                }
+                if ( ! received.status) {
+                    spdlog::debug("[sv2] Closing a Noise connection: {}",
+                        to_string(received.status.error()));
+                    break;
+                }
+                continue;
+            }
             auto [header_error, header_size] = co_await ::asio::async_read(socket,
                 ::asio::buffer(header_bytes), ::asio::as_tuple(::asio::use_awaitable));
             if (header_error) break;
@@ -422,7 +628,9 @@ template_provider::template_provider(sv2_settings const& settings,
             // finds it.
             auto const watched = work_.watch();
             auto const view = chain_.chain_view();
-            if ( ! view || ! session.has_work_for(view->tip_hash)) {
+            auto const current = view && (miner ? miner->has_work_for(view->tip_hash)
+                : session.has_work_for(view->tip_hash));
+            if ( ! current) {
                 // The mining work changes with the mempool too; only another
                 // tip, or a tip this client has no template for, is passed on.
                 // Read from the session, which dispatch alone changes: a tip
@@ -456,6 +664,79 @@ template_provider::template_provider(sv2_settings const& settings,
         }
         co_return session.set_template(std::move(*value));
     };
+    // The channel hash rate sum this connection last gave the JD client. Its
+    // end gives zero, so the upstream sum drops it (sv2-spec 5.3.9).
+    double reported_rate = 0;
+    detail::scope_action forget_rate([&] {
+        if (upstream && reported_rate != 0) upstream->observe_hash_rate(connection_salt, 0);
+    }, true);
+    // Only open, update and close frames change it; summing at most 32
+    // channels after any frame is cheap.
+    auto report_rate = [&] {
+        if ( ! upstream) return;
+        auto const rate = miner->nominal_hash_rate();
+        if (rate == reported_rate) return;
+        reported_rate = rate;
+        upstream->observe_hash_rate(connection_salt, rate);
+    };
+    auto adopt = [](mining_session::result produced) {
+        template_provider_session::result out;
+        out.response = std::move(produced.response);
+        out.close = produced.close;
+        out.solution = std::move(produced.solution);
+        return out;
+    };
+    // Last publication generation applied on this connection. A second apply
+    // of that notice, pool or solo, assigns new job ids while its template is
+    // still installed, and the jobs it replaces stay valid on this tip. A
+    // pooled one repeats their coinbase, so one proof of work would count on
+    // two jobs. A cleared template still takes the notice. The open path
+    // records the generation it binds.
+    uint64_t applied_generation = 0;
+    auto refresh_mining = [&]() -> ::asio::awaitable<template_provider_session::result> {
+        if ( ! miner->ready()) co_return template_provider_session::result{};
+        // A pool or fallback notice for this tip replaces the coinbase without
+        // another template build. A notice for a different tip is ignored so a
+        // slow declaration cannot overwrite work for the block the chain is on.
+        if (upstream) {
+            auto const notice = upstream->notice();
+            auto const view = chain_.chain_view();
+            bool const installed = notice
+                && notice->generation == applied_generation
+                && ! miner->needs_template();
+            if (notice && notice->generation > 0 && view && notice->previous == view->tip_hash
+                && ! installed) {
+                auto produced = notice->pool ? miner->apply_pool(notice->pooled)
+                                              : miner->apply(notice->solo);
+                if ( ! produced.close) applied_generation = notice->generation;
+                co_return adopt(std::move(produced));
+            }
+        }
+        if ( ! miner->needs_template()) co_return template_provider_session::result{};
+        // Outputs are outside the fixed coinbase reserve. One payout output is
+        // what this connection will actually place in the coinbase.
+        domain::chain::output const payout_output(0, *payout_, std::nullopt);
+        auto const reserve = template_provider_session::coinbase_fixed_reserve
+            + uint64_t{payout_output.serialized_size(true)};
+        auto value = co_await chain_.fetch_mining_template(blockchain::coinbase_reserve{reserve, 0});
+        if ( ! value) {
+            spdlog::info("[sv2] No template yet ({}); waiting for the next tip",
+                value.error().message());
+            co_return template_provider_session::result{};
+        }
+        // The declaration may have published this tip while the fetch ran.
+        if (upstream) {
+            auto const notice = upstream->notice();
+            if (notice && notice->generation > 0
+                && notice->previous == value->previous_block_hash) {
+                auto produced = notice->pool ? miner->apply_pool(notice->pooled)
+                                              : miner->apply(notice->solo);
+                if ( ! produced.close) applied_generation = notice->generation;
+                co_return adopt(std::move(produced));
+            }
+        }
+        co_return adopt(miner->apply(std::move(*value)));
+    };
     auto dispatch = [&]() -> ::asio::awaitable<void> {
         // Close both producers even when parsing, allocation or a chain call
         // throws. The group below joins them before any captured locals go.
@@ -465,29 +746,91 @@ template_provider::template_provider(sv2_settings const& settings,
                 ::asio::as_tuple(::asio::use_awaitable));
             if (error || input.kind == event_kind::end) co_return;
             auto const view = chain_.chain_view();
-            if (view) session.set_tip(view->tip_hash, view->connected_tip_height);
+            if (view) {
+                if (miner) miner->note_tip(view->tip_hash);
+                else session.set_tip(view->tip_hash, view->connected_tip_height);
+            }
 
             template_provider_session::result result;
-            if (input.kind == event_kind::tip) {
-                if ( ! session.constraints() || (view && session.has_work_for(view->tip_hash))) continue;
-                result = co_await next_template();
+            if (input.kind == event_kind::work) {
+                if ( ! miner) continue;
+                result = co_await refresh_mining();
+            } else if (input.kind == event_kind::tip) {
+                if (miner) {
+                    if ( ! miner->needs_template()) continue;
+                    result = co_await refresh_mining();
+                } else {
+                    if ( ! session.constraints() || (view && session.has_work_for(view->tip_hash))) continue;
+                    result = co_await next_template();
+                }
             } else {
-                result = session.process(input.header, input.payload);
-                // Before anything is awaited for this client: the time a
-                // template or its write takes is not the client's.
-                if (session.constraints()) (void)set_up.try_send(std::monostate{});
-                // The session counts the tip as one this client has no work
-                // for until work for the new constraints is sent.
-                if (result.constraints_changed) result = co_await next_template();
+                if ( ! decided && payout_ && mining_setup(input.header, input.payload)) {
+                    miner.emplace(connection_salt, *payout_,
+                        settings_.jd.enabled ? pool_allocations_ : std::shared_ptr<uint64_t>{});
+                }
+                decided = true;
+                if (miner) {
+                    // Bind the live pool coinbase before open() allocates the
+                    // channel prefix, so Open*Success carries that prefix and
+                    // the first job is not preceded by SetExtranoncePrefix.
+                    // Channels already open are updated by the frames this
+                    // apply returns, ahead of the Open reply.
+                    bool const opening = input.header.msg_type == open_standard_mining_channel::message_type
+                        || input.header.msg_type == open_extended_mining_channel::message_type;
+                    if (opening && miner->ready() && upstream) {
+                        auto const notice = upstream->notice();
+                        if (notice && notice->generation > 0 && notice->pool
+                            && notice->generation != applied_generation
+                            && view && notice->previous == view->tip_hash) {
+                            auto bound = miner->apply_pool(notice->pooled);
+                            if ( ! bound.close) applied_generation = notice->generation;
+                            result.response = std::move(bound.response);
+                            result.close = bound.close;
+                            if (bound.solution) result.solution = std::move(bound.solution);
+                        }
+                    }
+                    if ( ! result.close) {
+                        auto produced = miner->process(input.header, input.payload);
+                        // Before anything is awaited for this client, as below.
+                        // The answer to its setup starts the wait for a first
+                        // channel.
+                        if (miner->ready()) {
+                            (void)set_up.try_send(std::monostate{});
+                            if ( ! miner->awaiting_channel()) {
+                                (void)channel_opened.try_send(std::monostate{});
+                            }
+                        }
+                        // The pool send is queued on the declaration strand.
+                        // submit_block() below does not wait for the JDS or
+                        // the pool to answer.
+                        if (produced.pool && upstream) upstream->observe_share(std::move(*produced.pool));
+                        report_rate();
+                        result.response.insert(result.response.end(),
+                            produced.response.begin(), produced.response.end());
+                        result.close = produced.close;
+                        if (produced.solution) result.solution = std::move(produced.solution);
+                        if (produced.wants_template) {
+                            auto const jobs = co_await refresh_mining();
+                            result.response.insert(result.response.end(),
+                                jobs.response.begin(), jobs.response.end());
+                            result.close = result.close || jobs.close;
+                            if (jobs.solution) result.solution = jobs.solution;
+                        }
+                    }
+                } else {
+                    result = session.process(input.header, input.payload);
+                    // Before anything is awaited for this client: the time a
+                    // template or its write takes is not the client's.
+                    if (session.constraints()) (void)set_up.try_send(std::monostate{});
+                    // The session counts the tip as one this client has no work
+                    // for until work for the new constraints is sent.
+                    if (result.constraints_changed) result = co_await next_template();
+                }
             }
-            if ( ! result.response.empty()) {
-                auto [write_error, written] = co_await ::asio::async_write(socket,
-                    ::asio::buffer(result.response), ::asio::as_tuple(::asio::use_awaitable));
-                if (write_error) co_return;
-            }
-            if (result.close) co_return;
             if (result.solution) {
-                // A local block, admitted through the sync pipeline as a
+                // A miner that stops reading must not delay connecting a block
+                // while its share acknowledgement waits for socket space. A
+                // local block, admitted through the sync pipeline as a
                 // submitblock is: the answer comes once it is refused or
                 // connected.
                 auto const submitted = co_await chain_.submit_block(result.solution);
@@ -495,9 +838,48 @@ template_provider::template_provider(sv2_settings const& settings,
                     submitted.error ? submitted.error.message() : "accepted",
                     submitted.duplicate ? " (a duplicate)" : "");
             }
+            if ( ! result.response.empty()) {
+                if (transport) {
+                    auto sealed = seal(*transport, result.response);
+                    if ( ! sealed) {
+                        spdlog::debug("[sv2] Closing a Noise connection: {}",
+                            to_string(sealed.error()));
+                        co_return;
+                    }
+                    result.response = std::move(*sealed);
+                }
+                auto [write_error, written] = co_await ::asio::async_write(socket,
+                    ::asio::buffer(result.response), ::asio::as_tuple(::asio::use_awaitable));
+                if (write_error) co_return;
+            }
+            if (result.close) co_return;
         }
     };
-    co_await (read_frames() && receive_tips() && dispatch() && await_setup());
+    // Publications wake only this connection. Its channel is ended with the
+    // other inputs, so the group also joins a quiet or stopped JD client.
+    // Setup reads the current notice; subscribe before remembering it so only
+    // later changes need to ask dispatch for another job.
+    uint64_t seen = 0;
+    if (upstream) {
+        if (auto const notice = upstream->notice()) seen = notice->generation;
+    }
+    auto watch_publication = [&]() -> ::asio::awaitable<void> {
+        if ( ! publications) co_return;
+        for (;;) {
+            auto [error, wake] = co_await publications->async_receive(
+                ::asio::as_tuple(::asio::use_awaitable));
+            if (error) co_return;
+            auto const notice = upstream->notice();
+            auto const generation = notice ? notice->generation : 0;
+            if (generation == seen) continue;
+            seen = generation;
+            auto [send_error] = co_await inbox.async_send(std::error_code{},
+                event{event_kind::work, {}, {}}, ::asio::as_tuple(::asio::use_awaitable));
+            if (send_error) co_return;
+        }
+    };
+    co_await (read_frames() && receive_tips() && dispatch() && await_setup()
+        && watch_publication());
 }
 
 void template_provider::stop() {
@@ -521,12 +903,30 @@ void template_provider::stop() {
     using ::asio::ip::tcp;
     using namespace ::asio::experimental::awaitable_operators;
 
+    std::string jd_error;
+    if ( ! validate_jd_settings(settings_, jd_error)) {
+        spdlog::error("[sv2 jd] {}", jd_error);
+        (void)listening_.try_send(std::make_error_code(std::errc::invalid_argument), uint16_t{});
+        co_return;
+    }
+
     std::error_code ec;
     auto const address = ::asio::ip::make_address(settings_.bind, ec);
     if (ec) {
         spdlog::error("[sv2] invalid bind address '{}': {}", settings_.bind, ec.message());
         (void)listening_.try_send(ec, uint16_t{});
         co_return;
+    }
+
+    if (settings_.mining.enabled) {
+        std::string error;
+        auto const payout = mining::payout_from_address(settings_.mining.address, network_, error);
+        if ( ! payout) {
+            spdlog::error("[sv2] {}", error);
+            (void)listening_.try_send(std::make_error_code(std::errc::invalid_argument), uint16_t{});
+            co_return;
+        }
+        payout_ = payout->script;
     }
 
     tcp::endpoint const endpoint(address, settings_.port);
@@ -557,9 +957,28 @@ void template_provider::stop() {
         (void)listening_.try_send(ec, uint16_t{});
         co_return;
     }
+    // Its strand runs on owner_, where work_ is rung, and its handshakes
+    // compute on handshakes_ as the listener's do.
+    std::unique_ptr<jd_client> upstream;
+    if (settings_.jd.enabled) {
+        upstream = std::make_unique<jd_client>(settings_, owner_, &chain_, &work_, handshakes_);
+    }
     (void)listening_.try_send(std::error_code{}, bound.port());
-    spdlog::info("[sv2] Template Provider listening on {}:{} (plaintext)", settings_.bind,
-        bound.port());
+    spdlog::info("[sv2] {} listening on {}:{} ({})",
+        settings_.mining.enabled ? "Template Provider and Mining Protocol" : "Template Provider",
+        settings_.bind, bound.port(), credentials_ ? "Noise" : "plaintext");
+    if (credentials_) {
+        // What pool and Job Declarator configurations take (sv2-spec 4.7).
+        spdlog::info("[sv2] Noise authority public key: {}",
+            noise_authority_key(credentials_->authority_public_key));
+        // An offline authority signs for this key; the operator renews the
+        // certificate before it ends.
+        if ( ! credentials_->authority) {
+            spdlog::info("[sv2] Noise static public key {}, with a certificate valid until {}",
+                encode_base16(credentials_->static_key.public_key()),
+                credentials_->certificate.not_valid_after);
+        }
+    }
 
     // All mutable listener/connection state has one owner. At most 64 children
     // are admitted, and every completion is consumed before this scope exits.
@@ -574,13 +993,17 @@ void template_provider::stop() {
     boost::unordered_flat_set<std::shared_ptr<connection>> connections;
     // Closed to end the task that rings work_.
     mining::doorbell work_watch_ends{1};
+    // Closed to end the task that watches an offline certificate.
+    mining::doorbell certificate_watch_ends{1};
     size_t pending = 0;
     bool stopping = false;
     ::asio::steady_timer accept_retry(owner_);
     std::exception_ptr failure;
     auto close_owned = [&] {
         stopping = true;
+        if (upstream) upstream->stop();
         work_watch_ends.close();
+        certificate_watch_ends.close();
         std::error_code ignored;
         acceptor.close(ignored);
         try {
@@ -631,7 +1054,8 @@ void template_provider::stop() {
                 // It runs on the same strand; its captures cannot outlive the
                 // drain below, even for partial frames or handler errors.
                 try {
-                    ::asio::co_spawn(owner_, serve_connection(child->socket, child->closed),
+                    ::asio::co_spawn(owner_,
+                        serve_connection(child->socket, child->closed, upstream.get()),
                         [&, child](std::exception_ptr error) {
                             std::error_code ignored;
                             child->socket.close(ignored);
@@ -662,10 +1086,70 @@ void template_provider::stop() {
         spdlog::info("[sv2] Stop received; closing listener and {} connections", connections.size());
         close_owned();
     };
+    // An offline certificate is renewed by its operator, who has to sign a
+    // new one and restart: warned once less than half of its window is left,
+    // and told when it has ended. Online, the node signs its own. Each moment
+    // is waited for on the provider's clock, then the time is read again.
+    auto watch_certificate = [&]() -> ::asio::awaitable<void> {
+        using namespace ::asio::experimental;
+        if ( ! credentials_ || credentials_->authority) co_return;
+        auto const certificate = credentials_->certificate;
+        auto const static_key = encode_base16(credentials_->static_key.public_key());
+        auto const half = certificate.valid_from + (certificate.not_valid_after - certificate.valid_from) / 2;
+        auto const executor = co_await ::asio::this_coro::executor;
+        auto stopped = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(receive(certificate_watch_ends))
+                .async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        // False once the listener stops, or when the clock cannot be read.
+        auto reached = [&](uint64_t moment) -> ::asio::awaitable<bool> {
+            for (;;) {
+                auto const now = clock_.now();
+                if ( ! now) {
+                    spdlog::error("[sv2] Cannot watch the Noise certificate in {}: {}",
+                        settings_.certificate_file, to_string(now.error()));
+                    co_return false;
+                }
+                if (*now >= moment) co_return true;
+                auto const waited = co_await (stopped()
+                    || clock_.wait(std::chrono::seconds(moment - *now)));
+                if (waited.index() == 0) co_return false;
+            }
+        };
+        if ( ! co_await reached(half)) co_return;
+        if (auto const now = clock_.now(); now && *now <= certificate.not_valid_after) {
+            spdlog::warn("[sv2] The Noise certificate in {} ends at {}, in {} seconds; sign a new "
+                "one for the static public key {} and restart before then", settings_.certificate_file,
+                certificate.not_valid_after, certificate.not_valid_after - *now, static_key);
+        }
+        if ( ! co_await reached(uint64_t{certificate.not_valid_after} + 1)) co_return;
+        if ( ! certificate_refusal_logged_) {
+            certificate_refusal_logged_ = true;
+            spdlog::error("[sv2] The Noise certificate in {} ended at {}: every Noise handshake is "
+                "refused until a new one, signed for the static public key {}, is in place and the "
+                "node restarted", settings_.certificate_file, certificate.not_valid_after, static_key);
+        }
+    };
+    auto run_upstreams = [&]() -> ::asio::awaitable<void> {
+        if ( ! upstream) co_return;
+        try {
+            co_await upstream->run();
+        } catch (std::exception const& e) {
+            upstream->stop();
+            spdlog::warn("[sv2 jd] Upstream stopped: {}; continuing solo mining", e.what());
+        }
+    };
     // Turns each ring of the node's work changes into a wake for every
-    // connection; each reads the chain again.
+    // connection and the JD client; each reads the chain again.
     co_await (accept_connections() && receive_stop()
-        && mining::ring_on_work_changes(work_changes_, work_, work_watch_ends));
+        && mining::ring_on_work_changes(work_changes_, work_, work_watch_ends)
+        && watch_certificate() && run_upstreams());
+    // A connection that ends posts its last hash rate to the client. Those
+    // posts are queued by now; let them run before `upstream` is destroyed.
+    if (upstream) {
+        co_await ::asio::this_coro::reset_cancellation_state(::asio::disable_cancellation());
+        co_await upstream->drain();
+    }
     spdlog::info("[sv2] Listener stopped; all connections joined");
     if (failure) std::rethrow_exception(failure);
 }
