@@ -984,11 +984,16 @@ TEST_CASE("sv2 mining channel deadline spares channel and template connections",
     listener_fixture fixture(settings);
     (void)seed_chain(fixture, 5);
     auto const port = fixture.start();
+    // Each Mining connection waits for its setup and then for its first
+    // channel. A channel opened only once that second wait has begun is one
+    // that ends it, rather than one that makes it never start.
     auto kept = fixture.connect(port);
     require_setup(fixture, *kept);
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 2; }));
     (void)open_standard(fixture, *kept, 1);
     auto closed = fixture.connect(port);
     require_setup(fixture, *closed);
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 4; }));
     auto const opened = open_standard(fixture, *closed, 1);
     fixture.write(*closed, frame(close_channel{opened.channel.channel_id, "finished"}));
     auto templates = fixture.connect(port);
@@ -997,10 +1002,10 @@ TEST_CASE("sv2 mining channel deadline spares channel and template connections",
     fixture.write(*templates, frame(tdp));
     REQUIRE(fixture.receive<setup_connection_success>(*templates).used_version == 2);
 
-    // Each Mining connection waited for its setup and then its first channel,
-    // the Template Distribution one only for its setup. Twice the channel
-    // deadline later, still well within the setup timeout the Template
-    // Distribution client has not finished, each connection still answers.
+    // The Template Distribution connection waits only for its setup. Twice
+    // the channel deadline later, still well within the setup timeout the
+    // Template Distribution client has not finished, each connection still
+    // answers.
     REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 5; }));
     REQUIRE(fixture.provider->setup_timeout > 2s);
     fixture.clock->advance(2s);
