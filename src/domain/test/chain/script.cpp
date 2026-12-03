@@ -206,6 +206,65 @@ std::string test_name_bchn(bchn_script_test const& test) {
 // Serialization tests.
 //------------------------------------------------------------------------------
 
+TEST_CASE("script operations: the list holds what each operation parses to on its own", "[script]") {
+    // Every opcode that pushes nothing, each way of pushing between them, and
+    // bytes that stop making sense: a push past the end, a size prefix cut
+    // short. operation::from_data, one operation at a time, says what each is.
+    data_chunk every;
+    for (size_t value = 79; value < 256; ++value) {
+        every.push_back(uint8_t(value));
+        if (value % 16 == 0) {
+            every.insert(every.end(), {0x02, 0xaa, 0xbb, 0x4c, 0x01, 0xcc, 0x00});
+        }
+    }
+    std::vector<data_chunk> const scripts{
+        {},
+        every,
+        {0x76, 0x52, 0x95, 0x7c, 0x94},
+        {0x4d, 0x03, 0x00, 0x01, 0x02, 0x03, 0x87},
+        {0x4e, 0x02, 0x00, 0x00, 0x00, 0x09, 0x08, 0x51},
+        {0x05, 0x01, 0x02},
+        {0x76, 0x4c},
+        {0x76, 0x4c, 0x05, 0x01, 0xac},
+        {0x4d, 0x01},
+        {0x4d, 0xff, 0xff, 0x01, 0x76},
+        {0x4e, 0x01, 0x00},
+        {0x4e, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02, 0xac},
+        {0x76, 0x4b, 0x01, 0x02, 0x76, 0x52},
+        {0x76, 0x76, 0x4e, 0x02, 0x00, 0x00, 0x00, 0x01},
+    };
+    for (auto const& bytes : scripts) {
+        CAPTURE(bytes);
+        operation::list expected;
+        byte_reader reader(bytes);
+        while ( ! reader.is_exhausted()) {
+            auto op = operation::from_data(reader);
+            expected.push_back(op ? *op : operation{});
+        }
+        auto const ops = operations(script(bytes, false));
+        REQUIRE(ops.size() == expected.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            CAPTURE(i);
+            CHECK(ops[i].code() == expected[i].code());
+            CHECK(ops[i].data() == expected[i].data());
+            CHECK(ops[i].is_valid() == expected[i].is_valid());
+        }
+    }
+
+    // The opcodes that push nothing, as themselves.
+    auto const ops = operations(script(every, false));
+    size_t at = 0;
+    for (size_t value = 79; value < 256; ++value) {
+        CAPTURE(value);
+        REQUIRE(at < ops.size());
+        CHECK(ops[at].code() == opcode(uint8_t(value)));
+        CHECK(ops[at].data().empty());
+        CHECK(ops[at].is_valid());
+        at += value % 16 == 0 ? 4 : 1;
+    }
+    CHECK(at == ops.size());
+}
+
 TEST_CASE("script one hash literal same", "[script]") {
     static auto const hash_one = "0000000000000000000000000000000000000000000000000000000000000001"_hash;
     static hash_digest const one_hash{{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};

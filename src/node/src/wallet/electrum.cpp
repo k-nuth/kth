@@ -910,8 +910,8 @@ struct electrum_server::impl : std::enable_shared_from_this<electrum_server::imp
     ::asio::awaitable<std::string> answer_one(std::string const& line, client* who = nullptr) {
         auto const parsed = rpc::parse_request(line);
         if ( ! parsed) {
-            co_return object().text("jsonrpc", "2.0").raw("error", object().number("code", parsed.error().code)
-                .text("message", parsed.error().message).done()).raw("id", "null").done();
+            co_return object().text("jsonrpc", "2.0").raw("error", object().number("code", parsed.error().error.code)
+                .text("message", parsed.error().error.message).done()).raw("id", parsed.error().id).done();
         }
         auto const params = params_of(parsed->params);
         result outcome = fail(invalid_params, "Invalid params");
