@@ -110,12 +110,15 @@ std::optional<infrastructure::message::network_address> addrv2_entry::to_network
 
 // static
 addrv2_entry addrv2_entry::from_network_address(infrastructure::message::network_address const& addr) {
+    // Each length below is the one BIP155 fixes for its network, so the entry
+    // is built directly, without the checks of create().
     if (addr.is_overlay()) {
+        // An overlay address is 32 bytes, the length of both Tor v3 and I2P.
         auto const network = addr.network() == infrastructure::message::address_network::i2p
             ? bip155_network::i2p : bip155_network::torv3;
         auto const& bytes = addr.overlay_address();
-        return create(addr.timestamp(), addr.services(), network,
-            data_chunk(bytes.begin(), bytes.end()), addr.port()).value();
+        return addrv2_entry(addr.timestamp(), addr.services(), network,
+            data_chunk(bytes.begin(), bytes.end()), addr.port());
     }
     auto const& ip = addr.ip();
 
@@ -133,18 +136,14 @@ addrv2_entry addrv2_entry::from_network_address(infrastructure::message::network
     auto const network = is_ipv4_mapped ? bip155_network::ipv4 : bip155_network::ipv6;
     data_chunk bytes(is_ipv4_mapped ? ip.begin() + 12 : ip.begin(), ip.end());
 
-    // IPv4 is 4 bytes, IPv6 is 16 -- each matches its network, so create never
-    // fails here.
-    return create(addr.timestamp(), addr.services(), network,
-        std::move(bytes), addr.port()).value();
+    // IPv4 is 4 bytes, IPv6 is 16.
+    return addrv2_entry(addr.timestamp(), addr.services(), network,
+        std::move(bytes), addr.port());
 }
 
 // addrv2 implementation
 //-----------------------------------------------------------------------------
 
-std::string const addrv2::command = "addrv2";
-uint32_t const addrv2::version_minimum = version::level::feature_negotiation;
-uint32_t const addrv2::version_maximum = version::level::maximum;
 
 addrv2::addrv2(entry_list addresses)
     : addresses_(std::move(addresses))

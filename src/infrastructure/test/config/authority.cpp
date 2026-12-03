@@ -197,6 +197,24 @@ TEST_CASE("authority::parse_from bracketed IPv6 host:port stores an IPv6 IP", "[
     REQUIRE(ip_equal(host->ip(), test_ipv6_address));
 }
 
+TEST_CASE("authority::parse_from takes IPv6 hexadecimal digits in either case", "[authority]") {
+    // RFC 4291 section 2.2: the digits are case-insensitive. What is printed
+    // back is the canonical lowercase form.
+    auto const upper = authority::parse_from("[2001:DB8::2]:42");
+    REQUIRE(upper.has_value());
+    REQUIRE(ip_equal(upper->ip(), test_ipv6_address));
+    REQUIRE(upper->to_string() == "[" KI_AUTHORITY_IPV6_COMPRESSED_ADDRESS "]:42");
+    auto const mapped = authority::parse_from("[::FFFF:127.0.0.1]:7656");
+    auto const lower = authority::parse_from("[::ffff:127.0.0.1]:7656");
+    REQUIRE(mapped.has_value());
+    REQUIRE(lower.has_value());
+    REQUIRE(*mapped == *lower);
+    REQUIRE(mapped->to_string() == "127.0.0.1:7656");
+    // Still only hexadecimal digits.
+    REQUIRE( ! authority::parse_from("[::GGGG]:42"));
+    REQUIRE( ! authority::parse_from("[2001:DB8::2x]:42"));
+}
+
 TEST_CASE("authority::parse_from IPv6 compatible-notation address matches the alternative form", "[authority]") {
     auto const host = authority::parse_from("[" KI_AUTHORITY_IPV6_COMPATIBLE_ADDRESS "]:42");
     REQUIRE(host.has_value());

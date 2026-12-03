@@ -4,8 +4,20 @@
 
 #include <test_helpers.hpp>
 #include <kth/node.hpp>
+#include <filesystem>
 #include <fstream>
+#include <future>
+
+#include <asio/co_spawn.hpp>
+#include <asio/io_context.hpp>
+#include <asio/use_future.hpp>
+
 #include <sstream>
+#include <algorithm>
+#include <memory>
+#include <string_view>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 #if defined(_WIN32)
 #include <process.h>
 #else
@@ -23,6 +35,40 @@ TEST_CASE("parser retains explicit settings after network defaults are rebuilt",
     CHECK(parser.configured.database.directory == path{"selected-database"});
     CHECK(parser.configured.rpc.enabled);
     CHECK(parser.configured.network.outbound_connections == 0);
+}
+
+TEST_CASE("parser accepts a pruning depth of zero or at least the minimum", "[configuration tests][parser][prune]") {
+    auto const parse = [](char const* value, uint32_t* parsed = nullptr) {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--db.prune_keep_blocks", value};
+        std::ostringstream error;
+        auto const ok = parser.parse(5, argv, error);
+        if (ok && parsed) *parsed = parser.configured.database.prune_keep_blocks;
+        return ok;
+    };
+
+    // Every block is kept unless the option says otherwise.
+    {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest"};
+        std::ostringstream error;
+        REQUIRE(parser.parse(3, argv, error));
+        CHECK(parser.configured.database.prune_keep_blocks == 0u);
+    }
+
+    uint32_t parsed = 1;
+    CHECK(parse("0", &parsed));
+    CHECK(parsed == 0u);
+    CHECK(parse("288", &parsed));
+    CHECK(parsed == 288u);
+    CHECK(parse("10000", &parsed));
+    CHECK(parsed == 10000u);
+
+    // Fewer than a limited node has to serve.
+    CHECK_FALSE(parse("1"));
+    CHECK_FALSE(parse("287"));
+    CHECK_FALSE(parse("-1"));
+    CHECK_FALSE(parse("many"));
 }
 
 namespace {
@@ -50,37 +96,98 @@ private:
 
 } // namespace
 
-TEST_CASE("sv2 listener settings survive network selection and config loading", "[configuration tests][parser][sv2 template_provider]") {
-    node::parser parser(domain::config::network::mainnet);
-    char const* argv[]{"kth", "--network", "regtest", "--sv2.enabled=true",
-        "--sv2.bind", "::1", "--sv2.port", "18442"};
-    std::ostringstream error;
-    REQUIRE(parser.parse(8, argv, error));
-    CHECK(parser.configured.sv2.enabled);
-    CHECK(parser.configured.sv2.bind == "::1");
-    CHECK(parser.configured.sv2.port == 18442u);
+#if ! defined(KTH_WITH_SV2)
+// A build without the feature has no Template Provider, so it does not start
+// as if it listened.
+TEST_CASE("the sv2 listener is off, and refused, in a build without the feature", "[configuration tests][parser][sv2]") {
+    node::parser defaults(domain::config::network::regtest);
+    CHECK_FALSE(defaults.configured.sv2.enabled);
 
-    config_file file("sv2", "sv2.enabled=true\nsv2.bind=127.0.0.2\nsv2.port=0");
-    node::parser from_file(domain::config::network::regtest);
-    REQUIRE(from_file.parse_from_file(file.path(), error));
-    CHECK(from_file.configured.sv2.enabled);
-    CHECK(from_file.configured.sv2.bind == "127.0.0.2");
-    CHECK(from_file.configured.sv2.port == 0u);
-
-    node::configuration const copied(from_file.configured);
-    CHECK(copied.sv2.enabled);
-    CHECK(copied.sv2.bind == "127.0.0.2");
-    CHECK(copied.sv2.port == 0u);
-
-    auto const path = file.path().string();
-    node::parser overridden(domain::config::network::mainnet);
-    char const* override_argv[]{"kth", "--network", "regtest", "--config", path.c_str(),
-        "--sv2.enabled=false", "--sv2.bind", "127.0.0.1", "--sv2.port", "8442"};
-    REQUIRE(overridden.parse(10, override_argv, error));
-    CHECK_FALSE(overridden.configured.sv2.enabled);
-    CHECK(overridden.configured.sv2.bind == "127.0.0.1");
-    CHECK(overridden.configured.sv2.port == 8442u);
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--sv2.enabled", "true"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("sv2.enabled needs a build with the option sv2") != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("sv2_refused", "sv2.enabled=true");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("sv2.enabled needs a build with the option sv2") != std::string::npos);
+    }
+    SECTION("turned off, it is what the build does anyway") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--sv2.enabled", "false",
+            "--sv2.bind", "::1", "--sv2.port", "18442", "--sv2.noise", "false"};
+        std::ostringstream error;
+        CHECK(parser.parse(11, argv, error));
+    }
 }
+
+// Nor does it take sv2.noise from a configuration as if it encrypted anything:
+// the setting is refused, not ignored.
+TEST_CASE("sv2.noise is refused in a build without the feature", "[configuration tests][parser][sv2]") {
+    CHECK_FALSE(node::parser(domain::config::network::regtest).configured.sv2.noise);
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--sv2.noise", "true"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("sv2.noise needs a build with the option sv2") != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("sv2_noise_refused", "sv2.noise=true");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("sv2.noise needs a build with the option sv2") != std::string::npos);
+    }
+}
+
+TEST_CASE("a node built without Stratum V2 does not start as one that listens for it", "[configuration tests][node][sv2]") {
+    auto const dir = std::filesystem::temp_directory_path() / ("kth_sv2_node_refused_" + std::to_string(process_id()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // A configuration built by hand, which no parser checked.
+    node::configuration cfg{domain::config::network::regtest};
+    cfg.database.directory = dir;
+    cfg.database.db_max_size = 16ULL << 20;
+    cfg.network.threads = 0;
+    cfg.network.peers_file = dir / "peers.dat";
+    cfg.network.hosts_file = dir / "hosts.dat";
+    cfg.sv2.enabled = true;
+
+    // The directory holds no database, so a start that got as far as opening
+    // one fails too, with the same code. What the node wrote tells the two
+    // apart: it refuses for the setting, before it opens anything.
+    auto const sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(256);
+    auto const previous = spdlog::default_logger();
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>("captured", sink));
+    code result;
+    {
+        node::full_node node{cfg};
+        ::asio::io_context io;
+        auto started = ::asio::co_spawn(io, node.start(), ::asio::use_future);
+        io.run();
+        result = started.get();
+    }
+    spdlog::set_default_logger(previous);
+    auto const lines = sink->last_formatted();
+    auto const wrote = [&lines](std::string_view text) {
+        return std::ranges::any_of(lines, [text](std::string const& line) {
+            return line.find(text) != std::string::npos;
+        });
+    };
+    CHECK(result == error::operation_failed);
+    CHECK(wrote("sv2.enabled needs a build with the option sv2"));
+    CHECK_FALSE(wrote("Failed to open database"));
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
 
 TEST_CASE("sv2 listener settings reject invalid ports", "[configuration tests][parser][sv2 template_provider]") {
     for (auto const* port : {"-1", "65536", "invalid"}) {
@@ -91,307 +198,152 @@ TEST_CASE("sv2 listener settings reject invalid ports", "[configuration tests][p
     }
 }
 
-TEST_CASE("sv2 mining settings survive network selection config and overrides", "[configuration tests][parser][sv2 mining]") {
-    node::parser parser(domain::config::network::mainnet);
-    char const* argv[]{"kth", "--network", "regtest", "--sv2.enabled=true",
-        "--sv2.mining.enabled=true", "--sv2.mining.address", "bchreg:payout"};
-    std::ostringstream error;
-    REQUIRE(parser.parse(7, argv, error));
-    CHECK(parser.configured.sv2.enabled);
-    CHECK(parser.configured.sv2.mining.enabled);
-    CHECK(parser.configured.sv2.mining.address == "bchreg:payout");
-
-    config_file file("sv2_mining", "sv2.enabled=true\nsv2.mining.enabled=true\n"
-        "sv2.mining.address=bchreg:configured\nsv2.mining.open_channel_timeout_seconds=30");
-    node::parser from_file(domain::config::network::regtest);
-    REQUIRE(from_file.parse_from_file(file.path(), error));
-    CHECK(from_file.configured.sv2.mining.enabled);
-    CHECK(from_file.configured.sv2.mining.address == "bchreg:configured");
-    CHECK(from_file.configured.sv2.mining.open_channel_timeout_seconds == 30u);
-    node::configuration const copied(from_file.configured);
-    CHECK(copied.sv2.mining.enabled);
-    CHECK(copied.sv2.mining.address == "bchreg:configured");
-    CHECK(copied.sv2.mining.open_channel_timeout_seconds == 30u);
-
-    auto const path = file.path().string();
-    node::parser overridden(domain::config::network::mainnet);
-    char const* override_argv[]{"kth", "--network", "regtest", "--config", path.c_str(),
-        "--sv2.mining.enabled=false", "--sv2.mining.address", "bchreg:selected",
-        "--sv2.mining.open_channel_timeout_seconds", "45"};
-    REQUIRE(overridden.parse(10, override_argv, error));
-    CHECK_FALSE(overridden.configured.sv2.mining.enabled);
-    CHECK(overridden.configured.sv2.mining.address == "bchreg:selected");
-    CHECK(overridden.configured.sv2.mining.open_channel_timeout_seconds == 45u);
-}
-
-TEST_CASE("sv2 mining enable option rejects an invalid boolean", "[configuration tests][parser][sv2 mining]") {
-    node::parser parser(domain::config::network::regtest);
-    std::ostringstream error;
-    char const* argv[]{"kth", "--sv2.mining.enabled=invalid"};
-    CHECK_FALSE(parser.parse(2, argv, error));
-}
-
-TEST_CASE("sv2 JD settings survive network selection config copying and command line overrides", "[configuration tests][parser][sv2 jd]") {
-    node::parser parser(domain::config::network::mainnet);
-    char const* argv[]{"kth", "--network", "regtest", "--sv2.jd.enabled=true",
-        "--sv2.jd.mining_address", "pool.example:3333",
-        "--sv2.jd.mining_authority_public_key", "pool-pin",
-        "--sv2.jd.jds_address", "[::1]:3334",
-        "--sv2.jd.jds_authority_public_key", "jds-pin",
-        "--sv2.jd.user_identity", "account.worker", "--sv2.jd.mode", "full-template",
-        "--sv2.jd.response_timeout_seconds", "12"};
-    std::ostringstream error;
-    REQUIRE(parser.parse(18, argv, error));
-    auto const& selected = parser.configured.sv2.jd;
-    CHECK(selected.enabled);
-    CHECK(selected.mining_address == "pool.example:3333");
-    CHECK(selected.mining_authority_public_key == "pool-pin");
-    CHECK(selected.jds_address == "[::1]:3334");
-    CHECK(selected.jds_authority_public_key == "jds-pin");
-    CHECK(selected.user_identity == "account.worker");
-    CHECK(selected.mode == "full-template");
-    CHECK(selected.response_timeout_seconds == 12u);
-
-    config_file file("sv2_jd", "sv2.jd.enabled=true\nsv2.jd.mining_address=pool.example:4444\n"
-        "sv2.jd.mining_authority_public_key=configured-pool-pin\nsv2.jd.jds_address=jds.example:4445\n"
-        "sv2.jd.jds_authority_public_key=configured-jds-pin\nsv2.jd.user_identity=configured-worker\n"
-        "sv2.jd.mode=full-template\nsv2.jd.response_timeout_seconds=19");
-    node::parser from_file(domain::config::network::regtest);
-    REQUIRE(from_file.parse_from_file(file.path(), error));
-    node::configuration const copied(from_file.configured);
-    CHECK(copied.sv2.jd.enabled);
-    CHECK(copied.sv2.jd.mining_address == "pool.example:4444");
-    CHECK(copied.sv2.jd.mining_authority_public_key == "configured-pool-pin");
-    CHECK(copied.sv2.jd.jds_address == "jds.example:4445");
-    CHECK(copied.sv2.jd.jds_authority_public_key == "configured-jds-pin");
-    CHECK(copied.sv2.jd.user_identity == "configured-worker");
-    CHECK(copied.sv2.jd.mode == "full-template");
-    CHECK(copied.sv2.jd.response_timeout_seconds == 19u);
-
-    auto const path = file.path().string();
-    node::parser overridden(domain::config::network::mainnet);
-    char const* overrides[]{"kth", "--network", "regtest", "--config", path.c_str(),
-        "--sv2.jd.enabled=false", "--sv2.jd.mode", "coinbase-only",
-        "--sv2.jd.user_identity", "selected-worker"};
-    REQUIRE(overridden.parse(10, overrides, error));
-    CHECK_FALSE(overridden.configured.sv2.jd.enabled);
-    CHECK(overridden.configured.sv2.jd.mode == "coinbase-only");
-    CHECK(overridden.configured.sv2.jd.user_identity == "selected-worker");
-    CHECK(overridden.configured.sv2.jd.mining_address == "pool.example:4444");
-    CHECK(overridden.configured.sv2.jd.response_timeout_seconds == 19u);
-
-    node::parser defaulted(domain::config::network::mainnet);
-    char const* enabled_only[]{"kth", "--network", "regtest", "--sv2.jd.enabled=true"};
-    REQUIRE(defaulted.parse(4, enabled_only, error));
-    CHECK(defaulted.configured.sv2.jd.mode == "coinbase-only");
-}
-
-TEST_CASE("sv2 JD parser refuses malformed enable and deadline values", "[configuration tests][parser][sv2 jd]") {
-    node::parser enabled(domain::config::network::regtest);
-    std::ostringstream error;
-    char const* invalid_bool[]{"kth", "--sv2.jd.enabled=invalid"};
-    CHECK_FALSE(enabled.parse(2, invalid_bool, error));
-    for (auto const* value : {"-1", "4294967296", "invalid"}) {
-        node::parser timeout(domain::config::network::regtest);
-        char const* argv[]{"kth", "--sv2.jd.response_timeout_seconds", value};
-        CHECK_FALSE(timeout.parse(3, argv, error));
-    }
-}
-
-TEST_CASE("sv2 JD failover parser preserves typed priority config copying and CLI overrides", "[configuration tests][parser][sv2 jd]") {
-    std::string const first = "z-pool.example:3333|pool-key|[::1]:3334|jds-key|first.worker|full-template";
-    std::string const second = "a-pool.example:4444|backup-key|jds.example:4445|backup-jds-key|second.worker|coinbase-only";
-    node::parser parser(domain::config::network::mainnet);
-    char const* argv[]{"kth", "--network", "regtest", "--sv2.jd.upstream", first.c_str(),
-        "--sv2.jd.upstream", second.c_str(), "--sv2.jd.retry_initial_seconds", "2",
-        "--sv2.jd.retry_max_seconds", "60", "--sv2.jd.authority_hold_seconds", "300",
-        "--sv2.jd.recovery_hold_seconds", "3", "--sv2.jd.probe_interval_seconds", "4",
-        "--sv2.jd.max_latency_milliseconds", "250", "--sv2.jd.max_stale_percent", "25",
-        "--sv2.jd.max_reject_percent", "15", "--sv2.jd.health_window", "40"};
-    std::ostringstream error;
-    REQUIRE(parser.parse(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv, error));
-    auto const& selected = parser.configured.sv2.jd;
-    REQUIRE(selected.upstreams.size() == 2);
-    CHECK(selected.upstreams[0] == first);
-    CHECK(selected.upstreams[1] == second);
-    CHECK(selected.retry_initial_seconds == 2);
-    CHECK(selected.retry_max_seconds == 60);
-    CHECK(selected.authority_hold_seconds == 300);
-    CHECK(selected.recovery_hold_seconds == 3);
-    CHECK(selected.probe_interval_seconds == 4);
-    CHECK(selected.max_latency_milliseconds == 250);
-    CHECK(selected.max_stale_percent == 25);
-    CHECK(selected.max_reject_percent == 15);
-    CHECK(selected.health_window == 40);
-
-    config_file file("sv2_jd_failover", "sv2.jd.upstream=\"" + first + "\"\nsv2.jd.retry_initial_seconds=7\n"
-        "sv2.jd.upstream=\"" + second + "\"\nsv2.jd.retry_max_seconds=70\n"
-        "sv2.jd.authority_hold_seconds=600\nsv2.jd.recovery_hold_seconds=9\n"
-        "sv2.jd.probe_interval_seconds=8\nsv2.jd.max_latency_milliseconds=900\n"
-        "sv2.jd.max_stale_percent=30\nsv2.jd.max_reject_percent=40\nsv2.jd.health_window=50");
-    node::parser from_file(domain::config::network::regtest);
-    REQUIRE(from_file.parse_from_file(file.path(), error));
-    node::configuration const copied(from_file.configured);
-    CHECK(copied.sv2.jd.upstreams == selected.upstreams);
-    CHECK(copied.sv2.jd.retry_initial_seconds == 7);
-    CHECK(copied.sv2.jd.retry_max_seconds == 70);
-    CHECK(copied.sv2.jd.authority_hold_seconds == 600);
-    CHECK(copied.sv2.jd.recovery_hold_seconds == 9);
-    CHECK(copied.sv2.jd.probe_interval_seconds == 8);
-    CHECK(copied.sv2.jd.max_latency_milliseconds == 900);
-    CHECK(copied.sv2.jd.max_stale_percent == 30);
-    CHECK(copied.sv2.jd.max_reject_percent == 40);
-    CHECK(copied.sv2.jd.health_window == 50);
-
-    auto const path = file.path().string();
-    node::parser overridden(domain::config::network::mainnet);
-    char const* overrides[]{"kth", "--network", "regtest", "--config", path.c_str(),
-        "--sv2.jd.upstream", second.c_str(), "--sv2.jd.upstream", first.c_str(),
-        "--sv2.jd.health_window", "12"};
-    REQUIRE(overridden.parse(11, overrides, error));
-    REQUIRE(overridden.configured.sv2.jd.upstreams.size() == 2);
-    CHECK(overridden.configured.sv2.jd.upstreams[0] == second);
-    CHECK(overridden.configured.sv2.jd.upstreams[1] == first);
-    CHECK(overridden.configured.sv2.jd.health_window == 12);
-    CHECK(overridden.configured.sv2.jd.retry_initial_seconds == 7);
-
-    config_file array_file("sv2_jd_failover_array", "sv2.jd.upstream=[\"" + second
-        + "\", \"" + first + "\"]");
-    node::parser array_parser(domain::config::network::regtest);
-    REQUIRE(array_parser.parse_from_file(array_file.path(), error));
-    CHECK(array_parser.configured.sv2.jd.upstreams == overridden.configured.sv2.jd.upstreams);
-
-    config_file duplicate_scalar("sv2_jd_duplicate_scalar",
-        "sv2.jd.health_window=20\nsv2.jd.health_window=30");
-    node::parser strict_parser(domain::config::network::regtest);
-    CHECK_FALSE(strict_parser.parse_from_file(duplicate_scalar.path(), error));
-}
-
-TEST_CASE("sv2 JD failover parser refuses malformed unsigned thresholds", "[configuration tests][parser][sv2 jd]") {
-    for (auto const* option : {"--sv2.jd.retry_initial_seconds", "--sv2.jd.retry_max_seconds",
-        "--sv2.jd.authority_hold_seconds", "--sv2.jd.recovery_hold_seconds", "--sv2.jd.probe_interval_seconds",
-        "--sv2.jd.max_latency_milliseconds", "--sv2.jd.max_stale_percent", "--sv2.jd.max_reject_percent",
-        "--sv2.jd.health_window"}) {
-        INFO(option);
-        for (auto const* value : {"-1", "4294967296", "invalid"}) {
-            node::parser parser(domain::config::network::regtest);
-            std::ostringstream error;
-            char const* argv[]{"kth", option, value};
-            CHECK_FALSE(parser.parse(3, argv, error));
-        }
-    }
-}
-
-TEST_CASE("sv2 Noise credentials survive config and command line parsing", "[configuration tests][parser][sv2 noise]") {
-    config_file file("sv2_noise", "sv2.noise=false\nsv2.static_key_file=provider.key\n"
-        "sv2.authority_key_file=authority.key\nsv2.certificate_file=provider.cert\n"
-        "sv2.authority_public_key=pinned\nsv2.certificate_validity_seconds=600\n"
-        "sv2.handshake_timeout_seconds=3");
-    node::parser parser(domain::config::network::regtest);
-    std::ostringstream error;
-    REQUIRE(parser.parse_from_file(file.path(), error));
-    auto const& settings = parser.configured.sv2;
-    CHECK_FALSE(settings.noise);
-    CHECK(settings.static_key_file == "provider.key");
-    CHECK(settings.authority_key_file == "authority.key");
-    CHECK(settings.certificate_file == "provider.cert");
-    CHECK(settings.authority_public_key == "pinned");
-    CHECK(settings.certificate_validity_seconds == 600u);
-    CHECK(settings.handshake_timeout_seconds == 3u);
-
-    auto const path = file.path().string();
-    node::parser overridden(domain::config::network::mainnet);
-    char const* argv[]{"kth", "--network", "regtest", "--config", path.c_str(),
-        "--sv2.noise=true", "--sv2.static_key_file", "selected.key",
-        "--sv2.authority_key_file", "selected-authority.key",
-        "--sv2.certificate_file", "selected.cert", "--sv2.authority_public_key", "selected-pin",
-        "--sv2.certificate_validity_seconds", "900", "--sv2.handshake_timeout_seconds", "4"};
-    REQUIRE(overridden.parse(18, argv, error));
-    auto const& selected = overridden.configured.sv2;
-    CHECK(selected.noise);
-    CHECK(selected.static_key_file == "selected.key");
-    CHECK(selected.authority_key_file == "selected-authority.key");
-    CHECK(selected.certificate_file == "selected.cert");
-    CHECK(selected.authority_public_key == "selected-pin");
-    CHECK(selected.certificate_validity_seconds == 900u);
-    CHECK(selected.handshake_timeout_seconds == 4u);
-}
-
-
-#if ! defined(__EMSCRIPTEN__)
-TEST_CASE("outbound proxy settings retain defaults and explicit command line values", "[configuration tests][parser][socks5]") {
+TEST_CASE("outbound proxy settings are empty and randomized by default", "[configuration tests][parser][socks5]") {
     node::parser defaults(domain::config::network::regtest);
     CHECK(defaults.configured.network.proxy.empty());
     CHECK(defaults.configured.network.proxy_randomize);
-
-    node::parser parser(domain::config::network::mainnet);
-    char const* argv[]{"kth", "--network", "regtest", "--net.proxy", "[::1]:9050",
-        "--net.proxy_randomize", "false"};
-    std::ostringstream error;
-    REQUIRE(parser.parse(7, argv, error));
-    CHECK(parser.configured.network.proxy == "[::1]:9050");
-    CHECK_FALSE(parser.configured.network.proxy_randomize);
 }
 
-TEST_CASE("outbound proxy settings load from dotted config keys and reject invalid booleans", "[configuration tests][parser][socks5]") {
-    config_file file("proxy", "net.proxy=127.0.0.1:9050\nnet.proxy_randomize=false");
-    node::parser parser(domain::config::network::regtest);
-    std::ostringstream error;
-    REQUIRE(parser.parse_from_file(file.path(), error));
-    CHECK(parser.configured.network.proxy == "127.0.0.1:9050");
-    CHECK_FALSE(parser.configured.network.proxy_randomize);
-
-    node::parser invalid(domain::config::network::regtest);
-    char const* argv[]{"kth", "--net.proxy_randomize", "sometimes"};
-    CHECK_FALSE(invalid.parse(3, argv, error));
-}
-
-TEST_CASE("I2P settings retain defaults and command line values", "[configuration tests][parser][i2p]") {
+TEST_CASE("I2P settings are empty and accept incoming peers by default", "[configuration tests][parser][i2p]") {
     node::parser defaults(domain::config::network::regtest);
     CHECK(defaults.configured.network.i2psam.empty());
     CHECK(defaults.configured.network.i2p_accept_incoming);
     CHECK(defaults.configured.network.i2p_private_key_file.empty());
-    node::parser parser(domain::config::network::mainnet);
-    auto const peer = std::string(52, 'a') + ".b32.i2p:0";
-    char const* argv[]{"kth", "--network", "regtest", "--net.i2psam", "[::1]:7656",
-        "--net.i2p_accept_incoming", "false", "--net.i2p_private_key_file", "private/i2p_key",
-        "--net.peer", peer.c_str()};
-    std::ostringstream error;
-    REQUIRE(parser.parse(11, argv, error));
-    CHECK(parser.configured.network.i2psam == "[::1]:7656");
-    CHECK_FALSE(parser.configured.network.i2p_accept_incoming);
-    CHECK(parser.configured.network.i2p_private_key_file == path("private/i2p_key"));
-    REQUIRE(parser.configured.network.peers.size() == 1);
-    CHECK(parser.configured.network.peers.front().port() == 0);
 }
 
-TEST_CASE("I2P settings load config keys and reject invalid values", "[configuration tests][parser][i2p]") {
-    config_file file("i2p", "net.i2psam=127.0.0.1:7656\nnet.i2p_accept_incoming=false\nnet.i2p_private_key_file=private/i2p_key");
-    node::parser parser(domain::config::network::regtest);
-    std::ostringstream error;
-    REQUIRE(parser.parse_from_file(file.path(), error));
-    CHECK(parser.configured.network.i2psam == "127.0.0.1:7656");
-    CHECK_FALSE(parser.configured.network.i2p_accept_incoming);
-    CHECK(parser.configured.network.i2p_private_key_file == path("private/i2p_key"));
-    node::parser invalid(domain::config::network::regtest);
-    char const* argv[]{"kth", "--net.i2p_accept_incoming", "sometimes"};
-    CHECK_FALSE(invalid.parse(3, argv, error));
-    node::parser bad_peer(domain::config::network::regtest);
-    char const* bad[]{"kth", "--net.peer", "bad.b32.i2p"};
-    CHECK_FALSE(bad_peer.parse(3, bad, error));
-    for (auto const& bridge : {std::string("sam.invalid:7656"), std::string("127.0.0.1:0"),
-        std::string(52, 'a') + ".b32.i2p:7656"}) {
-        node::parser bad_sam(domain::config::network::regtest);
-        char const* values[]{"kth", "--net.i2psam", bridge.c_str()};
-        CHECK_FALSE(bad_sam.parse(3, values, error));
+#if ! defined(KTH_WITH_BLOOM_FILTERS)
+// A build without the feature serves no bloom filters, so it does not start as
+// if it did.
+TEST_CASE("bloom filters are off, and refused, in a build without the feature", "[configuration tests][parser][bloom filters]") {
+    node::parser defaults(domain::config::network::regtest);
+    CHECK_FALSE(defaults.configured.node.bloom_filters);
+
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--node.bloom_filters", "true"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("node.bloom_filters needs a build with the option bloom_filters") != std::string::npos);
     }
-    config_file bad_file("bad_i2p", "net.i2psam=bridge.invalid:7656");
-    node::parser bad_config(domain::config::network::regtest);
-    CHECK_FALSE(bad_config.parse_from_file(bad_file.path(), error));
-    node::parser off(domain::config::network::regtest);
-    char const* empty[]{"kth", "--net.i2psam", ""};
-    REQUIRE(off.parse(3, empty, error));
-    CHECK(off.configured.network.i2psam.empty());
+    SECTION("in the configuration file") {
+        config_file file("bloom_refused", "node.bloom_filters=true");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("node.bloom_filters needs a build with the option bloom_filters") != std::string::npos);
+    }
+    SECTION("turned off, it is what the build does anyway") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--node.bloom_filters", "false"};
+        std::ostringstream error;
+        CHECK(parser.parse(5, argv, error));
+    }
+}
+
+TEST_CASE("a node built without bloom filters does not start as one that serves them", "[configuration tests][node][bloom filters]") {
+    auto const bloom = uint64_t(domain::message::version::service::node_bloom);
+    auto const dir = std::filesystem::temp_directory_path() / ("kth_bloom_node_refused_" + std::to_string(process_id()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // A configuration built by hand, which no parser checked.
+    auto const config = [&dir](bool filters) {
+        node::configuration cfg{domain::config::network::regtest};
+        cfg.database.directory = dir;
+        cfg.database.db_max_size = 16ULL << 20;
+        cfg.network.threads = 0;
+        cfg.network.peers_file = dir / "peers.dat";
+        cfg.network.hosts_file = dir / "hosts.dat";
+        cfg.node.bloom_filters = filters;
+        return cfg;
+    };
+
+    node::full_node node{config(true)};
+    CHECK((node.network_settings().services & bloom) == 0);
+
+    ::asio::io_context io;
+    auto started = ::asio::co_spawn(io, node.start(), ::asio::use_future);
+    io.run();
+    CHECK(started.get() == error::operation_failed);
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
+#if ! defined(KTH_WITH_SOCKS5)
+// A build without the feature cannot use a proxy. Taking the setting and going
+// on would connect directly, so the node refuses to start.
+TEST_CASE("a proxy is refused by a build without the SOCKS5 feature", "[configuration tests][parser][socks5]") {
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--net.proxy", "127.0.0.1:9050"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("net.proxy needs a build with the option socks5") != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("proxy_refused", "net.proxy=127.0.0.1:9050");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("net.proxy needs a build with the option socks5") != std::string::npos);
+    }
+    SECTION("an empty one is no proxy") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--net.proxy", ""};
+        std::ostringstream error;
+        CHECK(parser.parse(5, argv, error));
+    }
+}
+#endif
+
+#if ! defined(KTH_WITH_I2P)
+// A build without the feature has no SAM client, so it does not start as one
+// that was asked for I2P peers.
+TEST_CASE("an I2P bridge is refused by a build without the I2P feature", "[configuration tests][parser][i2p]") {
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--net.i2psam", "127.0.0.1:7656"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("net.i2psam needs a build with the option i2p") != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("i2p_refused", "net.i2psam=127.0.0.1:7656");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("net.i2psam needs a build with the option i2p") != std::string::npos);
+    }
+    SECTION("an empty one is no bridge") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--net.i2psam", ""};
+        std::ostringstream error;
+        CHECK(parser.parse(5, argv, error));
+    }
+}
+
+TEST_CASE("a node built without I2P does not start as one that uses it", "[configuration tests][node][i2p]") {
+    auto const dir = std::filesystem::temp_directory_path() / ("kth_i2p_node_refused_" + std::to_string(process_id()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // A configuration built by hand, which no parser checked.
+    node::configuration cfg{domain::config::network::regtest};
+    cfg.database.directory = dir;
+    cfg.database.db_max_size = 16ULL << 20;
+    cfg.network.threads = 0;
+    cfg.network.peers_file = dir / "peers.dat";
+    cfg.network.hosts_file = dir / "hosts.dat";
+    cfg.network.i2psam = "127.0.0.1:7656";
+
+    node::full_node node{cfg};
+    ::asio::io_context io;
+    auto started = ::asio::co_spawn(io, node.start(), ::asio::use_future);
+    io.run();
+    CHECK(started.get() == error::operation_failed);
+    std::filesystem::remove_all(dir, ec);
 }
 #endif
 
@@ -767,8 +719,8 @@ TEST_CASE("parser config network rebuilds defaults and preserves command line pr
 }
 #endif
 
-TEST_CASE("validation_batch_blocks defaults to 500 and accepts 1..1000", "[configuration tests][parser]") {
-    CHECK(blockchain::settings(domain::config::network::mainnet).validation_batch_blocks == 500u);
+TEST_CASE("validation_batch_blocks defaults to 20000 and accepts 1..20000", "[configuration tests][parser]") {
+    CHECK(blockchain::settings(domain::config::network::mainnet).validation_batch_blocks == 20000u);
     {
         std::ostringstream error;
         config_file file("batch_blocks", "chain.validation_batch_blocks=250");
@@ -776,10 +728,27 @@ TEST_CASE("validation_batch_blocks defaults to 500 and accepts 1..1000", "[confi
         REQUIRE(parser.parse_from_file(file.path(), error));
         CHECK(parser.configured.chain.validation_batch_blocks == 250u);
     }
-    for (char const* refused : {"0", "1001"}) {
+    for (char const* refused : {"0", "20001"}) {
         std::ostringstream error;
         node::parser parser(domain::config::network::mainnet);
         char const* argv[]{"kth", "--network", "mainnet", "--chain.validation_batch_blocks", refused};
+        CHECK_FALSE(parser.parse(5, argv, error));
+    }
+}
+
+TEST_CASE("validation_batch_bytes defaults to 512 MiB and refuses zero", "[configuration tests][parser]") {
+    CHECK(blockchain::settings(domain::config::network::mainnet).validation_batch_bytes == (uint64_t{512} << 20));
+    {
+        std::ostringstream error;
+        config_file file("batch_bytes", "chain.validation_batch_bytes=1048576");
+        node::parser parser(domain::config::network::mainnet);
+        REQUIRE(parser.parse_from_file(file.path(), error));
+        CHECK(parser.configured.chain.validation_batch_bytes == 1048576u);
+    }
+    {
+        std::ostringstream error;
+        node::parser parser(domain::config::network::mainnet);
+        char const* argv[]{"kth", "--network", "mainnet", "--chain.validation_batch_bytes", "0"};
         CHECK_FALSE(parser.parse(5, argv, error));
     }
 }

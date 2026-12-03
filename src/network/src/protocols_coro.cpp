@@ -519,7 +519,7 @@ awaitable_expected<infrastructure::message::network_address::list> request_addre
     auto const& command = raw.heading.command();
     byte_reader reader(raw.payload);
 
-    spdlog::info("[protocol] Received address response from [{}]: command='{}', payload_size={}",
+    spdlog::debug("[protocol] Received address response from [{}]: command='{}', payload_size={}",
         peer.authority(), command, raw.payload.size());
 
     // Handle both addr (legacy) and addrv2 (BIP155) formats
@@ -558,19 +558,26 @@ awaitable_expected<infrastructure::message::network_address::list> request_addre
     co_return co_await peer.send(addresses);
 }
 
+namespace {
+
+auto to_addrv2(infrastructure::message::network_address::list const& addresses) {
+    domain::message::addrv2::entry_list entries;
+    entries.reserve(addresses.size());
+    for (auto const& addr : addresses) {
+        entries.push_back(domain::message::addrv2_entry::from_network_address(addr));
+    }
+    return domain::message::addrv2::create(std::move(entries));
+}
+
+} // namespace
+
 ::asio::awaitable<code> send_addresses_auto(
     peer_session& peer,
     infrastructure::message::network_address::list const& addresses)
 {
     // If peer supports addrv2, send addrv2; otherwise send addr
     if (peer.wants_addrv2()) {
-        // Convert to addrv2 format
-        domain::message::addrv2::entry_list entries;
-        entries.reserve(addresses.size());
-        for (auto const& addr : addresses) {
-            entries.push_back(domain::message::addrv2_entry::from_network_address(addr));
-        }
-        auto message = domain::message::addrv2::create(std::move(entries));
+        auto message = to_addrv2(addresses);
         if ( ! message) {
             co_return message.error();
         }
@@ -582,6 +589,18 @@ awaitable_expected<infrastructure::message::network_address::list> request_addre
         }
         co_return co_await peer.send(*message);
     }
+}
+
+bool try_send_addresses_auto(
+    peer_session& peer,
+    infrastructure::message::network_address::list const& addresses)
+{
+    if (peer.wants_addrv2()) {
+        auto const message = to_addrv2(addresses);
+        return message && peer.try_send(*message);
+    }
+    auto const message = domain::message::address::create(addresses);
+    return message && peer.try_send(*message);
 }
 
 // =============================================================================
@@ -791,7 +810,11 @@ awaitable_expected<std::vector<block_result<Mode>>> request_blocks_batch(
         if (index == 1) {
             spdlog::debug("[protocol] Timeout waiting for batch blocks from [{}] ({}/{} received)",
                 peer.authority(), received_blocks.size(), blocks.size());
-            co_return std::unexpected(error::channel_timeout);
+            // A peer that sent part of the batch is slow. One that sent
+            // nothing in the whole time is not serving blocks at all, which
+            // the caller treats differently.
+            co_return std::unexpected(received_blocks.empty()
+                ? error::peer_throttling : error::channel_timeout);
         }
 
         // Ours now; the slot is cleared when the next wait begins.

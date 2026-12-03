@@ -39,8 +39,6 @@
 
 namespace kth::network {
 
-class sam_session;
-
 using kth::awaitable_expected;
 
 // =============================================================================
@@ -137,6 +135,16 @@ public:
     [[nodiscard]]
     bool stopped() const;
 
+    /// What the session was stopped with: the first reason a stop() gave,
+    /// also when another stop(), called at the same time with another reason,
+    /// is the one that did the stopping. error::success while it is running, and never once it
+    /// is stopped: a stop given no error reports error::channel_stopped. A
+    /// code that is not one of Knuth's is reported as error::unknown, since
+    /// only its number would be kept and a number means nothing without its
+    /// category. Whoever sees stopped() true sees the reason too.
+    [[nodiscard]]
+    code stop_reason() const;
+
     /// The strand all of this session's I/O completes on. The peer's whole
     /// lifecycle (handshake, protocols) runs on it, so what remains of
     /// `operator||` in that code (run()'s own loops) completes on one strand.
@@ -157,6 +165,19 @@ public:
             co_return error::channel_stopped;
         }
         co_return co_await enqueue(outbound_,
+            domain::message::serialize(version_.load(), message, protocol_magic_));
+    }
+
+    /// Queue a control message without waiting: false when the control queue
+    /// is full or the session is stopped, and then nothing is queued. For a
+    /// sender that must not be held by a peer that is not reading.
+    template <typename Message>
+    [[nodiscard]]
+    bool try_send(Message const& message) {
+        if (stopped()) {
+            return false;
+        }
+        return outbound_.try_send(
             domain::message::serialize(version_.load(), message, protocol_magic_));
     }
 
@@ -505,6 +526,17 @@ public:
 
     void set_prefers_headers(bool value);
 
+    // -------------------------------------------------------------------------
+    // BIP152 (sendcmpct)
+    // -------------------------------------------------------------------------
+
+    /// True while the peer's last sendcmpct of version 1 asked for high
+    /// bandwidth: a new block is announced to it with a cmpctblock.
+    [[nodiscard]]
+    bool prefers_compact_blocks() const;
+
+    void set_prefers_compact_blocks(bool value);
+
 private:
     // -------------------------------------------------------------------------
     // Internal coroutines
@@ -571,6 +603,8 @@ private:
 
     // State
     std::atomic<bool> stopped_{false};
+    // Set once, by the first stop() to offer a reason, before `stopped_`.
+    std::atomic<int> stop_reason_{error::success};
 
     /// Empty the per-request channels. Closing them is not enough: a closed
     /// channel still hands out what it already holds.
@@ -624,6 +658,9 @@ private:
     // BIP130: set when the peer sends sendheaders
     std::atomic<bool> prefers_headers_{false};
 
+    // BIP152: the high-bandwidth flag of the peer's last sendcmpct, version 1
+    std::atomic<bool> prefers_compact_blocks_{false};
+
     // Buffers (only accessed from read_loop, no synchronization needed)
     data_chunk heading_buffer_;
 };
@@ -651,8 +688,25 @@ awaitable_expected<peer_session::ptr> async_connect(
     std::string const& hostname,
     uint16_t port,
     settings const& settings,
+    std::chrono::seconds timeout);
+
+#if defined(KTH_WITH_I2P)
+struct sam_session;
+
+/// Connect as above, and reach an I2P name (port 0) through `sam`. The connect
+/// holds its own share of the session, so the session outlives it whatever its
+/// owner does meanwhile; with none, an I2P name is refused as above. The SAM
+/// route is given `timeout`, or sam_minimum_deadline when that is longer:
+/// building I2P tunnels takes longer than a TCP connection.
+[[nodiscard]]
+awaitable_expected<peer_session::ptr> async_connect(
+    ::asio::any_io_executor executor,
+    std::string const& hostname,
+    uint16_t port,
+    settings const& settings,
     std::chrono::seconds timeout,
-    sam_session* sam = nullptr);
+    std::shared_ptr<sam_session> sam);
+#endif
 
 /// Connect to a peer by authority (address:port)
 [[nodiscard]]
@@ -660,8 +714,7 @@ awaitable_expected<peer_session::ptr> async_connect(
     ::asio::any_io_executor executor,
     infrastructure::config::authority const& authority,
     settings const& settings,
-    std::chrono::seconds timeout,
-    sam_session* sam = nullptr);
+    std::chrono::seconds timeout);
 
 /// Accept a single incoming connection
 /// @param acceptor An already-listening TCP acceptor

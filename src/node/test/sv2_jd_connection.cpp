@@ -34,7 +34,9 @@
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/infrastructure/message/network_address.hpp>
 #include <kth/infrastructure/utility/byte_writer.hpp>
+#if defined(KTH_WITH_I2P)
 #include <kth/network/sam.hpp>
+#endif
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/framing.hpp>
 #include <kth/node/sv2/jd_connection.hpp>
@@ -216,7 +218,7 @@ struct upstream_fixture {
     void start_client_through(jd_route route, std::string host, uint16_t target,
         std::chrono::milliseconds timeout = 3s) {
         client = std::make_shared<jd_connection>(io.get_executor(), std::move(host),
-            target, authority.public_key(), timeout, std::move(route));
+            target, authority.public_key(), timeout, ::asio::any_io_executor{}, std::move(route));
         run_client();
     }
 
@@ -379,7 +381,7 @@ struct upstream_fixture {
         auto const second = responder.respond(first);
         REQUIRE(second);
         auto const flight = mode == behavior::short_handshake || mode == behavior::delayed_certificate
-            ? byte_span(*second).first(100) : byte_span(*second);
+            ? byte_span(second->flight).first(100) : byte_span(second->flight);
         auto [write_error, written] = co_await ::asio::async_write(peer,
             ::asio::buffer(flight.data(), flight.size()), ::asio::as_tuple(::asio::use_awaitable));
         if (write_error || stopping) co_return;
@@ -393,20 +395,20 @@ struct upstream_fixture {
             auto [pause_error] = co_await pause.async_wait(::asio::as_tuple(::asio::use_awaitable));
             if (pause_error || stopping) co_return;
             auto [tail_error, tail_size] = co_await ::asio::async_write(peer,
-                ::asio::buffer(second->data() + 100, second->size() - 100),
+                ::asio::buffer(second->flight.data() + 100, second->flight.size() - 100),
                 ::asio::as_tuple(::asio::use_awaitable));
             if (tail_error || stopping) co_return;
         }
 
-        noise_transport transport(*responder.keys(), false);
+        noise_transport transport(second->keys, false, u24_max);
         std::array<uint8_t, 8192> encrypted{};
         while (sent.empty()) {
             auto [read_error, size] = co_await peer.async_read_some(
                 ::asio::buffer(encrypted), ::asio::as_tuple(::asio::use_awaitable));
             if (read_error) co_return;
-            auto frames = transport.feed(byte_span(encrypted).first(size));
-            REQUIRE(frames);
-            for (auto& bytes : *frames) sent.push_back(std::move(bytes));
+            auto fed = transport.feed(byte_span(encrypted).first(size));
+            REQUIRE(fed.status);
+            for (auto& bytes : fed.frames) sent.push_back(std::move(bytes));
         }
         if (mode == behavior::quiet) {
             pause.expires_after(2s);
@@ -717,6 +719,7 @@ TEST_CASE("sv2 JD upstream rejects invalid transport settings before connecting"
 // Routes: a SOCKS5 proxy, and I2P through a SAM bridge
 // -----------------------------------------------------------------------------
 
+#if defined(KTH_WITH_SOCKS5)
 TEST_CASE("sv2 JD upstream reaches the pool through a SOCKS5 proxy and leaves its name to the proxy",
           "[sv2 jd][socks5]") {
     upstream_fixture fixture;
@@ -724,7 +727,7 @@ TEST_CASE("sv2 JD upstream reaches the pool through a SOCKS5 proxy and leaves it
     fixture.start_server(behavior::split_response);
     // No resolver knows this name (RFC 2606), so only the proxy can be asked
     // for it: a local lookup would end the connection before it began.
-    fixture.start_client_through(jd_route{fixture.listener(), false, nullptr}, "pool.invalid", 3336);
+    fixture.start_client_through(jd_route{fixture.listener(), false}, "pool.invalid", 3336);
     REQUIRE(fixture.wait_until([&] { return ! fixture.received.empty(); }));
     CHECK(fixture.ready);
     CHECK(fixture.asked_host == "pool.invalid");
@@ -742,7 +745,7 @@ TEST_CASE("sv2 JD upstream offers the proxy fresh credentials when the node rand
     upstream_fixture fixture;
     fixture.via = front::socks5;
     fixture.start_server(behavior::split_response);
-    fixture.start_client_through(jd_route{fixture.listener(), true, nullptr}, "pool.invalid", 3336);
+    fixture.start_client_through(jd_route{fixture.listener(), true}, "pool.invalid", 3336);
     REQUIRE(fixture.wait_until([&] { return ! fixture.received.empty(); }));
     CHECK(fixture.asked_host == "pool.invalid");
     // Tor puts connections with different credentials on different circuits.
@@ -758,7 +761,7 @@ TEST_CASE("sv2 JD upstream never goes around a proxy that refuses", "[sv2 jd][so
     // The pool's own address is open and would answer a direct connection.
     ::asio::ip::tcp::acceptor direct(fixture.io, {::asio::ip::address_v4::loopback(), 0});
     auto const pool_port = direct.local_endpoint().port();
-    fixture.start_client_through(jd_route{fixture.listener(), false, nullptr}, "127.0.0.1", pool_port);
+    fixture.start_client_through(jd_route{fixture.listener(), false}, "127.0.0.1", pool_port);
     CHECK(fixture.finish() == "upstream connection through the proxy failed");
     CHECK(fixture.asked_host == "127.0.0.1");
     CHECK(fixture.asked_port == pool_port);
@@ -779,11 +782,42 @@ TEST_CASE("sv2 JD upstream reports a proxy that is not there", "[sv2 jd][socks5]
         ::asio::ip::tcp::acceptor gone(fixture.io, {::asio::ip::address_v4::loopback(), 0});
         closed = gone.local_endpoint().port();
     }
-    fixture.start_client_through(jd_route{"127.0.0.1:" + std::to_string(closed), false, nullptr},
+    fixture.start_client_through(jd_route{"127.0.0.1:" + std::to_string(closed), false},
         "pool.invalid", 3336);
     CHECK(fixture.finish() == "upstream connection through the proxy failed");
     CHECK_FALSE(fixture.ready);
 }
+
+TEST_CASE("sv2 JD upstream leaves an onion name to the proxy", "[sv2 jd][socks5]") {
+    upstream_fixture fixture;
+    fixture.via = front::socks5;
+    fixture.start_server(behavior::split_response);
+    auto const pool = onion_name(7);
+    fixture.start_client_through(jd_route{fixture.listener(), true}, pool, 3336);
+    REQUIRE(fixture.wait_until([&] { return ! fixture.received.empty(); }));
+    CHECK(fixture.asked_host == pool);
+    CHECK(fixture.asked_port == 3336);
+    fixture.client->stop();
+    CHECK(fixture.finish() == "upstream stopped");
+}
+
+TEST_CASE("sv2 JD upstream gives a proxy its dial allowance and no longer", "[sv2 jd][socks5]") {
+    upstream_fixture fixture;
+    fixture.via = front::socks5_silent;
+    fixture.start_server(behavior::exchange);
+    jd_route route{fixture.listener(), false};
+    route.proxy_dial_timeout = 300ms;
+    auto const begin = std::chrono::steady_clock::now();
+    // The connection's own deadline is shorter than the allowance: the proxy
+    // is not cut off by it.
+    fixture.start_client_through(route, "pool.invalid", 3336, 100ms);
+    CHECK(fixture.finish() == "upstream connection through the proxy failed");
+    auto const took = std::chrono::steady_clock::now() - begin;
+    CHECK(took >= 300ms);
+    CHECK(took < 2s);
+    CHECK_FALSE(fixture.ready);
+}
+#endif
 
 TEST_CASE("sv2 JD upstream refuses an onion or I2P address it has no route for", "[sv2 jd][socks5][i2p]") {
     auto const i2p = i2p_name(i2p_destination(1));
@@ -808,36 +842,7 @@ TEST_CASE("sv2 JD upstream refuses an onion or I2P address it has no route for",
     }
 }
 
-TEST_CASE("sv2 JD upstream leaves an onion name to the proxy", "[sv2 jd][socks5]") {
-    upstream_fixture fixture;
-    fixture.via = front::socks5;
-    fixture.start_server(behavior::split_response);
-    auto const pool = onion_name(7);
-    fixture.start_client_through(jd_route{fixture.listener(), true, nullptr}, pool, 3336);
-    REQUIRE(fixture.wait_until([&] { return ! fixture.received.empty(); }));
-    CHECK(fixture.asked_host == pool);
-    CHECK(fixture.asked_port == 3336);
-    fixture.client->stop();
-    CHECK(fixture.finish() == "upstream stopped");
-}
-
-TEST_CASE("sv2 JD upstream gives a proxy its dial allowance and no longer", "[sv2 jd][socks5]") {
-    upstream_fixture fixture;
-    fixture.via = front::socks5_silent;
-    fixture.start_server(behavior::exchange);
-    jd_route route{fixture.listener(), false, nullptr};
-    route.proxy_dial_timeout = 300ms;
-    auto const begin = std::chrono::steady_clock::now();
-    // The connection's own deadline is shorter than the allowance: the proxy
-    // is not cut off by it.
-    fixture.start_client_through(route, "pool.invalid", 3336, 100ms);
-    CHECK(fixture.finish() == "upstream connection through the proxy failed");
-    auto const took = std::chrono::steady_clock::now() - begin;
-    CHECK(took >= 300ms);
-    CHECK(took < 2s);
-    CHECK_FALSE(fixture.ready);
-}
-
+#if defined(KTH_WITH_I2P)
 TEST_CASE("sv2 JD upstream waits for an I2P session only as long as its dial allowance", "[sv2 jd][i2p]") {
     upstream_fixture fixture;
     // The bridge is not there: the session never becomes ready.
@@ -846,12 +851,14 @@ TEST_CASE("sv2 JD upstream waits for an I2P session only as long as its dial all
         ::asio::ip::tcp::acceptor gone(fixture.io, {::asio::ip::address_v4::loopback(), 0});
         closed = gone.local_endpoint().port();
     }
-    auto session = std::make_shared<network::sam_session>(fixture.io.get_executor(),
-        "127.0.0.1:" + std::to_string(closed), kth::path{}, false, 5s);
+    auto const bridge = network::sam_bridge_endpoint("127.0.0.1:" + std::to_string(closed));
+    REQUIRE(bridge);
+    auto session = std::make_shared<network::sam_session>(fixture.io.get_executor(), *bridge,
+        kth::path{}, false, 5s);
     auto running = ::asio::co_spawn(fixture.io, [session]() -> ::asio::awaitable<void> {
         co_await session->run();
     }, ::asio::use_future);
-    jd_route route{{}, true, session.get()};
+    jd_route route{{}, true, session};
     route.i2p_dial_timeout = 300ms;
     fixture.start_client_through(route, i2p_name(i2p_destination(1)), 0, 200ms);
     CHECK(fixture.finish() == "upstream connection or handshake timed out");
@@ -866,13 +873,15 @@ TEST_CASE("sv2 JD upstream reaches an I2P pool through a session made for it", "
     fixture.start_server(behavior::split_response);
     // The session is started together with the client, as the node does: the
     // connection waits for it inside its own deadline.
-    auto session = std::make_shared<network::sam_session>(fixture.io.get_executor(), fixture.listener(),
+    auto const bridge = network::sam_bridge_endpoint(fixture.listener());
+    REQUIRE(bridge);
+    auto session = std::make_shared<network::sam_session>(fixture.io.get_executor(), *bridge,
         kth::path{}, false, 5s);
     auto running = ::asio::co_spawn(fixture.io, [session]() -> ::asio::awaitable<void> {
         co_await session->run();
     }, ::asio::use_future);
     auto const pool = i2p_name(fixture.pool_destination);
-    fixture.start_client_through(jd_route{{}, true, session.get()}, pool, 0, 5s);
+    fixture.start_client_through(jd_route{{}, true, session}, pool, 0, 5s);
     REQUIRE(fixture.wait_until([&] { return ! fixture.received.empty(); }, 5s));
     CHECK(fixture.ready);
     CHECK(fixture.transient_session);
@@ -890,14 +899,16 @@ TEST_CASE("sv2 JD upstream reports an I2P pool the bridge cannot reach", "[sv2 j
     upstream_fixture fixture;
     fixture.via = front::sam;
     fixture.start_server(behavior::exchange);
-    auto session = std::make_shared<network::sam_session>(fixture.io.get_executor(), fixture.listener(),
+    auto const bridge = network::sam_bridge_endpoint(fixture.listener());
+    REQUIRE(bridge);
+    auto session = std::make_shared<network::sam_session>(fixture.io.get_executor(), *bridge,
         kth::path{}, false, 5s);
     auto running = ::asio::co_spawn(fixture.io, [session]() -> ::asio::awaitable<void> {
         co_await session->run();
     }, ::asio::use_future);
     // Another destination than the one the bridge knows: its lookup gets no
     // answer the client accepts.
-    fixture.start_client_through(jd_route{{}, true, session.get()}, i2p_name(i2p_destination(2)), 0, 5s);
+    fixture.start_client_through(jd_route{{}, true, session}, i2p_name(i2p_destination(2)), 0, 5s);
     CHECK(fixture.finish() == "upstream connection through I2P failed");
     CHECK_FALSE(fixture.ready);
     session->stop();
@@ -906,3 +917,4 @@ TEST_CASE("sv2 JD upstream reports an I2P pool the bridge cannot reach", "[sv2 j
     fixture.peer.close(ignored);
     REQUIRE(fixture.wait_until([&] { return running.wait_for(0s) == std::future_status::ready; }));
 }
+#endif

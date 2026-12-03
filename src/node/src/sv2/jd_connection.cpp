@@ -7,40 +7,73 @@
 #include <array>
 #include <chrono>
 #include <exception>
-#include <limits>
+#include <expected>
+#include <memory>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
 #include <asio/as_tuple.hpp>
+#include <asio/async_result.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/connect.hpp>
+#include <asio/detached.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
+#include <asio/experimental/channel.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 
+#include <kth/infrastructure/config/authority.hpp>
 #include <kth/infrastructure/utility/byte_reader.hpp>
 #include <kth/node/detail/scope_action.hpp>
+#if defined(KTH_WITH_I2P)
 #include <kth/network/sam.hpp>
+#endif
+#if defined(KTH_WITH_SOCKS5)
 #include <kth/network/socks5.hpp>
+#endif
 #include <kth/node/sv2/framing.hpp>
 #include <kth/node/sv2/jd_settings.hpp>
 #include <kth/node/sv2/noise.hpp>
+#include <kth/node/sv2/noise_credentials.hpp>
 
 namespace kth::node::sv2 {
 
 namespace {
 
-std::optional<uint32_t> unix_time() {
-    auto const now = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    if (now < 0 || now > std::numeric_limits<uint32_t>::max()) return std::nullopt;
-    return static_cast<uint32_t>(now);
+// Runs `work` on `handshakes` and resumes on `owner` with what it returned, so
+// the strand stays free while a key is generated or an ECDH computed, as the
+// Template Provider's handshakes are. What `work` throws is rethrown on
+// `owner`. The caller waits for the answer, so `work` outlives it.
+template <typename Work>
+::asio::awaitable<std::invoke_result_t<Work&>> off_strand(::asio::any_io_executor handshakes,
+    ::asio::strand<::asio::any_io_executor> owner, Work work) {
+    using value_type = std::invoke_result_t<Work&>;
+    auto computed = co_await ::asio::async_initiate<decltype(::asio::use_awaitable),
+        void(std::exception_ptr, std::optional<value_type>)>(
+        [&work, handshakes, owner](auto handler) {
+            ::asio::post(handshakes, [&work, owner, handler = std::move(handler)]() mutable {
+                std::exception_ptr thrown;
+                std::optional<value_type> value;
+                try {
+                    value.emplace(work());
+                } catch (...) {
+                    thrown = std::current_exception();
+                }
+                ::asio::post(owner, [handler = std::move(handler), thrown,
+                        value = std::move(value)]() mutable {
+                    std::move(handler)(thrown, std::move(value));
+                });
+            });
+        }, ::asio::use_awaitable);
+    co_return std::move(*computed);
 }
 
 size_t wire_size(data_chunk const& frame) {
@@ -53,8 +86,10 @@ size_t wire_size(data_chunk const& frame) {
 } // namespace
 
 jd_connection::jd_connection(::asio::any_io_executor executor, std::string host,
-    uint16_t port, hash_digest authority, std::chrono::milliseconds timeout, jd_route route)
-    : owner_(::asio::make_strand(std::move(executor)))
+    uint16_t port, hash_digest authority, std::chrono::milliseconds timeout,
+    ::asio::any_io_executor handshakes, jd_route route)
+    : owner_(::asio::make_strand(executor))
+    , handshakes_(handshakes ? std::move(handshakes) : std::move(executor))
     , host_(std::move(host))
     , port_(port)
     , authority_(authority)
@@ -130,28 +165,46 @@ bool jd_connection::authentication_failed() const {
     std::optional<noise_transport> transport;
     auto exchange = [&]() -> ::asio::awaitable<bool> {
         if (jd_i2p_host(host_)) {
-            if (route_.i2p == nullptr) {
+#if defined(KTH_WITH_I2P)
+            if ( ! route_.i2p) {
                 reason = "an .i2p upstream needs net.i2psam";
                 co_return false;
             }
-            // The session builds its tunnels after the node starts. The
-            // startup deadline below bounds the wait.
-            ::asio::steady_timer poll(owner_);
-            while ( ! route_.i2p->ready()) {
-                poll.expires_after(std::chrono::milliseconds(200));
-                auto [poll_error] = co_await poll.async_wait(::asio::as_tuple(::asio::use_awaitable));
-                if (poll_error) {
-                    reason = "upstream stopped";
-                    co_return false;
-                }
+            auto const peer = infrastructure::config::authority::parse_from(host_, port_);
+            if ( ! peer || ! peer->is_i2p()) {
+                reason = "invalid upstream connection settings";
+                co_return false;
             }
-            auto stream = co_await route_.i2p->connect(host_);
+            // The session builds its tunnels after the node starts. Its wait
+            // ends only when it is up or stopped, so it runs on its own, and
+            // this connection takes its answer only within the startup
+            // deadline below.
+            auto const up = std::make_shared<::asio::experimental::channel<
+                void(std::error_code, bool)>>(owner_, 1);
+            ::asio::co_spawn(owner_, [session = route_.i2p, up]() -> ::asio::awaitable<void> {
+                auto const waited = co_await session->wait_ready();
+                (void)up->try_send(std::error_code{}, waited.has_value());
+            }, ::asio::detached);
+            auto [wait_error, session_up] = co_await up->async_receive(
+                ::asio::as_tuple(::asio::use_awaitable));
+            if (wait_error || ! session_up) {
+                reason = "upstream stopped";
+                co_return false;
+            }
+            auto stream = co_await route_.i2p->connect(*peer, route_.i2p_dial_timeout);
             if ( ! stream) {
                 reason = "upstream connection through I2P failed";
                 co_return false;
             }
             socket = std::move(*stream);
+#else
+            // Only a SAM session reaches an I2P destination, and a build
+            // without the feature has none: the parser refuses net.i2psam.
+            reason = "an .i2p upstream needs net.i2psam";
+            co_return false;
+#endif
         } else if ( ! route_.proxy.empty()) {
+#if defined(KTH_WITH_SOCKS5)
             // The proxy resolves the name. A local lookup would tell a DNS
             // server which pool this node mines for.
             auto proxied = co_await network::async_socks5_connect(owner_, route_.proxy,
@@ -161,6 +214,12 @@ bool jd_connection::authentication_failed() const {
                 co_return false;
             }
             socket = std::move(*proxied);
+#else
+            // A build without the proxy client never goes around the proxy
+            // it was given: the parser refuses net.proxy in such a build.
+            reason = "upstream connection through the proxy failed";
+            co_return false;
+#endif
         } else if (jd_onion_host(host_)) {
             reason = "an .onion upstream needs net.proxy";
             co_return false;
@@ -179,7 +238,8 @@ bool jd_connection::authentication_failed() const {
             }
         }
 
-        auto ephemeral = noise_keypair::generate();
+        auto const ephemeral = co_await off_strand(handshakes_, owner_,
+            [] { return noise_keypair::generate(); });
         auto [write_error, written] = co_await ::asio::async_write(socket,
             ::asio::buffer(ephemeral.ellswift()), ::asio::as_tuple(::asio::use_awaitable));
         if (write_error) {
@@ -196,14 +256,19 @@ bool jd_connection::authentication_failed() const {
         // The first flight is only this ephemeral encoding. Constructing the
         // transcript after the response checks validity at authentication time,
         // rather than accepting a certificate that expired during a slow read.
-        auto const now = unix_time();
+        auto const now = noise_clock();
         if ( ! now) {
             reason = "clock outside certificate timestamp range";
             co_return false;
         }
-        noise_initiator initiator(std::move(ephemeral), authority_, *now);
-        auto const first = initiator.start();
-        if ( ! first || ! initiator.finish(response)) {
+        auto const keys = co_await off_strand(handshakes_, owner_,
+            [&]() -> std::expected<noise_keys, noise_error> {
+                noise_initiator initiator(ephemeral, authority_, *now);
+                auto const first = initiator.start();
+                if ( ! first) return std::unexpected(first.error());
+                return initiator.finish(response);
+            });
+        if ( ! keys) {
             // Only an answer that was read and failed its checks says anything
             // about who answered. A server that stays silent or closes early
             // has shown nothing: a pool that is restarting or overloaded does
@@ -212,7 +277,7 @@ bool jd_connection::authentication_failed() const {
             reason = "upstream Noise authentication failed";
             co_return false;
         }
-        transport.emplace(*initiator.keys(), true, max_payload_size);
+        transport.emplace(*keys, true, max_payload_size);
         co_return true;
     };
     // A stream through Tor or I2P gets its dial allowance first; a direct
@@ -278,22 +343,24 @@ bool jd_connection::authentication_failed() const {
                 co_return;
             }
             partial += size;
-            auto frames = transport->feed(byte_span(encrypted).first(size));
-            if ( ! frames) {
-                authentication_failed_ = true;
-                close("upstream encrypted frame refused");
-                co_return;
-            }
-            for (auto& frame : *frames) {
+            auto fed = transport->feed(byte_span(encrypted).first(size));
+            // The frames that authenticated are handled before a failure
+            // after them is acted on.
+            for (auto& frame : fed.frames) {
                 partial -= wire_size(frame);
                 if ( ! received(std::move(frame))) {
                     close("upstream protocol response refused");
                     co_return;
                 }
             }
+            if ( ! fed.status) {
+                authentication_failed_ = true;
+                close("upstream encrypted frame refused");
+                co_return;
+            }
             // Any remaining bytes start the frame after the last completed
             // one, and arrived in this read. Partial reads never reset it.
-            if ( ! frames->empty() && partial != 0) assembly.expires_after(timeout_);
+            if ( ! fed.frames.empty() && partial != 0) assembly.expires_after(timeout_);
         }
     };
     auto write_frames = [&]() -> ::asio::awaitable<void> {

@@ -13,7 +13,9 @@
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <boost/unordered/concurrent_flat_map.hpp>
@@ -24,12 +26,17 @@
 #include <kth/infrastructure.hpp>
 
 #include <kth/network/define.hpp>
+#include <kth/network/normalized_address.hpp>
+#if defined(KTH_WITH_I2P)
+#include <kth/network/sam.hpp>
+#endif
 #include <kth/network/peer_database.hpp>
 #include <kth/network/peer_manager.hpp>
 #include <kth/network/peer_session.hpp>
 #include <kth/network/protocols_coro.hpp>
 #include <kth/network/settings.hpp>
 
+#include <kth/node/detail/outbound_retry.hpp>
 #include <kth/node/detail/tx_announcements.hpp>
 
 #include <asio/awaitable.hpp>
@@ -43,6 +50,10 @@
 
 namespace kth::node::detail { struct p2p_node_test_seam; }
 namespace kth::node::detail { struct ws_discovery_inbox; }
+
+namespace kth::node::sync {
+struct compact_block_receiver;
+} // namespace kth::node::sync
 
 namespace kth::node {
 using namespace kth::network;
@@ -114,19 +125,19 @@ public:
     ::asio::awaitable<bool> dispatch(peer_session& peer, raw_message const& msg);
 
     /// Register a raw handler for a specific command
-    void register_handler(std::string const& command, message_handler_fn handler);
+    void register_handler(std::string_view command, message_handler_fn handler);
 
     /// Register a typed handler for a specific message type
     /// The message type must have a static 'command' string member
     template <typename Message>
     void register_handler(typed_message_handler_fn<Message> handler) {
-        handlers_[Message::command] = make_handler<Message>(std::move(handler));
+        handlers_.insert_or_assign(std::string{Message::command}, make_handler<Message>(std::move(handler)));
     }
 
     /// Register a typed handler from a function pointer
     template <typename Message>
     void register_handler(::asio::awaitable<message_result>(*handler)(peer_session&, Message const&)) {
-        handlers_[Message::command] = make_handler<Message>(handler);
+        handlers_.insert_or_assign(std::string{Message::command}, make_handler<Message>(handler));
     }
 
     /// Register a default handler for unhandled messages
@@ -138,7 +149,7 @@ public:
     /// For requests whose answer waits on the peer's data queue.
     template <typename Message>
     void register_served_handler(typed_message_handler_fn<Message> handler) {
-        served_handlers_[Message::command] = make_handler<Message>(std::move(handler));
+        served_handlers_.insert_or_assign(std::string{Message::command}, make_handler<Message>(std::move(handler)));
     }
 
     /// Announces a tip to one peer. `last_announced` is what this peer's
@@ -247,6 +258,9 @@ namespace detail {
 struct header_ingest_channels;
 struct tx_relay_channels;
 class tx_relay_backlog;
+#if defined(KTH_WITH_NEUTRINO)
+struct compact_filter_channels;
+#endif
 } // namespace detail
 
 /// Woken when at least one block has been announced. Carries nothing: the
@@ -360,6 +374,21 @@ public:
         dispatcher_.set_tx_announcement_handler(std::move(sources));
     }
 
+    /// The node's compact block receiver (BIP152), set before run() and
+    /// outliving it. The read loop offers it each cmpctblock and blocktxn,
+    /// without waiting. Without one a cmpctblock contributes its header
+    /// alone, and a blocktxn is not taken.
+    void set_compact_block_receiver(sync::compact_block_receiver* receiver);
+
+    /// Peers asked at once to send new blocks as a cmpctblock before they
+    /// announce them (BIP152 high bandwidth, sendcmpct(1, 1)), as BIP152
+    /// recommends and BCHN does. The others are asked for low bandwidth.
+    static constexpr size_t max_high_bandwidth_compact_peers = 3;
+
+    /// node.compact_blocks_high_bandwidth. Off, every peer is asked for low
+    /// bandwidth (sendcmpct(0, 1)). Set before run().
+    void set_compact_high_bandwidth(bool enabled);
+
     // Manual connections
     // -------------------------------------------------------------------------
 
@@ -411,11 +440,14 @@ public:
     // treated as an answer. An `inv` carries no header, only hashes, and those
     // are registered as announcements instead, under a mutex, because they
     // arrive on several peer strands at once. Its channel is only a doorbell.
+    // The exception is a `cmpctblock` the node takes to rebuild its block
+    // (set_compact_block_receiver): its header comes in with the block.
 
-    /// What the read loop does with `headers`, `cmpctblock` and `inv` before
-    /// anything else sees them. Answers whether the message was consumed: only
-    /// `headers` is; the other two carry on to the dispatcher. Any other
-    /// command is left alone.
+    /// What the read loop does with `headers`, `cmpctblock`, `blocktxn` and
+    /// `inv` before anything else sees them. Answers whether the message was
+    /// consumed: `headers` is, and a `blocktxn` the reconstruction waiting for
+    /// it took; the others carry on to the dispatcher. Any other command is
+    /// left alone.
     [[nodiscard]]
     bool observe_block_message(peer_session::ptr const& peer, raw_message const& raw);
 
@@ -453,6 +485,14 @@ public:
     /// Closed by stop().
     [[nodiscard]]
     detail::tx_relay_channels& tx_relay();
+
+#if defined(KTH_WITH_NEUTRINO)
+    /// What the peers' services ask of the compact filter index, and the ring
+    /// of each connected tip (detail/compact_filters.hpp). Owned and drained by
+    /// the index when the node serves compact filters. Closed by stop().
+    [[nodiscard]]
+    detail::compact_filter_channels& compact_filters();
+#endif
 
     /// What was announced since the last take. `overflowed` says the registry
     /// refused hashes for want of room, so the list is not the whole story and
@@ -552,7 +592,9 @@ private:
     ::asio::awaitable<void> run_seeding();
     ::asio::awaitable<void> run_outbound();
     ::asio::awaitable<void> run_inbound();
+#if defined(KTH_WITH_I2P)
     ::asio::awaitable<void> run_i2p_inbound();
+#endif
     ::asio::awaitable<void> run_peer_protocols(peer_session::ptr peer, bool discovery);
     ::asio::awaitable<void> read_peer_messages(peer_session::ptr peer, bool discovery);
     ::asio::awaitable<void> maintain_outbound_connections();
@@ -561,7 +603,17 @@ private:
     awaitable_expected<peer_session::ptr> connect(
         std::string const& host, uint16_t port,
         std::shared_ptr<peer_lifecycle_channel> lifecycle_ended);
-    [[nodiscard]] bool ingest_peer_addresses(raw_message const& raw, uint32_t version);
+
+    // Whether this node can dial `address`: an I2P peer only through a SAM
+    // session that is up, and an onion peer only through the proxy. The peer
+    // database keeps the others, and they are not picked to connect to.
+    [[nodiscard]]
+    bool reachable(infrastructure::config::authority const& address) const;
+
+    // The I2P address this node gives its I2P peers as its own: none without
+    // a session that is up, or with net.i2p_accept_incoming off.
+    [[nodiscard]]
+    std::optional<infrastructure::config::authority> i2p_self() const;
 
     // Peer supervisor - manages all peer lifecycles (structured concurrency)
     ::asio::awaitable<void> peer_supervisor();
@@ -570,7 +622,8 @@ private:
     ::asio::awaitable<void> connect_to_seed(
         std::string seed_host,
         uint16_t seed_port,
-        std::shared_ptr<std::atomic<size_t>> seeds_completed);
+        std::shared_ptr<std::atomic<size_t>> seeds_completed,
+        std::stop_token enough);
 
     uint64_t generate_nonce();
 
@@ -583,20 +636,21 @@ private:
     threadpool pool_;
     peer_manager manager_;
     peer_database peer_db_;  // Unified peer storage (hosts, bans, and reputation)
-    std::unique_ptr<network::sam_session> sam_;
-    std::atomic<size_t> inbound_count_{0};
+#if defined(KTH_WITH_I2P)
+    // The SAM session I2P peers are dialled and accepted through: none without
+    // net.i2psam, or with a bridge that is not a numeric IP and port, which
+    // start() refuses. Dials share it while they run.
+    std::shared_ptr<network::sam_session> sam_;
+#endif
 
     // Track IPs currently being connected to (for deduplication)
-    // Prevents multiple simultaneous connection attempts to the same IP
+    // Prevents multiple simultaneous connection attempts to the same IP, and
+    // to the same I2P or onion address
     boost::concurrent_flat_set<network::normalized_address, network::salted_address_hasher> pending_connections_;
 
-    // Track recently failed connection IPs with cooldown timestamp
-    // Prevents rapid reconnection to failing peers
-    boost::concurrent_flat_map<
-        network::normalized_address,
-        std::chrono::steady_clock::time_point,
-        network::salted_address_hasher
-    > failed_connections_;
+    // Addresses left alone for a while: the ones that could not be reached,
+    // and the ones whose sessions keep ending at once.
+    detail::outbound_retry outbound_retry_;
 
     // Acceptor for inbound connections
     std::unique_ptr<::asio::ip::tcp::acceptor> acceptor_;
@@ -755,6 +809,9 @@ private:
 
     std::unique_ptr<detail::header_ingest_channels> header_ingest_;
     std::unique_ptr<detail::tx_relay_channels> tx_relay_;
+#if defined(KTH_WITH_NEUTRINO)
+    std::unique_ptr<detail::compact_filter_channels> compact_filters_;
+#endif
 
     /// Each form a header or an announcement arrives in. Every one of them
     /// states what it does with the message; none accepts a message and
@@ -764,6 +821,16 @@ private:
     void announce_from_inventory(peer_session::ptr const& peer, raw_message const& raw,
                                  detail::tx_relay_backlog& backlog);
 
+
+    /// A cmpctblock or a blocktxn, parsed whole, to the node's compact block
+    /// handlers. False when it does not parse, has bytes past its end, or is
+    /// not taken.
+    bool offer_compact_block(peer_session::ptr const& peer, raw_message const& raw);
+    bool deliver_block_transactions(peer_session::ptr const& peer, raw_message const& raw);
+
+    sync::compact_block_receiver* compact_blocks_{nullptr};
+
+    bool compact_high_bandwidth_{true};
 
     // Peers choose what goes in here, so it is bounded and its membership test
     // is constant time. Beyond the bound new hashes are refused and the refusal

@@ -5,6 +5,8 @@
 #ifndef KTH_NODE_SV2_JD_CLIENT_HPP
 #define KTH_NODE_SV2_JD_CLIENT_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -27,6 +29,7 @@
 #include <boost/smart_ptr/shared_ptr.hpp>
 
 #include <kth/infrastructure/utility/broadcaster.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/settings.hpp>
 #include <kth/node/sv2/jd_connection.hpp>
 #include <kth/node/sv2/jd_declaration.hpp>
@@ -53,9 +56,17 @@ struct jd_notice {
 // one higher-priority pair may recover without disturbing downstream work.
 struct jd_client {
     // settings have passed validate_jd_settings and solo payout validation.
-    // route is how every upstream connection leaves the node.
+    // `work` rings on every change of the mining work, on the strand
+    // `executor` is (the listener's), so this client's strand, which runs on
+    // it, may watch it; each ring has every pair's declarations, and the
+    // schedule, read the tip again.
+    // Without a chain nothing is declared, and `work` may be absent too.
+    // `handshakes` computes each upstream's Noise key generation and ECDH,
+    // off `executor`: `executor` when empty.
+    // `route` is how every upstream connection leaves the node.
     jd_client(sv2_settings const& settings, ::asio::any_io_executor executor,
-        blockchain::block_chain* chain = nullptr, jd_route route = {});
+        blockchain::block_chain* chain = nullptr, mining::work_bell* work = nullptr,
+        ::asio::any_io_executor handshakes = {}, jd_route route = {});
 
     ::asio::awaitable<void> run();
     void stop();
@@ -126,6 +137,9 @@ private:
     void retire_cached(attempt& value);
 
     ::asio::strand<::asio::any_io_executor> owner_;
+    // Given to each pair's connections for their Noise key generation and
+    // ECDH. Empty, they compute them on owner_.
+    ::asio::any_io_executor const handshakes_;
     sv2_settings const settings_;
     // How every entry's connections leave the node.
     jd_route const route_;
@@ -141,10 +155,14 @@ private:
     std::shared_ptr<attempt> active_;
     std::shared_ptr<attempt> probe_;
     blockchain::block_chain* const chain_;
+    mining::work_bell* const work_;
     std::chrono::seconds const response_timeout_;
     // Each downstream connection's summed channel hash rate, by connection salt.
     // Only the active pair reports their total; a probe's channel carries zero.
     std::map<uint64_t, double> hash_rates_;
+    // Closed on owner_ once the schedule ends: it ends the wait for work_ to
+    // ring.
+    mining::doorbell work_watch_ends_{1};
     ::asio::experimental::concurrent_channel<void(std::error_code, int)> ready_;
     ::asio::experimental::concurrent_channel<void(std::error_code, int)> wake_;
     boost::atomic_shared_ptr<jd_notice> notice_;

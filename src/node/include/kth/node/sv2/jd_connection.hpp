@@ -5,11 +5,14 @@
 #ifndef KTH_NODE_SV2_JD_CONNECTION_HPP
 #define KTH_NODE_SV2_JD_CONNECTION_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <system_error>
 
@@ -23,7 +26,7 @@
 #include <kth/node/sv2/framing.hpp>
 
 namespace kth::network {
-class sam_session;
+struct sam_session;
 } // namespace kth::network
 
 namespace kth::node::sv2 {
@@ -40,12 +43,12 @@ struct jd_route {
     // net.proxy_randomize: fresh SOCKS5 credentials for each connection, which
     // Tor keeps on separate circuits.
     bool proxy_randomize = true;
-    // The SAM session an .i2p upstream is dialed through. Not owned.
-    network::sam_session* i2p = nullptr;
+    // The SAM session an .i2p upstream is dialed through, shared for as long
+    // as a connection uses it, as the node's I2P peers share theirs.
+    std::shared_ptr<network::sam_session> i2p = nullptr;
     // How long opening the stream may take, on top of the connection's own
-    // deadline for the handshake. A Tor circuit to an onion service is built
-    // in several round trips, and an I2P session builds its tunnels before
-    // its first stream.
+    // deadline. A Tor circuit to an onion service is built in several round
+    // trips, and an I2P session builds its tunnels before its first stream.
     std::chrono::milliseconds proxy_dial_timeout = std::chrono::seconds(20);
     std::chrono::milliseconds i2p_dial_timeout = std::chrono::seconds(90);
 };
@@ -61,10 +64,12 @@ struct jd_connection {
     static constexpr uint32_t max_send_payload_size = u24_max;
     static constexpr size_t max_queued_frames = 8;
 
+    // `handshakes` computes the Noise key generation and ECDH, off this
+    // connection's strand: `executor` when empty.
     jd_connection(::asio::any_io_executor executor, std::string host,
         uint16_t port, hash_digest authority,
         std::chrono::milliseconds timeout = std::chrono::seconds(10),
-        jd_route route = {});
+        ::asio::any_io_executor handshakes = {}, jd_route route = {});
 
     // A false handler result ends the connection. The return value explains
     // its terminal outcome; it is also delivered for failures before ready.
@@ -84,6 +89,7 @@ private:
         std::function<bool()> ready, std::function<bool(data_chunk)> received);
 
     ::asio::strand<::asio::any_io_executor> owner_;
+    ::asio::any_io_executor const handshakes_;
     std::string const host_;
     uint16_t const port_;
     hash_digest const authority_;
