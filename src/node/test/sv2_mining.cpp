@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <expected>
 #include <future>
 #include <memory>
 #include <optional>
@@ -19,12 +20,17 @@
 #include <utility>
 #include <vector>
 
+#include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
+#include <asio/cancellation_type.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/address_v4.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
+#include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
 
@@ -38,6 +44,8 @@
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
+#include <kth/node/sv2/noise.hpp>
+#include <kth/node/sv2/noise_credentials.hpp>
 #include <kth/node/sv2/template_provider.hpp>
 
 using namespace kth;
@@ -138,11 +146,61 @@ struct completion {
     state->done = true;
 }
 
+// The provider's clocks in these cases: certificates read `unix_now`, and a
+// wait ends once `steady_now` has been moved past its deadline. Neither moves
+// unless the case moves it, so no case depends on how fast it runs.
+struct test_clock {
+    explicit test_clock(::asio::io_context& io)
+        : wake(io, ::asio::steady_timer::time_point::max())
+    {}
+
+    uint32_t unix_now = 0;
+    std::chrono::steady_clock::duration steady_now{};
+    // Waits begun: a connection's setup deadline starts one when it is
+    // accepted, and a Mining connection's first-channel deadline another once
+    // it is set up.
+    size_t waits = 0;
+    ::asio::steady_timer wake;
+
+    void advance(std::chrono::steady_clock::duration by) {
+        steady_now += by;
+        wake.cancel();
+    }
+};
+
+// Parameters, not lambda captures: they live in the coroutine frame.
+::asio::awaitable<void> wait_until_reached(std::shared_ptr<test_clock> clock,
+    std::chrono::steady_clock::duration deadline) {
+    while (clock->steady_now < deadline) {
+        (void)co_await clock->wake.async_wait(::asio::as_tuple(::asio::use_awaitable));
+        // Cancelled by the operation that awaits it, not woken by the case.
+        auto const state = co_await ::asio::this_coro::cancellation_state;
+        if (state.cancelled() != ::asio::cancellation_type::none) co_return;
+    }
+}
+
+template_provider_clock provider_clock(std::shared_ptr<test_clock> clock) {
+    return {
+        [clock]() -> std::expected<uint32_t, noise_error> {
+            return clock->unix_now;
+        },
+        [clock](std::chrono::steady_clock::duration duration) {
+            ++clock->waits;
+            return wait_until_reached(clock, clock->steady_now + duration);
+        }};
+}
+
 // One io_context on the test thread. Every wait runs it in short slices up to
 // a deadline, so a server that never answers fails the test instead of hanging.
+// The provider's deadlines are on the test's clock: they pass when a case
+// moves it.
 struct listener_fixture {
     test::chain_fixture chain{"sv2_mining", 0};
+    // As in the node: one consumer of the chain's doorbells, whose rings
+    // reach the provider through its subscription.
+    node::mining::work_changes work_changes;
     ::asio::io_context io;
+    std::shared_ptr<test_clock> clock = std::make_shared<test_clock>(io);
     // The endpoint block_chain::submit_block feeds, for a case whose solutions
     // a submission_pipeline drains. Without one, a submission is refused at
     // once instead of waiting for a coordinator that never runs.
@@ -158,11 +216,14 @@ struct listener_fixture {
         REQUIRE(chain.created());
         REQUIRE(chain.start(submissions));
         provider = std::make_shared<template_provider>(settings, io.get_executor(),
-            chain.chain(), domain::config::network::regtest);
+            chain.chain(), work_changes.subscribe(), std::nullopt, provider_clock(clock),
+            ::asio::any_io_executor{}, domain::config::network::regtest);
+        ::asio::co_spawn(io, work_changes.run(chain.chain()), ::asio::detached);
     }
 
     ~listener_fixture() {
         provider->stop();
+        work_changes.stop();
         for (auto const& client : clients) {
             std::error_code ignored;
             client->close(ignored);
@@ -179,6 +240,13 @@ struct listener_fixture {
             io.run_for(5ms);
         }
         return predicate();
+    }
+
+    // Every handler that is ready, until none is: what the provider does with
+    // what it has already been sent, waiting for nothing more.
+    void drain() {
+        io.restart();
+        while (io.poll() != 0) {}
     }
 
     template <typename T>
@@ -247,6 +315,13 @@ struct listener_fixture {
     }
 
     std::shared_ptr<operation> read(::asio::ip::tcp::socket& client, size_t size) {
+        auto state = start_read(client, size);
+        REQUIRE(wait_until([&] { return state->done; }));
+        return state;
+    }
+
+    // A read left running, for a case that checks it has not completed yet.
+    std::shared_ptr<operation> start_read(::asio::ip::tcp::socket& client, size_t size) {
         auto state = std::make_shared<operation>();
         state->bytes.resize(size);
         ::asio::async_read(client, ::asio::buffer(state->bytes),
@@ -255,7 +330,6 @@ struct listener_fixture {
                 state->size = count;
                 state->done = true;
             });
-        REQUIRE(wait_until([&] { return state->done; }));
         return state;
     }
 
@@ -312,37 +386,36 @@ struct noise_listener_fixture : listener_fixture {
         : listener_fixture(loopback_settings())
         , noise_settings(loopback_settings())
     {
+        auto const now = noise_clock();
+        REQUIRE(now.has_value());
+        clock->unix_now = *now;
         noise_settings.noise = true;
         noise_settings.static_key_file = (chain.dir() / "noise-static").string();
         noise_settings.authority_key_file = (chain.dir() / "noise-authority").string();
-        auto const now = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-        std::string error;
-        auto const credentials = load_noise_credentials(noise_settings, now, error);
-        INFO(error);
+        auto credentials = load_noise_credentials(noise_settings, clock->unix_now);
+        INFO(credentials.error_or(""));
         REQUIRE(credentials.has_value());
         authority = credentials->authority_public_key;
-        configure();
+        configure(std::move(*credentials));
     }
 
-    void configure() {
+    void configure(noise_credentials value) {
         provider = std::make_shared<template_provider>(noise_settings, io.get_executor(),
-            chain.chain(), domain::config::network::regtest);
+            chain.chain(), work_changes.subscribe(), std::move(value), provider_clock(clock),
+            ::asio::any_io_executor{}, domain::config::network::regtest);
     }
 
     noise_transport handshake(::asio::ip::tcp::socket& client) {
-        auto const now = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-        noise_initiator initiator(noise_keypair::generate(), authority, now);
+        noise_initiator initiator(noise_keypair::generate(), authority, clock->unix_now);
         auto const first = initiator.start();
         REQUIRE(first.has_value());
         write(client, byte_span(*first).first(13));
         write(client, byte_span(*first).subspan(13));
         auto const second = read(client, noise_responder::flight_size);
         REQUIRE_FALSE(second->error);
-        REQUIRE(initiator.finish(second->bytes));
-        REQUIRE(initiator.keys().has_value());
-        return noise_transport(*initiator.keys(), true);
+        auto const keys = initiator.finish(second->bytes);
+        REQUIRE(keys.has_value());
+        return noise_transport(*keys, true, u24_max);
     }
 
     template <typename Message>
@@ -362,11 +435,11 @@ struct noise_listener_fixture : listener_fixture {
             REQUIRE(std::chrono::steady_clock::now() < deadline);
             auto const next = read(client, 1);
             REQUIRE_FALSE(next->error);
-            auto const frames = transport.feed(next->bytes);
-            REQUIRE(frames.has_value());
-            if ( ! frames->empty()) {
-                REQUIRE(frames->size() == 1);
-                return response<Message>(frames->front());
+            auto received = transport.feed(next->bytes);
+            REQUIRE(received.status.has_value());
+            if ( ! received.frames.empty()) {
+                REQUIRE(received.frames.size() == 1);
+                return response<Message>(received.frames.front());
             }
         }
         FAIL("Noise frame exceeded the bounded test read");
@@ -749,13 +822,14 @@ TEST_CASE("sv2 mining network shares connect blocks and advance every channel", 
     }
     std::shared_ptr<operation> blocked;
     size_t sent = 0;
-    // A write counts as stalled only after half a second without progress: a
-    // loaded machine can take longer than that to drain a write that is not
-    // stalled at all.
+    // A write counts as stalled once the provider has done everything it can
+    // with what it was sent and the write is still not done: nothing it does
+    // later can take more of it while the miner reads nothing.
     while (sent + flood.size() <= 8 * 1024 * 1024) {
         blocked = fixture.begin_write(*slow, flood);
         sent += flood.size();
-        if ( ! fixture.wait_until([&] { return blocked->done; }, 500ms)) break;
+        fixture.drain();
+        if ( ! blocked->done) break;
         REQUIRE_FALSE(blocked->error);
     }
     REQUIRE(blocked);
@@ -884,14 +958,23 @@ TEST_CASE("sv2 mining keeps an open channel through a chain transition", "[sv2 m
 
 TEST_CASE("sv2 mining closes a connection that opens no channel by its deadline", "[sv2 mining]") {
     auto settings = loopback_settings();
-    settings.mining.open_channel_timeout_seconds = 1;
+    settings.mining.open_channel_timeout_seconds = 2;
     listener_fixture fixture(settings);
     auto client = fixture.connect(fixture.start());
-    auto const begun = std::chrono::steady_clock::now();
     require_setup(fixture, *client);
+    // The setup deadline began when it was accepted, the first channel's once
+    // it was set up.
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 2; }));
     // The client's side stays open, so only the deadline can end the connection.
-    fixture.require_closed(*client);
-    REQUIRE(std::chrono::steady_clock::now() - begun >= 1s);
+    auto const end = fixture.start_read(*client, 1);
+    // A moment before the deadline it is still open.
+    fixture.clock->advance(1s);
+    fixture.drain();
+    CHECK_FALSE(end->done);
+    fixture.clock->advance(1s);
+    REQUIRE(fixture.wait_until([&] { return end->done; }));
+    CHECK(end->size == 0);
+    CHECK(end->error == ::asio::error::eof);
     fixture.stop();
 }
 
@@ -914,9 +997,14 @@ TEST_CASE("sv2 mining channel deadline spares channel and template connections",
     fixture.write(*templates, frame(tdp));
     REQUIRE(fixture.receive<setup_connection_success>(*templates).used_version == 2);
 
-    // Twice the deadline after every setup, each connection still answers.
-    auto const past = std::chrono::steady_clock::now() + 2s;
-    REQUIRE(fixture.wait_until([&] { return std::chrono::steady_clock::now() >= past; }));
+    // Each Mining connection waited for its setup and then its first channel,
+    // the Template Distribution one only for its setup. Twice the channel
+    // deadline later, still well within the setup timeout the Template
+    // Distribution client has not finished, each connection still answers.
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 5; }));
+    REQUIRE(fixture.provider->setup_timeout > 2s);
+    fixture.clock->advance(2s);
+    fixture.drain();
     for (auto const& client : {kept, closed}) {
         fixture.write(*client, frame(update_channel{0xffffffffu, 0.f, easiest_target()}));
         REQUIRE(fixture.receive<update_channel_error>(*client).error_code == "invalid-channel-id");
