@@ -163,6 +163,22 @@ full_node::~full_node() {
     }
 #endif
 
+#if ! defined(__EMSCRIPTEN__)
+    // The parser refuses these too; a configuration built by hand gets here,
+    // and is refused before the chain starts.
+#if ! defined(KTH_WITH_I2P)
+    if ( ! network_settings_.i2psam.empty()) {
+        spdlog::error("[node] net.i2psam needs a build with the option i2p.");
+        co_return error::operation_failed;
+    }
+#else
+    if ( ! network_settings_.i2psam.empty() && ! network::sam_bridge_endpoint(network_settings_.i2psam)) {
+        spdlog::error("[node] net.i2psam must be a numeric IP and a nonzero port.");
+        co_return error::operation_failed;
+    }
+#endif
+#endif
+
 #if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)
     // The parser refuses this too; a configuration built by hand gets here.
     if (compact_filters_refused_) {
@@ -185,7 +201,8 @@ full_node::~full_node() {
         spdlog::error("[node] {}", jd_error);
         co_return error::operation_failed;
     }
-    if ( ! sv2::validate_jd_route(sv2_settings_, network_settings().proxy, jd_error)) {
+    if ( ! sv2::validate_jd_route(sv2_settings_, network_settings().proxy,
+            network_settings().i2psam, jd_error)) {
         spdlog::error("[node] {}", jd_error);
         co_return error::operation_failed;
     }
@@ -388,7 +405,8 @@ full_node::~full_node() {
             sv2_settings_, network_.thread_pool().get_executor(), chain_,
             work_changes_.subscribe(), std::move(noise_identity), sv2::template_provider_clock{},
             ::asio::any_io_executor{}, network_type_,
-            sv2::upstream_route{network_settings().proxy, network_settings().proxy_randomize});
+            sv2::upstream_route{network_settings().proxy, network_settings().proxy_randomize,
+                network_settings().i2psam});
     } else {
         spdlog::info("[node] Stratum V2 Template Provider disabled (sv2.enabled=false).");
     }

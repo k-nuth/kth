@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <system_error>
 
@@ -24,12 +25,16 @@
 #include <kth/infrastructure/utility/data.hpp>
 #include <kth/node/sv2/framing.hpp>
 
+namespace kth::network {
+struct sam_session;
+} // namespace kth::network
+
 namespace kth::node::sv2 {
 
 // How an upstream connection leaves the node. A pool learns the address a
 // miner connects from, and a DNS server learns which pool a node asks for, so
-// a node that keeps its peer connections behind Tor keeps these two there as
-// well.
+// a node that keeps its peer connections behind Tor or I2P keeps these two
+// there as well.
 struct jd_route {
     // net.proxy, a numeric SOCKS5 address. When set, every upstream is reached
     // through it, its hostname goes to the proxy unresolved, and a failure of
@@ -38,10 +43,14 @@ struct jd_route {
     // net.proxy_randomize: fresh SOCKS5 credentials for each connection, which
     // Tor keeps on separate circuits.
     bool proxy_randomize = true;
+    // The SAM session an .i2p upstream is dialed through, shared for as long
+    // as a connection uses it, as the node's I2P peers share theirs.
+    std::shared_ptr<network::sam_session> i2p = nullptr;
     // How long opening the stream may take, on top of the connection's own
     // deadline. A Tor circuit to an onion service is built in several round
-    // trips.
+    // trips, and an I2P session builds its tunnels before its first stream.
     std::chrono::milliseconds proxy_dial_timeout = std::chrono::seconds(20);
+    std::chrono::milliseconds i2p_dial_timeout = std::chrono::seconds(90);
 };
 
 // One authenticated upstream, with no reconnect. The protocol owner supplies

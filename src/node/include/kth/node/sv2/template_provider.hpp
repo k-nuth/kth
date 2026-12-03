@@ -146,11 +146,12 @@ struct template_provider_clock {
 struct jd_client;
 
 // The node's routes for outbound connections, which the Job Declaration
-// client's upstreams take as its peer connections do: net.proxy and
-// net.proxy_randomize.
+// client's upstreams take as its peer connections do: net.proxy,
+// net.proxy_randomize and net.i2psam.
 struct upstream_route {
     std::string proxy;
     bool proxy_randomize = true;
+    std::string i2p_bridge;
 };
 
 // Accepts Template Distribution and Mining Protocol clients on

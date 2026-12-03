@@ -223,6 +223,12 @@ void add_settings(CLI::App& app, configuration& cfg) {
         "Needs a build with the option socks5.");
     app.add_option("--net.proxy_randomize", cfg.network.proxy_randomize,
         "Use fresh SOCKS5 credentials for each outbound connection (default true).");
+    app.add_option("--net.i2psam", cfg.network.i2psam,
+        "I2P SAM 3.1 bridge as numeric IP:port; empty disables I2P.");
+    app.add_option("--net.i2p_accept_incoming", cfg.network.i2p_accept_incoming,
+        "Accept I2P peers, with a destination kept in net.i2p_private_key_file (default true).");
+    app.add_option("--net.i2p_private_key_file", cfg.network.i2p_private_key_file,
+        "I2P private key file, read with net.i2p_accept_incoming; default i2p_private_key in the directory of net.hosts_file.");
     app.add_option("--net.channel_handshake_seconds", cfg.network.channel_handshake_seconds);
     app.add_option("--net.channel_heartbeat_minutes", cfg.network.channel_heartbeat_minutes);
     app.add_option("--net.channel_inactivity_minutes", cfg.network.channel_inactivity_minutes);
@@ -415,11 +421,13 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--sv2.jd.enabled", cfg.sv2.jd.enabled,
         "Enable the Stratum V2 Job Declaration client (default false).");
     app.add_option("--sv2.jd.mining_address", cfg.sv2.jd.mining_address,
-        "Pool Mining Protocol host:port or [IPv6]:port; an onion address needs net.proxy.");
+        "Pool Mining Protocol host:port or [IPv6]:port; an onion address needs net.proxy, "
+        "and a .b32.i2p address takes port 0 and needs net.i2psam.");
     app.add_option("--sv2.jd.mining_authority_public_key", cfg.sv2.jd.mining_authority_public_key,
         "Base58Check Noise authority key pinned for the pool Mining Protocol connection.");
     app.add_option("--sv2.jd.jds_address", cfg.sv2.jd.jds_address,
-        "Job Declaration Server host:port or [IPv6]:port; an onion address needs net.proxy.");
+        "Job Declaration Server host:port or [IPv6]:port; an onion address needs net.proxy, "
+        "and a .b32.i2p address takes port 0 and needs net.i2psam.");
     app.add_option("--sv2.jd.jds_authority_public_key", cfg.sv2.jd.jds_authority_public_key,
         "Base58Check Noise authority key pinned for the Job Declaration Server.");
     app.add_option("--sv2.jd.user_identity", cfg.sv2.jd.user_identity,
@@ -556,6 +564,27 @@ bool check_standardness_policy([[maybe_unused]] configuration const& cfg, [[mayb
     return true;
 }
 
+bool check_i2p_bridge([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+#if ! defined(__EMSCRIPTEN__)
+    if (cfg.network.i2psam.empty()) {
+        return true;
+    }
+#if ! defined(KTH_WITH_I2P)
+    // A build without the feature has no SAM client. Taking the setting and
+    // going on would leave the node without the I2P peers it was asked for.
+    error << "Error: net.i2psam needs a build with the option i2p." << std::endl;
+    return false;
+#else
+    // The same check the node makes its session with.
+    if ( ! network::sam_bridge_endpoint(cfg.network.i2psam)) {
+        error << "Error: net.i2psam requires a numeric IP and nonzero port." << std::endl;
+        return false;
+    }
+#endif
+#endif
+    return true;
+}
+
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -674,8 +703,8 @@ bool parser::parse(int argc, char const* argv[], std::ostream& error) {
         }
 
         if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
-            || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
-            || ! check_sv2(configured, error)) {
+            || ! check_proxy(configured, error) || ! check_i2p_bridge(configured, error)
+            || ! check_bloom_filters(configured, error) || ! check_sv2(configured, error)) {
             return false;
         }
 
@@ -752,8 +781,8 @@ bool parser::parse_from_file(kth::path const& config_path, std::ostream& error) 
     }
 
     if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
-            || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
-            || ! check_sv2(configured, error)) {
+            || ! check_proxy(configured, error) || ! check_i2p_bridge(configured, error)
+            || ! check_bloom_filters(configured, error) || ! check_sv2(configured, error)) {
         return false;
     }
 

@@ -381,8 +381,22 @@ net.proxy             = 127.0.0.1:9050
 sv2.jd.mining_address = <56 base32 characters>.onion:3333
 ```
 
-An onion address without `net.proxy` stops startup. Opening the stream may take
-up to 20 seconds through the proxy, on top of `sv2.jd.response_timeout_seconds`.
+With [`net.i2psam`](i2p.md) set, an upstream can be an I2P address. It is
+written with port 0, as an I2P peer is, because SAM 3.1 has no ports:
+
+```ini
+net.i2psam            = 127.0.0.1:7656
+sv2.jd.mining_address = <52 base32 characters>.b32.i2p:0
+```
+
+I2P upstreams are opened through a SAM session of their own. Its destination is
+made for that session, kept nowhere, and accepts nothing, so it is not the
+address the node's I2P peers see. I2P addresses go to the bridge and never to
+the proxy. An onion address without `net.proxy`, an I2P address without
+`net.i2psam`, an I2P address with a nonzero port, an address that is not a
+valid Tor v3 or `.b32.i2p` address, and any other address with port 0 stop
+startup. Opening the stream may take up to 20 seconds through the proxy and 90
+seconds through I2P, on top of `sv2.jd.response_timeout_seconds`.
 
 Both upstream `SetupConnection` messages identify the node (specification
 section 3.6.1): `vendor` is `Knuth` followed by the node's version, for example

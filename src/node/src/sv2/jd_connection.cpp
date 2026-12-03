@@ -8,6 +8,7 @@
 #include <chrono>
 #include <exception>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <tuple>
 #include <type_traits>
@@ -19,7 +20,9 @@
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/connect.hpp>
+#include <asio/detached.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
+#include <asio/experimental/channel.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/read.hpp>
@@ -27,8 +30,12 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 
+#include <kth/infrastructure/config/authority.hpp>
 #include <kth/infrastructure/utility/byte_reader.hpp>
 #include <kth/node/detail/scope_action.hpp>
+#if defined(KTH_WITH_I2P)
+#include <kth/network/sam.hpp>
+#endif
 #if defined(KTH_WITH_SOCKS5)
 #include <kth/network/socks5.hpp>
 #endif
@@ -145,14 +152,54 @@ void jd_connection::stop() {
         stopping_.close();
     };
     detail::scope_action cleanup([&] { close("upstream stopped"); }, true);
-    if (host_.empty() || host_.size() > 255 || port_ == 0
+    // An I2P stream has no port; every other upstream has one.
+    if (host_.empty() || host_.size() > 255 || (port_ == 0) != jd_i2p_host(host_)
         || timeout_.count() <= 0 || timeout_ > std::chrono::minutes(10)) {
         co_return "invalid upstream connection settings";
     }
 
     std::optional<noise_transport> transport;
     auto exchange = [&]() -> ::asio::awaitable<bool> {
-        if ( ! route_.proxy.empty()) {
+        if (jd_i2p_host(host_)) {
+#if defined(KTH_WITH_I2P)
+            if ( ! route_.i2p) {
+                reason = "an .i2p upstream needs net.i2psam";
+                co_return false;
+            }
+            auto const peer = infrastructure::config::authority::parse_from(host_, port_);
+            if ( ! peer || ! peer->is_i2p()) {
+                reason = "invalid upstream connection settings";
+                co_return false;
+            }
+            // The session builds its tunnels after the node starts. Its wait
+            // ends only when it is up or stopped, so it runs on its own, and
+            // this connection takes its answer only within the startup
+            // deadline below.
+            auto const up = std::make_shared<::asio::experimental::channel<
+                void(std::error_code, bool)>>(owner_, 1);
+            ::asio::co_spawn(owner_, [session = route_.i2p, up]() -> ::asio::awaitable<void> {
+                auto const waited = co_await session->wait_ready();
+                (void)up->try_send(std::error_code{}, waited.has_value());
+            }, ::asio::detached);
+            auto [wait_error, session_up] = co_await up->async_receive(
+                ::asio::as_tuple(::asio::use_awaitable));
+            if (wait_error || ! session_up) {
+                reason = "upstream stopped";
+                co_return false;
+            }
+            auto stream = co_await route_.i2p->connect(*peer, route_.i2p_dial_timeout);
+            if ( ! stream) {
+                reason = "upstream connection through I2P failed";
+                co_return false;
+            }
+            socket = std::move(*stream);
+#else
+            // Only a SAM session reaches an I2P destination, and a build
+            // without the feature has none: the parser refuses net.i2psam.
+            reason = "an .i2p upstream needs net.i2psam";
+            co_return false;
+#endif
+        } else if ( ! route_.proxy.empty()) {
 #if defined(KTH_WITH_SOCKS5)
             // The proxy resolves the name. A local lookup would tell a DNS
             // server which pool this node mines for.
@@ -224,10 +271,10 @@ void jd_connection::stop() {
         transport.emplace(*keys, true, max_payload_size);
         co_return true;
     };
-    // A stream through Tor gets its dial allowance first; a direct
+    // A stream through Tor or I2P gets its dial allowance first; a direct
     // connection keeps the one deadline it had.
-    auto const dial_allowance = ! route_.proxy.empty() ? route_.proxy_dial_timeout
-        : std::chrono::milliseconds(0);
+    auto const dial_allowance = jd_i2p_host(host_) ? route_.i2p_dial_timeout
+        : ! route_.proxy.empty() ? route_.proxy_dial_timeout : std::chrono::milliseconds(0);
     ::asio::steady_timer deadline(owner_);
     deadline.expires_after(timeout_ + dial_allowance);
     auto startup_timeout = [&]() -> ::asio::awaitable<void> {
