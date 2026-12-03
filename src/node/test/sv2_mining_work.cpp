@@ -285,10 +285,12 @@ TEST_CASE("Mining coinbase carries the configured tag right after the height", "
     auto const& script = tx.inputs().front().script().bytes();
     REQUIRE(script.size() <= coinbase_script_limit);
     REQUIRE(tx.serialized_size(true) >= 100);
-    // One BIP34 byte for height 1, then the tag, then the four generation bytes.
+    // One BIP34 byte for height 1, then the tag as one data push (its length,
+    // then its bytes), then the four generation bytes.
     REQUIRE(script.front() == 0x51);
-    REQUIRE(script.size() >= 5 + tag.size());
-    REQUIRE(std::equal(tag.begin(), tag.end(), script.begin() + 1));
+    REQUIRE(script.size() >= 6 + tag.size());
+    REQUIRE(script[1] == tag.size());
+    REQUIRE(std::equal(tag.begin(), tag.end(), script.begin() + 2));
     auto const raw = to_data_chunk(tx, true);
     auto const& prefix = jobs.front().coinbase_tx_prefix;
     REQUIRE(std::equal(channel.extranonce_prefix.begin(), channel.extranonce_prefix.end(),

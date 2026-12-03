@@ -58,8 +58,9 @@ inline constexpr size_t max_remembered_shares = 1024;
 inline constexpr size_t max_remembered_requests = 1024;
 inline constexpr size_t extranonce_prefix_size = 12;
 inline constexpr size_t coinbase_script_limit = 100;
-// Longest sv2.coinbase_tag. With the largest BIP34 push, the generation and a
-// 32-byte extranonce it leaves the scriptSig within coinbase_script_limit.
+// Longest sv2.coinbase_tag. Written as one data push (its length, then its
+// bytes), with the largest BIP34 push, the generation and a 32-byte extranonce
+// it leaves the scriptSig within coinbase_script_limit.
 inline constexpr size_t max_coinbase_tag_size = 40;
 
 // Four allocation bytes distinguish channels and renewals across connections;
