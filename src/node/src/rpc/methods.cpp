@@ -50,6 +50,7 @@
 #include <kth/infrastructure/path.hpp>
 #include <kth/node/rpc/mining.hpp>
 #include <kth/node/rpc/query.hpp>
+#include <kth/node/rpc/tx_refusal.hpp>
 #include <kth/node/p2p_node.hpp>
 
 namespace kth::node::rpc {
@@ -1040,7 +1041,73 @@ get_block_header(method_context& ctx, request const& req) {
 
 }
 
-// sendrawtransaction <hexstring> -> the accepted txid, or a reject error.
+// The output `outpoint` names in the confirmed UTXO set at height `tip`, or
+// none when it is not there. "Not resolved" means only that the active versions
+// cannot answer: the older ones are asked with a request of one, and only their
+// miss is absence.
+std::expected<std::optional<blockchain::block_chain::output_info>, rpc_error>
+confirmed_unspent(method_context& ctx, domain::chain::output_point const& outpoint, size_t tip) {
+    auto const unreadable = [] {
+        return kth::fail(make_error(error_code::internal_error,
+            "the UTXO store could not be read"));
+    };
+    auto utxo = ctx.chain.get_utxo(outpoint, tip);
+    if (utxo) {
+        return std::optional{std::move(*utxo)};
+    }
+    if (utxo.error() != database::result_code::not_resolved) {
+        return unreadable();
+    }
+    auto const height = database::to_store_height(tip);
+    if ( ! height) {
+        return kth::fail(make_error(error_code::internal_error,
+            "tip height does not fit the UTXO store"));
+    }
+    auto const& txid = outpoint.hash();
+    std::array<utxoz::lookup_request, 1> const own{utxoz::lookup_request{
+        utxoz::make_outpoint(std::span<uint8_t const, 32>{txid.data(), 32}, outpoint.index()),
+        *height}};
+    auto const resolved = ctx.chain.utxo_resolve(own);
+    if ( ! resolved) {
+        return unreadable();
+    }
+    auto const it = resolved->found.find(own[0].key);
+    if (it == resolved->found.end()) {
+        return std::optional<blockchain::block_chain::output_info>{};
+    }
+    return std::optional{blockchain::block_chain::output_info{
+        it->second.output(), it->second.height(),
+        it->second.median_time_past(), it->second.coinbase()}};
+}
+
+// Whether a block already holds `tx`, as far as the UTXO set can say: one of
+// its outputs is still unspent there. Once every output is spent the set no
+// longer knows the transaction, and it reads as one with missing inputs.
+std::expected<bool, rpc_error> confirmed_with_unspent_output(
+        method_context& ctx, domain::chain::transaction const& tx) {
+    auto const view = ctx.chain.chain_view();
+    if ( ! view || ! view->state) {
+        return kth::fail(make_error(error_code::internal_error,
+            "chain state unavailable"));
+    }
+    auto const hash = tx.hash();
+    for (size_t index = 0; index < tx.outputs().size(); ++index) {
+        auto const utxo = confirmed_unspent(ctx,
+            domain::chain::output_point{hash, uint32_t(index)}, view->connected_tip_height);
+        if ( ! utxo) {
+            return kth::fail(utxo.error());
+        }
+        if (*utxo) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// sendrawtransaction <hexstring> -> the txid once the mempool holds the
+// transaction, also when it already did. A refusal carries the code a
+// broadcaster acts on: -27 when a block already holds it, -25 when its inputs
+// are missing or spent, -26 when it is invalid or against policy.
 // C-API counterpart: kth_chain_sync_organize_transaction.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 send_raw_transaction(method_context& ctx, request const& req) {
@@ -1049,28 +1116,56 @@ send_raw_transaction(method_context& ctx, request const& req) {
         co_return kth::fail(make_error(error_code::invalid_params,
             "sendrawtransaction requires [hexstring]"));
     }
+    auto const undecodable = [] {
+        return kth::fail(make_error(error_code::deserialization_error, "TX decode failed"));
+    };
     auto const raw = decode_base16(args[0]);
     if ( ! raw) {
-        co_return kth::fail(make_error(error_code::invalid_params,
-            "hexstring is not valid hex"));
+        co_return undecodable();
     }
     byte_reader reader(*raw);
     auto tx = domain::chain::transaction::from_data(reader, /*wire*/ true);
-    if ( ! tx) {
-        co_return kth::fail(make_error(error_code::invalid_params,
-            "transaction decode failed"));
+    if ( ! tx || ! reader.is_exhausted()) {
+        co_return undecodable();
     }
 
-    auto const txid = encode_hash(tx->hash());
+    writer txid;
+    txid.value(encode_hash(tx->hash()));
     auto const pooled = std::make_shared<domain::message::transaction>(std::move(*tx));
     auto const ec = co_await ctx.chain.submit_transaction(pooled);
-    if (ec) {
-        co_return kth::fail(make_error(error_code::misc_error, ec.message()));
+    if ( ! ec) {
+        co_return txid.str();
     }
 
-    writer w;
-    w.value(txid);
-    co_return w.str();
+    auto const refusal = classify_refusal(ec);
+    if (refusal == tx_refusal::unanswered) {
+        co_return kth::fail(make_error(error_code::internal_error, ec.message()));
+    }
+    // Admission reports a pooled transaction sent again as a conflict with its
+    // own spends.
+    if (refusal == tx_refusal::already_pooled ||
+        (refusal == tx_refusal::pool_conflict && ctx.chain.mempool_ref().contains(pooled->hash()))) {
+        co_return txid.str();
+    }
+    if (refusal == tx_refusal::pool_conflict) {
+        co_return kth::fail(make_error(error_code::verify_rejected,
+            "txn-mempool-conflict (code 18)"));
+    }
+    // A confirmed transaction is refused for what it is now: its inputs are
+    // spent, by itself, or it is a coinbase. Whatever the refusal, a block
+    // that holds it is the answer.
+    auto const confirmed = confirmed_with_unspent_output(ctx, *pooled);
+    if ( ! confirmed) {
+        co_return kth::fail(confirmed.error());
+    }
+    if (*confirmed) {
+        co_return kth::fail(make_error(error_code::verify_already_in_chain,
+            "transaction already in block chain"));
+    }
+    if (refusal == tx_refusal::missing_inputs) {
+        co_return kth::fail(make_error(error_code::verify_error, "Missing inputs"));
+    }
+    co_return kth::fail(make_error(error_code::verify_rejected, ec.message()));
 }
 
 // testmempoolaccept [rawtx] (allowhighfees) -> whether the mempool would admit
@@ -1166,21 +1261,23 @@ test_mempool_accept(method_context& ctx, request const& req) {
     }
 
     auto const ec = tested.error();
-    // The node could not answer, which says nothing about the transaction.
-    if (ec == error::service_stopped || ec == error::operation_failed ||
-        ec == ::asio::error::operation_aborted) {
-        co_return kth::fail(make_error(error_code::internal_error, ec.message()));
-    }
-    if (ec == error::missing_previous_output) {
-        result.reject_reason = "missing-inputs";
-    } else if (ec == error::duplicate_transaction) {
-        result.reject_reason = "18: txn-already-in-mempool";
-        result.reject_details = ec.message();
-    } else if (ec == error::double_spend_mempool) {
-        result.reject_reason = "18: txn-mempool-conflict";
-        result.reject_details = ec.message();
-    } else {
-        result.reject_reason = ec.message();
+    switch (classify_refusal(ec)) {
+        case tx_refusal::unanswered:
+            co_return kth::fail(make_error(error_code::internal_error, ec.message()));
+        case tx_refusal::missing_inputs:
+            result.reject_reason = "missing-inputs";
+            break;
+        case tx_refusal::already_pooled:
+            result.reject_reason = "18: txn-already-in-mempool";
+            result.reject_details = ec.message();
+            break;
+        case tx_refusal::pool_conflict:
+            result.reject_reason = "18: txn-mempool-conflict";
+            result.reject_details = ec.message();
+            break;
+        case tx_refusal::rejected:
+            result.reject_reason = ec.message();
+            break;
     }
     co_return render_mempool_accept(result);
 }
@@ -1383,44 +1480,21 @@ get_tx_out(method_context& ctx, request const& req) {
         }
     }
 
-    // The confirmed UTXO set at the connected tip. "Not resolved" means only
-    // that the active versions cannot answer: the older ones are asked with a
-    // request of one, and only their miss is absence.
+    // The confirmed UTXO set at the connected tip.
     auto const tip = view->connected_tip_height;
-    auto utxo = ctx.chain.get_utxo(outpoint, tip);
-    if ( ! utxo && utxo.error() == database::result_code::not_resolved) {
-        auto const height = database::to_store_height(tip);
-        if ( ! height) {
-            co_return kth::fail(make_error(error_code::internal_error,
-                "tip height does not fit the UTXO store"));
-        }
-        auto const& txid = outpoint.hash();
-        std::array<utxoz::lookup_request, 1> const own{utxoz::lookup_request{
-            utxoz::make_outpoint(std::span<uint8_t const, 32>{txid.data(), 32}, outpoint.index()),
-            *height}};
-        auto const resolved = ctx.chain.utxo_resolve(own);
-        if ( ! resolved) {
-            co_return kth::fail(make_error(error_code::internal_error,
-                "the UTXO store could not be read"));
-        }
-        auto const it = resolved->found.find(own[0].key);
-        if (it == resolved->found.end()) {
-            co_return none.str();
-        }
-        utxo = blockchain::block_chain::output_info{
-            it->second.output(), it->second.height(),
-            it->second.median_time_past(), it->second.coinbase()};
-    }
+    auto const utxo = confirmed_unspent(ctx, outpoint, tip);
     if ( ! utxo) {
-        co_return kth::fail(make_error(error_code::internal_error,
-            "the UTXO store could not be read"));
+        co_return kth::fail(utxo.error());
+    }
+    if ( ! *utxo) {
+        co_return none.str();
     }
     co_return render_tx_out(view->tip_hash,
-        int64_t(tip - utxo->height + 1), utxo->output, utxo->coinbase, net, flags
+        int64_t(tip - (*utxo)->height + 1), (*utxo)->output, (*utxo)->coinbase, net, flags
 #if defined(KTH_CURRENCY_BCH)
         , int64_t(view->state->ticks().height_to_tick(tip)
-            - view->state->ticks().height_to_tick(utxo->height)
-            + view->state->ticks().block_interval(utxo->height))
+            - view->state->ticks().height_to_tick((*utxo)->height)
+            + view->state->ticks().block_interval((*utxo)->height))
 #endif
     );
 }
