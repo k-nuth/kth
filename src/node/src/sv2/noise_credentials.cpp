@@ -49,17 +49,19 @@ std::expected<noise_keypair, std::string> secret_keypair(detail::posix_noise_fil
     for (auto const& stale : operations.stale_temporaries(path)) {
         (void)operations.unlink(stale);
     }
-    std::expected<hash_digest, std::string> secret = std::unexpected(std::string{});
-    if (create) {
-        secret = detail::load_noise_secret(operations, path,
-            [] { return noise_keypair::generate().secret(); });
-    } else {
+    // Initialized from the reader's own result, never assigned: an
+    // assignment would leave the secret in a temporary that is not wiped.
+    auto secret = [&]() -> std::expected<hash_digest, std::string> {
+        if (create) {
+            return detail::load_noise_secret(operations, path,
+                [] { return noise_keypair::generate().secret(); });
+        }
         auto const fd = operations.open_read(path);
         if (fd == -1) {
             return std::unexpected(detail::noise_file_error("cannot open", path, operations.error()));
         }
-        secret = detail::read_noise_file<32>(operations, fd, path, true);
-    }
+        return detail::read_noise_file<32>(operations, fd, path, true);
+    }();
     if ( ! secret) return std::unexpected(secret.error());
     detail::scope_action erase([&] { pseudo_random::wipe(*secret); }, true);
     hash_digest entropy{};
