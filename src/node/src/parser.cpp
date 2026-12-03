@@ -151,10 +151,18 @@ void add_command_options(CLI::App& app, configuration& cfg) {
         "Display all configuration settings.");
 
 #if defined(KTH_WITH_SV2)
+    // A command, so only on the command line: from a settings file it would
+    // turn every start into a signing run. An empty key is refused, not taken
+    // as no command, which would start the node instead.
     app.add_option("--sv2-sign-certificate", cfg.sv2_sign_certificate,
         "Sign a Noise certificate for this Template Provider static public key (64 hex digits, as "
         "the node logs it) with the authority secret key in sv2.authority_key_file, write it to "
-        "sv2.certificate_file and exit. Run it where the authority key is kept.");
+        "sv2.certificate_file and exit. Run it where the authority key is kept.")
+        ->configurable(false)
+        ->check(CLI::Validator([](std::string& text) -> std::string {
+            if (text.empty()) return "names the static public key to sign";
+            return {};
+        }, "KEY"));
 #endif
 
     app.add_flag("--" KTH_VERSION_VARIABLE ",-v", cfg.version,
