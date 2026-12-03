@@ -12,6 +12,7 @@
 
 #include <kth/domain/version.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_coinbase_tag.hpp>
 #include <kth/node/sv2/jd_messages.hpp>
 #include <kth/node/sv2/primitives.hpp>
 
@@ -129,6 +130,10 @@ std::optional<open_extended_mining_channel_success> const& jd_session::channel()
     return channel_;
 }
 
+std::optional<std::string> const& jd_session::share_chain() const {
+    return share_chain_;
+}
+
 void jd_session::note_hash_rate(float value) {
     hash_rate_ = value;
 }
@@ -142,6 +147,7 @@ std::optional<update_channel> jd_session::hash_rate_update() {
 jd_session::result jd_session::fail(std::string error) {
     state_ = state::closed;
     channel_.reset();
+    share_chain_.reset();
     error_ = std::move(error);
     return {{}, true, false, error_};
 }
@@ -252,8 +258,10 @@ jd_session::result jd_session::process_channel(message_header const& header, byt
         return fail("invalid upstream extended channel");
     }
     channel_ = std::move(*success);
-    state_ = state::ready;
-    return {{}, false, true, {}};
+    // Ready with the channel's first job: only a job shows whether the pool
+    // names its share chain in its coinbase tag.
+    state_ = state::awaiting_job;
+    return {{}, false, false, {}};
 }
 
 bool jd_session::matches_channel(uint32_t id) const {
@@ -270,7 +278,7 @@ jd_session::result jd_session::process_mining(message_header const& header, byte
                 channel_->channel_id) != message->channel_ids.end()) {
             channel_->group_channel_id = message->group_channel_id;
         }
-        return {{}, false, true, {}};
+        return {{}, false, ready(), {}};
     }
     if ( ! header.channel_msg()) return fail("invalid upstream mining frame");
     switch (header.msg_type) {
@@ -301,7 +309,12 @@ jd_session::result jd_session::process_mining(message_header const& header, byte
                 return fail("invalid upstream job");
             }
             // Work selection always uses the node's own template. Pool jobs
-            // carry no selection or activation state into our custom work.
+            // carry no selection or activation state into our custom work,
+            // only whether declared jobs must name the pool's share chain.
+            share_chain_ = share_chain_line(message->coinbase_tx_prefix,
+                message->coinbase_tx_suffix,
+                channel_->extranonce_prefix.size() + size_t{channel_->extranonce_size});
+            if (state_ == state::awaiting_job) state_ = state::ready;
             break;
         }
         case mining_set_new_prev_hash::message_type: {
@@ -334,7 +347,7 @@ jd_session::result jd_session::process_mining(message_header const& header, byte
         default:
             return fail("unexpected upstream mining message");
     }
-    return {{}, false, true, {}};
+    return {{}, false, ready(), {}};
 }
 
 jd_session::result jd_session::process(message_header const& header, byte_span payload) {

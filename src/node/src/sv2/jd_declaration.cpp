@@ -168,6 +168,11 @@ void jd_declaration::use_payout_outputs(bool enabled) {
     payout_outputs_ = enabled;
 }
 
+void jd_declaration::use_coinbase_tag(data_chunk tag) {
+    if (pending()) return;
+    coinbase_tag_ = std::move(tag);
+}
+
 std::optional<mining::declared_work> const& jd_declaration::work() const {
     return work_;
 }

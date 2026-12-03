@@ -20,6 +20,7 @@
 #include <kth/domain/machine/operation.hpp>
 #include <kth/infrastructure/machine/number.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_coinbase_tag.hpp>
 #include <kth/node/sv2/jd_declaration.hpp>
 
 using namespace kth;
@@ -717,6 +718,34 @@ TEST_CASE("sv2 JD payout request carries the token, template and coinbase prefix
     REQUIRE(prefix);
     REQUIRE(request.coinbase_prefix == *prefix);
     REQUIRE(allocation().coinbase_tx_outputs.size() >= output_bytes(paid_outputs()).size());
+}
+
+TEST_CASE("sv2 JD declares the tag set before its start and keeps it while pending", "[sv2 jd]") {
+    auto const tmpl = mining_template();
+    auto const upstream = channel();
+    auto const pool_tag = share_chain_tag("pool", "Knuth", "q7xnyd");
+    jd_declaration state("account.worker", true, data_chunk{'k', 't', 'h'});
+    state.use_payout_outputs(true);
+    state.use_coinbase_tag(pool_tag);
+    REQUIRE(state.start(tmpl, upstream).error.empty());
+    // A payout request and the job built from its answer commit to the same
+    // scriptSig bytes, so a tag set in flight waits for the next declaration.
+    state.use_coinbase_tag(data_chunk{'x'});
+    auto const allocated = process(state, jd_peer::declaration, allocation());
+    REQUIRE(allocated.error.empty());
+    auto const request = decode<request_payout_outputs>(allocated.declaration);
+    auto const prefix = node::mining::payout_coinbase_prefix(tmpl.height, request.request_id,
+        upstream.extranonce_prefix.size(), upstream.extranonce_size, pool_tag);
+    REQUIRE(prefix);
+    REQUIRE(request.coinbase_prefix == *prefix);
+    state.use_coinbase_tag(data_chunk{'x'});
+    auto const declared = process(state, jd_peer::declaration, payout_success(1, paid_outputs(), true));
+    REQUIRE(declared.error.empty());
+    REQUIRE(state.work());
+    REQUIRE(state.work()->coinbase_prefix == *prefix);
+    // The pool reads its chain line back from the declared coinbase.
+    REQUIRE(share_chain_line(state.work()->coinbase_tx_prefix, state.work()->coinbase_tx_suffix,
+        upstream.extranonce_prefix.size() + upstream.extranonce_size) == "q7xnyd");
 }
 
 TEST_CASE("sv2 JD exact payout outputs are the declared coinbase, in order", "[sv2 jd]") {

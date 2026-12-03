@@ -8,11 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <kth/domain/version.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_coinbase_tag.hpp>
 #include <kth/node/sv2/jd_messages.hpp>
 #include <kth/node/sv2/jd_session.hpp>
 
@@ -79,13 +81,62 @@ jd_session opening() {
     return session;
 }
 
-jd_session ready() {
+// A pool job on channel `id`, its coinbase split around the extranonce.
+new_extended_mining_job job(uint32_t id = 7, data_chunk prefix = {1}, data_chunk suffix = {2}) {
+    return {id, 11, std::nullopt, 0x20000000, true, {}, std::move(prefix), std::move(suffix)};
+}
+
+// The share-chain tag text with these lines, split by 0x0F.
+std::string share_chain_text(std::string_view operator_line, std::string_view node_line,
+    std::string_view chain_line) {
+    auto const separator = static_cast<char>(share_chain_tag_separator);
+    std::string text(share_chain_tag_marker);
+    for (auto const line : {operator_line, node_line, chain_line}) {
+        text += separator;
+        text += line;
+    }
+    return text;
+}
+
+// A job on the channel opened() grants, as P2Pool builds it: the height, the
+// extranonce push, then `tag` as one push after the extranonce, in the suffix.
+new_extended_mining_job tagged_job(uint32_t id, std::string_view tag) {
+    size_t const extranonce = opened().extranonce_prefix.size() + opened().extranonce_size;
+    data_chunk script_after{static_cast<uint8_t>(tag.size())};
+    script_after.insert(script_after.end(), tag.begin(), tag.end());
+    data_chunk prefix{2, 0, 0, 0, 1};
+    prefix.insert(prefix.end(), 32, uint8_t{0});
+    prefix.insert(prefix.end(), 4, uint8_t{0xff});
+    // Height 11, then the extranonce push opcode.
+    data_chunk const script_before{0x01, 0x0b, static_cast<uint8_t>(extranonce)};
+    prefix.push_back(static_cast<uint8_t>(script_before.size() + extranonce + script_after.size()));
+    prefix.insert(prefix.end(), script_before.begin(), script_before.end());
+    auto suffix = script_after;
+    // Sequence, no outputs, locktime.
+    suffix.insert(suffix.end(), {0xff, 0xff, 0xff, 0xff, 0x00, 0, 0, 0, 0});
+    return job(id, std::move(prefix), std::move(suffix));
+}
+
+// The channel is open and the upstream waits for the pool's first job.
+jd_session channel_open() {
     auto session = opening();
     auto const response = process(session, opened());
+    REQUIRE_FALSE(response.close);
+    REQUIRE_FALSE(response.ready);
+    REQUIRE(response.response.empty());
+    REQUIRE_FALSE(session.ready());
+    REQUIRE(session.channel().has_value());
+    return session;
+}
+
+jd_session ready() {
+    auto session = channel_open();
+    auto const response = process(session, job());
     REQUIRE_FALSE(response.close);
     REQUIRE(response.ready);
     REQUIRE(session.ready());
     REQUIRE(session.channel().has_value());
+    REQUIRE_FALSE(session.share_chain());
     return session;
 }
 
@@ -196,7 +247,7 @@ TEST_CASE("sv2 jd setup selects the requested mode and opens one extended upstre
         REQUIRE(request.nominal_hash_rate == 0.f);
         REQUIRE(request.max_target == target());
         REQUIRE(request.min_extranonce_size == jd_session::min_extranonce_size);
-        require_silent(process(session, opened()));
+        require_silent(process(session, opened()), false);
         REQUIRE(session.channel()->channel_id == 7);
         REQUIRE(session.channel()->group_channel_id == 9);
         REQUIRE(session.channel()->target == target());
@@ -294,7 +345,7 @@ TEST_CASE("sv2 jd extended channel replies must match and leave bounded extranon
     maximum.extranonce_size = 32;
     maximum.extranonce_prefix.clear();
     auto session = opening();
-    require_silent(process(session, maximum));
+    require_silent(process(session, maximum), false);
 }
 
 TEST_CASE("sv2 jd upstream request fits eight bytes and accepts larger grants", "[sv2 jd]") {
@@ -309,7 +360,7 @@ TEST_CASE("sv2 jd upstream request fits eight bytes and accepts larger grants", 
         success.extranonce_size = size;
         success.extranonce_prefix = {0xa1, 0xb2, 0xc3, 0xd4};
         success.extranonce_prefix.resize(std::min<size_t>(4, 32 - size));
-        require_silent(process(opened_session, success));
+        require_silent(process(opened_session, success), false);
         REQUIRE(opened_session.channel()->extranonce_size == size);
         REQUIRE(opened_session.channel()->extranonce_prefix == success.extranonce_prefix);
     }
@@ -386,6 +437,51 @@ TEST_CASE("sv2 jd upstream jobs do not replace selected work and channel updates
     require_silent(process(session, set_extranonce_prefix{7, data_chunk(prefix_size, 3)}));
     REQUIRE(session.channel()->extranonce_prefix == data_chunk(prefix_size, 3));
     require_closed(session, process(session, set_extranonce_prefix{7, data_chunk(prefix_size + 1, 3)}));
+}
+
+TEST_CASE("sv2 jd mining upstream is ready with its first job and reads the pool share-chain tag", "[sv2 jd]") {
+    // The channel alone leaves the upstream waiting: only a job shows whether
+    // the pool names a share chain that declared jobs must carry.
+    auto session = channel_open();
+    auto updated = target();
+    updated.back() = 0x7f;
+    require_silent(process(session, set_target{7, updated}), false);
+    require_silent(process(session, mining_set_new_prev_hash{7, 11, target(), 1, 0x207fffff}), false);
+    require_silent(process(session, 0xc000, 0x21, {1}), false);
+    require_silent(process(session, set_group_channel{42, {7}}), false);
+    REQUIRE(session.channel()->group_channel_id == 42);
+    REQUIRE(session.channel()->target == updated);
+    REQUIRE_FALSE(session.ready());
+    REQUIRE_FALSE(session.share_chain());
+
+    // A job for the channel's group is the channel's first job too.
+    require_silent(process(session, tagged_job(42, share_chain_text("pool", "p2pool 0.1", "q7xnyd"))));
+    REQUIRE(session.ready());
+    REQUIRE(session.share_chain() == "q7xnyd");
+    // Every job says it again: one without the tag clears it, one naming
+    // another chain replaces it.
+    require_silent(process(session, job()));
+    REQUIRE_FALSE(session.share_chain());
+    require_silent(process(session, tagged_job(7, share_chain_text("", "", "p8xnyd"))));
+    REQUIRE(session.share_chain() == "p8xnyd");
+    // A tag that breaks the pool's rules names no chain.
+    require_silent(process(session, tagged_job(7, share_chain_text("pool", "node", "q7x@yd"))));
+    REQUIRE_FALSE(session.share_chain());
+    require_silent(process(session, tagged_job(7, share_chain_text("pool", "node", "q7xnyd"))));
+    auto const closed = process(session, close_channel{7, "maintenance"});
+    require_closed(session, closed);
+    REQUIRE_FALSE(session.share_chain());
+
+    // Before its first job the upstream still refuses what it refuses once
+    // ready, and a pool that sends no job leaves it waiting.
+    auto other_channel = channel_open();
+    require_closed(other_channel, process(other_channel, job(8)));
+    refuse_incomplete(job(), channel_open);
+    auto closing = channel_open();
+    require_closed(closing, process(closing, close_channel{7, "maintenance"}));
+    auto silent = channel_open();
+    require_silent(process(silent, update_channel_error{7, "max-target-out-of-range"}), false);
+    REQUIRE_FALSE(silent.ready());
 }
 
 TEST_CASE("sv2 jd ready upstream refuses malformed misplaced and unsolicited base messages", "[sv2 jd]") {

@@ -306,12 +306,19 @@ TEST_CASE("Mining coinbase carries the configured tag right after the height", "
     REQUIRE(std::equal(tag.begin(), tag.end(), payout_prefix->begin() + 2));
     REQUIRE(payout_coinbase_prefix(1, 7, 12, 8) != payout_prefix);
 
-    // A tag one byte past the limit builds no work and stops the node at startup.
-    data_chunk const long_tag(max_coinbase_tag_size + 1, 'x');
-    REQUIRE_FALSE(payout_coinbase_prefix(1, 7, 12, 8, long_tag));
+    // A tag one byte past what one push opcode holds builds no work.
+    data_chunk const long_tag(max_coinbase_tag_push_size + 1, 'x');
+    REQUIRE_FALSE(payout_coinbase_prefix(1, 7, 4, 8, long_tag));
     work_engine refused(0x1234, {}, long_tag);
     (void)refused.open(request(1, channel_kind::extended));
     REQUIRE(refused.on_template(tmpl, outputs(tmpl.coinbase_value)).empty());
+    REQUIRE(payout_coinbase_prefix(1, 7, 4, 8, data_chunk(max_coinbase_tag_push_size, 'x')));
+    // A pool's 64-byte share-chain tag fits beside a 20-byte extranonce; the
+    // scriptSig limit still refuses it beside 32 bytes.
+    data_chunk const pool_tag(64, 'x');
+    REQUIRE(payout_coinbase_prefix(1, 7, 12, 8, pool_tag));
+    REQUIRE_FALSE(payout_coinbase_prefix(1, 7, 16, 16, pool_tag));
+    // sv2.coinbase_tag keeps its own limit: one byte past it stops the node at startup.
     data_chunk const longest(max_coinbase_tag_size, 'x');
     REQUIRE(payout_coinbase_prefix(1, 7, 12, 8, longest));
     node::sv2_settings settings;

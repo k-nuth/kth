@@ -264,7 +264,8 @@ Distribution; without `sv2.noise` its frames are plaintext too.
   scriptSig of every coinbase the node builds, for its own Mining channels and
   for jobs it declares to a pool, right after the BIP34 height and before the
   job's four generation bytes and the extranonce, where pools put their text.
-  A longer tag stops the node at startup.
+  A longer tag stops the node at startup. A job declared to a pool whose jobs
+  name a share chain carries that pool's tag instead (see Job Declaration).
 - Standard channels receive `NewMiningJob` with a merkle root computed by the
   node. Extended channels receive `NewExtendedMiningJob` with coinbase prefix
   and suffix, the merkle branch, a unique extranonce prefix and 12 to 32 bytes
@@ -387,7 +388,30 @@ miners to roll. Grants of eight bytes, including behind a four-byte pool prefix,
 and larger grants are accepted when the prefix plus extranonce fits 32 bytes.
 A fixed-version upstream is refused.
 The node retains its own transaction selection; jobs supplied by the pool do
-not replace local work.
+not replace local work. The Mining connection is ready once the channel is open
+and the pool has sent the channel's first job, and no declaration starts
+before that. `sv2.jd.response_timeout_seconds` covers that job as it covers the
+answer to the channel request: a pool that opens the channel and sends no job
+within it ends the attempt, as a pool that does not answer does.
+
+A pool that runs a share chain (P2Pool v2) names the chain in the coinbase tag
+of the jobs it builds: one data push of lines split by 0x0F, `P2Poolv2`, an
+operator line, a node line and a chain line. It refuses a declared job with
+`invalid-coinbase-tag` unless the declared scriptSig carries such a tag after
+the height, with its own chain line. While the pool's latest job carries one,
+each declaration writes the tag
+
+    P2Poolv2 0x0F <sv2.coinbase_tag> 0x0F Knuth <version> 0x0F <chain line>
+
+as one data push right after the BIP34 height, in place of `sv2.coinbase_tag`.
+The chain line is copied from the pool's job, never computed by the node. The
+lines follow the pool's name rules: at most 24 characters on the operator line
+and 23 on the node line, only letters, digits, spaces, `.`, `_` and `-`, and no
+word of 20 or more base58, hex or CashAddr characters, which may be an address.
+A `sv2.coinbase_tag` that breaks them is left out: the operator line stays
+empty and a warning is logged. A declaration keeps the tag it started with, so
+a payout request and the job built from its answer carry the same bytes. A
+pool whose jobs carry no such tag gets `sv2.coinbase_tag`, as before.
 
 Every downstream channel mines on that one upstream channel, so its
 `nominal_hash_rate` is the sum of the `nominal_hash_rate` of every open

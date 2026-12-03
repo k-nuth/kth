@@ -123,7 +123,7 @@ struct coinbase_parts {
 // The tag as one data push: its length, then its bytes. Written raw, the first
 // byte of the text would be read as an opcode (a '/' pushes the next 47 bytes),
 // so a tag reader would find no push holding it. Empty writes nothing. The
-// tag is at most max_coinbase_tag_size bytes, so one byte gives its length.
+// tag is at most max_coinbase_tag_push_size bytes, so one byte gives its length.
 static data_chunk tag_push(data_chunk const& coinbase_tag) {
     if (coinbase_tag.empty()) return {};
     data_chunk out;
@@ -140,7 +140,7 @@ std::optional<coinbase_parts> split_coinbase(size_t height, uint32_t job_id,
     data_chunk const& coinbase_tag, data_chunk const& extranonce_prefix,
     uint16_t extranonce_size, domain::chain::output::list const& outputs) {
     if (outputs.empty() || outputs.size() > max_coinbase_outputs) return std::nullopt;
-    if (coinbase_tag.size() > max_coinbase_tag_size) return std::nullopt;
+    if (coinbase_tag.size() > max_coinbase_tag_push_size) return std::nullopt;
     uint64_t output_bytes = 0;
     for (auto const& output : outputs) {
         output_bytes += output.serialized_size(true);
@@ -244,7 +244,7 @@ std::optional<data_chunk> script_prefix_for(size_t height, uint32_t generation,
     size_t extranonce_prefix_size, uint16_t extranonce_size, data_chunk const& coinbase_tag) {
     if (extranonce_size > 32 || extranonce_prefix_size > 32
         || extranonce_prefix_size + size_t{extranonce_size} > 32
-        || coinbase_tag.size() > max_coinbase_tag_size) {
+        || coinbase_tag.size() > max_coinbase_tag_push_size) {
         return std::nullopt;
     }
     if (height > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return std::nullopt;

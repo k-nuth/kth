@@ -62,6 +62,10 @@ inline constexpr size_t coinbase_script_limit = 100;
 // bytes), with the largest BIP34 push, the generation and a 32-byte extranonce
 // it leaves the scriptSig within coinbase_script_limit.
 inline constexpr size_t max_coinbase_tag_size = 40;
+// Longest tag the coinbase builders write: what a one-byte push opcode holds.
+// A tag a pool asks for in declared jobs may pass sv2.coinbase_tag's limit;
+// the builders still refuse any scriptSig past coinbase_script_limit.
+inline constexpr size_t max_coinbase_tag_push_size = 75;
 
 // Four allocation bytes distinguish channels and renewals across connections;
 // four rollable bytes leave miners 2^32 coinbases and fit an eight-byte grant.

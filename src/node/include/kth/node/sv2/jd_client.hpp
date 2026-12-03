@@ -135,6 +135,11 @@ private:
     void flush_cached();
     // Drop shares and unpushed block proofs from a declaration being replaced.
     void retire_cached();
+    // The tag the next declaration writes after the height: sv2.coinbase_tag,
+    // or, when the pool's jobs name a share chain, that pool's tag with
+    // sv2.coinbase_tag as its operator line and this node's name and version
+    // as its node line.
+    [[nodiscard]] data_chunk declared_tag();
 
     ::asio::strand<::asio::any_io_executor> owner_;
     jd_connection mining_;
@@ -154,6 +159,11 @@ private:
     jd_session mining_session_;
     jd_session declaration_session_;
     jd_declaration jobs_;
+    data_chunk const coinbase_tag_;
+    std::string const tag_operator_;
+    std::string const tag_node_;
+    // The share chain the log last named, so each change is logged once.
+    std::optional<std::string> tagged_chain_;
     blockchain::block_chain* const chain_;
     mining::work_bell* const work_;
     std::chrono::seconds const response_timeout_;

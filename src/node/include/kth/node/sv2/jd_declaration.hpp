@@ -47,6 +47,11 @@ struct jd_declaration {
     [[nodiscard]] result process(jd_peer peer, message_header const& header, byte_span payload);
     // Ignored once a declaration is in flight. The attempt keeps the choice it started with.
     void use_payout_outputs(bool enabled);
+    // The tag the next start() writes after the height: sv2.coinbase_tag, or
+    // the share-chain tag a pool's jobs ask for. Ignored once a declaration is
+    // in flight: a payout request and the job built from its answer commit to
+    // the same scriptSig bytes.
+    void use_coinbase_tag(data_chunk tag);
     [[nodiscard]] bool pending() const;
     [[nodiscard]] std::optional<mining::declared_work> const& work() const;
     // The template last given to start(), kept across a refusal so fallback

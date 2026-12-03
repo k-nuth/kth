@@ -402,6 +402,7 @@ if(KTH_WITH_SV2 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     src/sv2/jd_settings.cpp
     src/sv2/jd_connection.cpp
     src/sv2/jd_session.cpp
+    src/sv2/jd_coinbase_tag.cpp
     src/sv2/jd_messages.cpp
     src/sv2/jd_declaration.cpp
     src/sv2/jd_client.cpp
@@ -420,6 +421,7 @@ if(KTH_WITH_SV2 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     include/kth/node/sv2/jd_settings.hpp
     include/kth/node/sv2/jd_connection.hpp
     include/kth/node/sv2/jd_session.hpp
+    include/kth/node/sv2/jd_coinbase_tag.hpp
     include/kth/node/sv2/jd_messages.hpp
     include/kth/node/sv2/jd_declaration.hpp
     include/kth/node/sv2/jd_client.hpp
@@ -662,6 +664,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
       test/sv2_jd_settings.cpp
       test/sv2_jd_connection.cpp
       test/sv2_jd_session.cpp
+      test/sv2_jd_coinbase_tag.cpp
       test/sv2_jd_messages.cpp
       test/sv2_jd_work.cpp
       test/sv2_jd_declaration.cpp

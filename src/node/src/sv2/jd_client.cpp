@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <limits>
 #include <stdexcept>
 #include <stop_token>
@@ -29,10 +30,12 @@
 #include <spdlog/spdlog.h>
 
 #include <kth/blockchain/interface/block_chain.hpp>
+#include <kth/domain/version.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/infrastructure/utility/assert.hpp>
 #include <kth/node/detail/scope_action.hpp>
 #include <kth/node/sv2/framing.hpp>
+#include <kth/node/sv2/jd_coinbase_tag.hpp>
 #include <kth/node/sv2/jd_messages.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/noise.hpp>
@@ -149,6 +152,9 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         settings.jd.user_identity, settings.jd.mode == "full-template")
     , jobs_(settings.jd.user_identity, settings.jd.mode == "full-template",
         data_chunk(settings.coinbase_tag.begin(), settings.coinbase_tag.end()))
+    , coinbase_tag_(settings.coinbase_tag.begin(), settings.coinbase_tag.end())
+    , tag_operator_(settings.coinbase_tag)
+    , tag_node_(std::format("{} {}", kth::client_name, kth::version))
     , chain_(chain)
     , work_(work)
     , response_timeout_(settings.jd.response_timeout_seconds)
@@ -505,6 +511,7 @@ bool jd_client::dispatch(jd_declaration::result result) {
                     // be flushed under the next job id.
                     retire_cached();
                     last_declared_ = std::chrono::steady_clock::now();
+                    jobs_.use_coinbase_tag(declared_tag());
                     if ( ! dispatch(jobs_.start(std::move(*value), *mining_session_.channel()))) co_return;
                 } else if ((retrying || refreshing) && ! jobs_.pending()) {
                     // No template to declare this time. Keep the wait, or the
@@ -813,6 +820,24 @@ void jd_client::flush_cached() {
             forward_share(proof);
         }
     }
+}
+
+data_chunk jd_client::declared_tag() {
+    auto const& chain = mining_session_.share_chain();
+    if ( ! chain) return coinbase_tag_;
+    if (tagged_chain_ != chain) {
+        tagged_chain_ = chain;
+        spdlog::info("[sv2 jd] Pool names share chain {} in its coinbase tag; declared jobs carry it",
+            *chain);
+        // The pool refuses the whole tag for a line that breaks its name
+        // rules, so such a sv2.coinbase_tag is left out of the tag.
+        if ( ! share_chain_name(tag_operator_, max_share_chain_operator)) {
+            spdlog::warn("[sv2 jd] sv2.coinbase_tag is not a share-chain tag line (at most {} "
+                "letters, digits, spaces, '.', '_' and '-'); the operator line stays empty",
+                max_share_chain_operator);
+        }
+    }
+    return share_chain_tag(tag_operator_, tag_node_, *chain);
 }
 
 void jd_client::retire_cached() {

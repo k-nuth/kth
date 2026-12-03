@@ -39,6 +39,10 @@ struct jd_session {
     // Single use. Empty means the session could not be started.
     [[nodiscard]] data_chunk start();
     [[nodiscard]] result process(message_header const& header, byte_span payload);
+    // A declaration upstream is ready after its setup. A mining upstream is
+    // ready once its extended channel is open and the pool has sent the
+    // channel's first job, which says whether declared jobs must carry the
+    // pool's share-chain tag; the response deadline covers that job too.
     [[nodiscard]] bool ready() const;
     // True only after RequestExtensions.Success lists Requested Payout Outputs.
     [[nodiscard]] bool payout_outputs() const;
@@ -49,6 +53,9 @@ struct jd_session {
     // wait was still open, so a mining timeout is unchanged.
     bool restart_without_extensions();
     [[nodiscard]] std::optional<open_extended_mining_channel_success> const& channel() const;
+    // The chain line of the share-chain tag in the pool's latest job on this
+    // channel (jd_coinbase_tag.hpp), or nothing when that job carries none.
+    [[nodiscard]] std::optional<std::string> const& share_chain() const;
 
     // The downstream channels' summed nominal hash rate (sv2-spec 5.3.2), zero
     // until a miner connects. The channel request carries the value noted last.
@@ -59,7 +66,7 @@ struct jd_session {
 
 private:
     enum class state {
-        idle, awaiting_setup, awaiting_extensions, awaiting_channel, ready, closed
+        idle, awaiting_setup, awaiting_extensions, awaiting_channel, awaiting_job, ready, closed
     };
 
     [[nodiscard]] result fail(std::string error);
@@ -81,6 +88,7 @@ private:
     bool payout_outputs_ = false;
     std::string error_;
     std::optional<open_extended_mining_channel_success> channel_;
+    std::optional<std::string> share_chain_;
     float hash_rate_ = 0;
     // Sent in the channel request or the last UpdateChannel.
     float reported_hash_rate_ = 0;

@@ -42,6 +42,7 @@
 #include <kth/domain/chain/output.hpp>
 #include <kth/domain/chain/script.hpp>
 #include <kth/domain/chain/transaction.hpp>
+#include <kth/domain/version.hpp>
 #include <kth/domain/wallet/cashaddr.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/infrastructure/utility/data.hpp>
@@ -51,6 +52,7 @@
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/jd_client.hpp>
+#include <kth/node/sv2/jd_coinbase_tag.hpp>
 #include <kth/node/sv2/jd_messages.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/noise.hpp>
@@ -325,6 +327,40 @@ node::sv2_settings settings(fake_upstream const& pool, fake_upstream const& jds)
     co_return co_await channel->async_receive(::asio::use_awaitable);
 }
 
+// The share-chain tag text with these lines, split by 0x0F.
+std::string share_chain_text(std::string_view operator_line, std::string_view node_line,
+    std::string_view chain_line) {
+    auto const separator = static_cast<char>(share_chain_tag_separator);
+    std::string text(share_chain_tag_marker);
+    for (auto const line : {operator_line, node_line, chain_line}) {
+        text += separator;
+        text += line;
+    }
+    return text;
+}
+
+// The pool's job on channel 7, shaped as P2Pool builds it: the height, the
+// extranonce push over the channel's 16 bytes (8 assigned, 8 rolled), then
+// `tag` as one push after the extranonce, in the suffix. Empty writes none.
+new_extended_mining_job pool_job(std::string_view tag) {
+    size_t const extranonce = 8 + jd_session::min_extranonce_size;
+    data_chunk script_after;
+    if ( ! tag.empty()) {
+        script_after.push_back(static_cast<uint8_t>(tag.size()));
+        script_after.insert(script_after.end(), tag.begin(), tag.end());
+    }
+    data_chunk prefix{2, 0, 0, 0, 1};
+    prefix.insert(prefix.end(), 32, uint8_t{0});
+    prefix.insert(prefix.end(), 4, uint8_t{0xff});
+    data_chunk const script_before{0x01, 0x02, static_cast<uint8_t>(extranonce)};
+    prefix.push_back(static_cast<uint8_t>(script_before.size() + extranonce + script_after.size()));
+    prefix.insert(prefix.end(), script_before.begin(), script_before.end());
+    auto suffix = script_after;
+    // Sequence, no outputs, locktime.
+    suffix.insert(suffix.end(), {0xff, 0xff, 0xff, 0xff, 0x00, 0, 0, 0, 0});
+    return {7, 1, std::nullopt, 0x20000000, true, {}, std::move(prefix), std::move(suffix)};
+}
+
 struct client_fixture : io_driver {
     fake_upstream pool{*this, 4};
     fake_upstream jds{*this, 5};
@@ -378,11 +414,16 @@ struct client_fixture : io_driver {
         return request;
     }
 
-    void accept(open_extended_mining_channel const& request) {
-        hash_digest target;
-        target.fill(0xff);
-        pool.send(open_extended_mining_channel_success{request.request_id, 7, target,
-            jd_session::min_extranonce_size, data_chunk(8, 0x12), 8});
+    // The channel, then its first job, which names the pool's share chain when
+    // `pool_tag` is not empty. The mining upstream is ready only with that job.
+    void accept(open_extended_mining_channel const& request, bool job = true,
+        std::string_view pool_tag = {}, hash_digest const* target = nullptr) {
+        hash_digest all;
+        all.fill(0xff);
+        pool.send(open_extended_mining_channel_success{request.request_id, 7,
+            target == nullptr ? all : *target, jd_session::min_extranonce_size,
+            data_chunk(8, 0x12), 8});
+        if (job) pool.send(pool_job(pool_tag));
     }
 
     void finished(bool success) {
@@ -795,7 +836,7 @@ void answer_extensions(client_fixture& fixture, bool grant) {
 }
 
 void handshake_upstreams(client_fixture& fixture, bool full, hash_digest const* target = nullptr,
-    bool grant = false) {
+    bool grant = false, std::string_view pool_tag = {}) {
     fixture.pool.handshake();
     fixture.jds.handshake();
     (void)fixture.pool.receive<setup_connection>();
@@ -805,12 +846,7 @@ void handshake_upstreams(client_fixture& fixture, bool full, hash_digest const* 
     fixture.jds.send(setup_connection_success{2, 0});
     answer_extensions(fixture, grant);
     auto const request = fixture.open();
-    if (target == nullptr) {
-        fixture.accept(request);
-        return;
-    }
-    fixture.pool.send(open_extended_mining_channel_success{request.request_id, 7, *target,
-        jd_session::min_extranonce_size, data_chunk(8, 0x12), 8});
+    fixture.accept(request, true, pool_tag, target);
 }
 
 struct declared_template {
@@ -1051,8 +1087,9 @@ struct payout_round {
     downstream_work pooled;
 };
 
+// `tag` is the push the declared scriptSig carries after the height.
 payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool full,
-    bool exact, size_t height) {
+    bool exact, size_t height, data_chunk const& tag = {}) {
     REQUIRE(height > 0);
     auto const allocation = fixture.jds.receive<allocate_mining_job_token>();
     REQUIRE(allocation.user_identifier == "account.worker");
@@ -1068,7 +1105,7 @@ payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool fu
     REQUIRE(request.prev_hash == miner.work.prev.prev_hash);
     REQUIRE(request.nbits == miner.work.prev.nbits);
     auto const prefix = node::mining::payout_coinbase_prefix(height, request.request_id,
-        8, jd_session::min_extranonce_size);
+        8, jd_session::min_extranonce_size, tag);
     REQUIRE(prefix);
     REQUIRE(request.coinbase_prefix == *prefix);
 
@@ -1231,12 +1268,15 @@ TEST_CASE("sv2 JD client stop before run wakes readiness and malformed endpoint 
     }
 }
 
-TEST_CASE("sv2 JD silent setup or channel closes both upstreams while solo jobs keep their payout", "[sv2 jd]") {
-    enum class silence { pool_setup, jds_setup, pool_channel };
+TEST_CASE("sv2 JD silent setup, channel or first job closes both upstreams while solo jobs keep their payout", "[sv2 jd]") {
+    enum class silence { pool_setup, jds_setup, pool_channel, pool_job };
     auto stage = silence::pool_setup;
     SECTION("pool setup") {}
     SECTION("JDS setup") { stage = silence::jds_setup; }
     SECTION("pool channel") { stage = silence::pool_channel; }
+    // The channel opens but the pool sends no job: the channel request's
+    // deadline still runs, as only a job makes the mining upstream ready.
+    SECTION("pool job") { stage = silence::pool_job; }
     auto chain = std::make_shared<test::chain_fixture>("sv2_jd_solo", 0);
     client_fixture fixture;
     REQUIRE(chain->created());
@@ -1286,7 +1326,7 @@ TEST_CASE("sv2 JD silent setup or channel closes both upstreams while solo jobs 
     }
     if (stage != silence::pool_setup) {
         auto const request = fixture.open();
-        if (stage != silence::pool_channel) fixture.accept(request);
+        if (stage != silence::pool_channel) fixture.accept(request, stage != silence::pool_job);
     }
     std::string error;
     auto const payout = node::mining::payout_from_address(configuration.mining.address,
@@ -1760,6 +1800,58 @@ TEST_CASE("sv2 JD granted payout outputs are what downstream miners and the pool
     auto const tip = chain->chain().chain_view();
     REQUIRE(tip);
     auto const round = complete_payout(fixture, miner, full, exact, tip->connected_tip_height + 1);
+    fixture.pool.send(set_custom_mining_job_success{round.custom.channel_id,
+        round.custom.request_id, 77});
+    auto quiet = fixture.begin_read(fixture.pool.socket, 1);
+    CHECK_FALSE(fixture.wait_until([&] { return quiet->done; }, 300ms));
+}
+
+TEST_CASE("sv2 JD declares the pool's share-chain tag after the height", "[sv2 jd]") {
+    // A pool that runs a share chain names it in the tag of its jobs and
+    // refuses a declared job without a tag naming the same chain.
+    std::string const chain_line = "q7xnyd";
+    std::string coinbase_tag = "CyberAshven";
+    std::string operator_line = coinbase_tag;
+    bool tagged = true;
+    char const* name = "sv2_jd_tag_operator";
+    SECTION("sv2.coinbase_tag is the operator line") {}
+    SECTION("a coinbase tag the pool would refuse leaves the operator line empty") {
+        coinbase_tag = "/CyberAshven Knuth/";
+        operator_line.clear();
+        name = "sv2_jd_tag_refused";
+    }
+    SECTION("a pool without a share-chain tag gets sv2.coinbase_tag") {
+        tagged = false;
+        name = "sv2_jd_tag_none";
+    }
+    captured_log log;
+    auto chain = started_chain(name);
+    client_fixture fixture;
+    auto configuration = settings(fixture.pool, fixture.jds);
+    configuration.coinbase_tag = coinbase_tag;
+    provider_run provider(fixture, configuration, chain);
+    handshake_upstreams(fixture, true, nullptr, true,
+        tagged ? share_chain_text("pool", "p2pool 0.1", chain_line) : std::string{});
+    miner_link miner(fixture, provider.port);
+    auto const tip = chain->chain().chain_view();
+    REQUIRE(tip);
+
+    // The node line names this build; one the pool's rules refuse is left empty.
+    auto node_line = std::string(kth::client_name) + " " + std::string(kth::version);
+    if ( ! share_chain_name(node_line, max_share_chain_node)) node_line.clear();
+    auto const expected = share_chain_text(operator_line, node_line, chain_line);
+    auto const declared = tagged ? data_chunk(expected.begin(), expected.end())
+        : data_chunk(coinbase_tag.begin(), coinbase_tag.end());
+    if (tagged) REQUIRE(declared == share_chain_tag(coinbase_tag, node_line, chain_line));
+    auto const round = complete_payout(fixture, miner, true, true, tip->connected_tip_height + 1,
+        declared);
+    // The pool reads the chain line back from the job declared to it.
+    auto const read = share_chain_line(round.declaration.coinbase_tx_prefix,
+        round.declaration.coinbase_tx_suffix, 8 + jd_session::min_extranonce_size);
+    if (tagged) REQUIRE(read == chain_line);
+    else REQUIRE_FALSE(read);
+    REQUIRE(log.count("names share chain q7xnyd") == (tagged ? 1u : 0u));
+    REQUIRE(log.count("the operator line stays empty") == (tagged && operator_line.empty() ? 1u : 0u));
     fixture.pool.send(set_custom_mining_job_success{round.custom.channel_id,
         round.custom.request_id, 77});
     auto quiet = fixture.begin_read(fixture.pool.socket, 1);
