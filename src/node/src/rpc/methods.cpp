@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <array>
@@ -23,6 +24,7 @@
 
 
 #include <asio/awaitable.hpp>
+#include <asio/error.hpp>
 #include <simdjson.h>
 
 #include <kth/blockchain/interface/block_chain.hpp>
@@ -48,6 +50,7 @@
 #include <kth/infrastructure/path.hpp>
 #include <kth/node/rpc/mining.hpp>
 #include <kth/node/rpc/query.hpp>
+#include <kth/node/rpc/tx_refusal.hpp>
 #include <kth/node/p2p_node.hpp>
 
 namespace kth::node::rpc {
@@ -220,10 +223,44 @@ get_block_template_light(method_context& ctx, request const& /*req*/) {
 #endif
 }
 
+// BIP22 long polling: hold a getblocktemplate whose longpollid names `watched`
+// until the template it names is out of date. A new tip ends the hold at once;
+// a mempool change ends it once ctx.longpoll_wait has passed since the
+// request. It also ends when the request's connection is gone.
+//
+// Nothing polls. The server wakes the request when the tip or the mempool
+// changes, and the tip and the mempool generation are read again from the
+// chain each time, so it does not matter which change woke it or how many.
+::asio::awaitable<void> wait_for_new_template(method_context& ctx, longpoll_state const& watched) {
+    auto const deadline = std::chrono::steady_clock::now() + ctx.longpoll_wait;
+    for (;;) {
+        // Before the read below, so a change after that read ends the wait.
+        auto const watching = watch_work(ctx);
+        auto const view = ctx.chain.chain_view();
+        if ( ! view || view->tip_hash != watched.tip) {
+            co_return;
+        }
+        auto const pool_changed =
+            ctx.chain.mempool_ref().generation() != watched.mempool_generation;
+        auto const now = std::chrono::steady_clock::now();
+        if (now >= deadline && (pool_changed || ! watching)) {
+            // Without a server nothing wakes the request after its deadline.
+            co_return;
+        }
+        // Until the deadline it bounds the wait; past it only a change does.
+        auto const until = now < deadline
+            ? deadline : std::chrono::steady_clock::time_point::max();
+        if (co_await wait_for_work(ctx, watching, until) == wake::connection_closed) {
+            co_return;
+        }
+    }
+}
+
 // getblocktemplate [template_request] -> the next-block template with its
 // transactions in full (BIP22), for pools that build and submit whole blocks.
 // Only "template" mode; "proposal" is refused. The request's capabilities and
-// rules ask for nothing this template leaves out.
+// rules ask for nothing this template leaves out. A request that sends back a
+// template's longpollid is held until that template is out of date.
 // C-API counterpart: kth_chain_async_fetch_mining_template.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_block_template(method_context& ctx, request const& req) {
@@ -240,6 +277,7 @@ get_block_template(method_context& ctx, request const& req) {
         co_return invalid_params();
     }
     size_t count = 0;
+    std::optional<std::string> longpollid;
     for (auto element : params) {
         simdjson::ondemand::object request_object;
         if (count++ != 0 || element.get_object().get(request_object) != simdjson::SUCCESS) {
@@ -256,10 +294,32 @@ get_block_template(method_context& ctx, request const& req) {
                     "only template mode is supported"));
             }
         }
+        std::string_view id;
+        auto const id_error = request_object["longpollid"].get_string().get(id);
+        if (id_error != simdjson::NO_SUCH_FIELD) {
+            if (id_error != simdjson::SUCCESS) {
+                co_return invalid_params();
+            }
+            longpollid.emplace(id);
+        }
+    }
+
+    // An id that names another tip, or no state this node gave out, is
+    // answered at once.
+    //
+    // The client holds the template of the id it sent, so the answer to its
+    // long poll is a later one: not that one again out of the template cache.
+    std::optional<uint64_t> held_generation;
+    if (longpollid) {
+        auto const watched = parse_longpollid(*longpollid);
+        if (watched) {
+            co_await wait_for_new_template(ctx, *watched);
+            held_generation = watched->mempool_generation;
+        }
     }
 
     auto const tmpl = co_await ctx.chain.fetch_mining_template(
-        blockchain::default_coinbase_reserve_size);
+        blockchain::default_coinbase_reserve_size, std::nullopt, held_generation);
     if ( ! tmpl) {
         co_return kth::fail(from_code(tmpl.error()));
     }
@@ -516,6 +576,25 @@ get_best_block_hash(method_context& ctx, request const& /*req*/) {
     co_return w.str();
 }
 
+// The hash of the connected block at `height`, which is at most the connected
+// tip height of `view`. The header store runs ahead of the connected chain
+// while blocks download, and is rewritten from the fork point before a
+// reorganization connects anything, so it is taken from the connected tip's
+// ancestry instead.
+std::expected<hash_digest, rpc_error> connected_hash_at(blockchain::block_chain& chain,
+    blockchain::block_chain::published_chain_view const& view, size_t height) {
+    auto const& index = chain.headers();
+    auto const tip = index.find(view.tip_hash);
+    auto const found = tip == blockchain::header_index::null_index
+        ? blockchain::header_index::null_index
+        : index.get_ancestor(tip, int32_t(height));
+    if (found == blockchain::header_index::null_index) {
+        return kth::fail(make_error(error_code::internal_error,
+            "connected chain not in the header index"));
+    }
+    return index.get_hash(found);
+}
+
 // getblockhash <height> -> the hash of the connected block at that height.
 // The header store runs ahead of the connected chain while blocks download,
 // and is rewritten from the fork point before a reorganization connects
@@ -539,17 +618,12 @@ get_block_hash(method_context& ctx, request const& req) {
         co_return kth::fail(make_error(error_code::invalid_params,
             "block height out of range"));
     }
-    auto const& index = ctx.chain.headers();
-    auto const tip = index.find(view->tip_hash);
-    auto const found = tip == blockchain::header_index::null_index
-        ? blockchain::header_index::null_index
-        : index.get_ancestor(tip, int32_t(*height));
-    if (found == blockchain::header_index::null_index) {
-        co_return kth::fail(make_error(error_code::internal_error,
-            "connected chain not in the header index"));
+    auto const hash = connected_hash_at(ctx.chain, *view, *height);
+    if ( ! hash) {
+        co_return kth::fail(hash.error());
     }
     writer w;
-    w.value(encode_hash(index.get_hash(found)));
+    w.value(encode_hash(*hash));
     co_return w.str();
 }
 
@@ -658,7 +732,8 @@ get_network_hash_ps(method_context& ctx, request const& req) {
 }
 
 // getblockchaininfo -> chain, heights, best block hash, difficulty, median time
-// past, sync state, chain work, and the size of the block and undo files.
+// past, sync state, chain work, the size of the block and undo files, and
+// whether the node prunes them.
 // C-API counterpart: kth_chain_sync_mining_info (+ sync_block_hash).
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_blockchain_info(method_context& ctx, request const& /*req*/) {
@@ -677,6 +752,18 @@ get_blockchain_info(method_context& ctx, request const& /*req*/) {
 
     auto const chain_work = ctx.chain.headers().total_chain_work(view->tip_hash);
 
+    // A pruning node (db.prune_keep_blocks not zero) removes the block files
+    // below the blocks it keeps, and tells from which height it still holds
+    // every block up to the connected tip.
+    auto const pruned = ctx.chain.prune_keep_blocks() != 0;
+    std::optional<size_t> prune_height;
+    if (pruned) {
+        auto const& index = ctx.chain.headers();
+        auto const tip = index.find(view->tip_hash);
+        if (tip != blockchain::header_index::null_index) {
+            prune_height = lowest_stored_height(index, tip);
+        }
+    }
 
 #if defined(KTH_CURRENCY_BCH)
     auto const progress = progress_for(ctx.chain, view->tip_hash, view->connected_tip_height, view);
@@ -697,6 +784,8 @@ get_blockchain_info(method_context& ctx, request const& /*req*/) {
 #if defined(KTH_CURRENCY_BCH)
         , .progress = *progress
 #endif
+        , .pruned = pruned
+        , .prune_height = prune_height
     });
 }
 
@@ -999,20 +1088,67 @@ get_block(method_context& ctx, request const& req) {
         view->state->network(), view->state->enabled_flags(), args->patterns, fees);
 }
 
-// getblockheader <blockhash> [verbose=true] -> the header fields with its
-// height and confirmations, or with verbose=false the 80-byte serialized
+// getblockheader's first argument, as BCHN takes it: a block hash, or a JSON
+// number, the height of a connected block (the one getblockhash names). A
+// negative height and one past the connected tip are invalid parameters.
+std::expected<hash_digest, rpc_error> header_target(blockchain::block_chain& chain,
+    request const& req) {
+    auto const missing = [] {
+        return kth::fail(make_error(error_code::invalid_params,
+            "getblockheader requires [blockhash or height]"));
+    };
+    simdjson::ondemand::parser parser;
+    simdjson::padded_string padded(req.params);
+    simdjson::ondemand::document doc;
+    simdjson::ondemand::array args;
+    simdjson::ondemand::value first;
+    simdjson::ondemand::json_type type;
+    if ( ! req.params.empty() &&
+        parser.iterate(padded).get(doc) == simdjson::SUCCESS &&
+        doc.get_array().get(args) == simdjson::SUCCESS &&
+        args.at(0).get(first) == simdjson::SUCCESS &&
+        first.type().get(type) == simdjson::SUCCESS &&
+        type == simdjson::ondemand::json_type::number) {
+        int64_t height = 0;
+        if (first.get_int64().get(height) != simdjson::SUCCESS) {
+            return kth::fail(make_error(error_code::invalid_params, "height must be an integer"));
+        }
+        if (height < 0) {
+            return kth::fail(make_error(error_code::invalid_parameter,
+                fmt::format("Target block height {} is negative", height)));
+        }
+        auto const view = chain.chain_view();
+        if ( ! view) {
+            return kth::fail(make_error(error_code::internal_error, "chain state unavailable"));
+        }
+        if (uint64_t(height) > view->connected_tip_height) {
+            return kth::fail(make_error(error_code::invalid_parameter,
+                fmt::format("Target block height {} after current tip {}", height,
+                    view->connected_tip_height)));
+        }
+        return connected_hash_at(chain, *view, size_t(height));
+    }
+
+    auto const strings = params_strings(req.params);
+    if (strings.empty() || strings[0].empty()) {
+        return missing();
+    }
+    auto const hash = decode_hash(strings[0]);
+    if ( ! hash) {
+        return kth::fail(make_error(error_code::invalid_params, "invalid block hash"));
+    }
+    return *hash;
+}
+
+// getblockheader <blockhash|height> [verbose=true] -> the header fields with
+// its height and confirmations, or with verbose=false the 80-byte serialized
 // header as hex.
 // C-API counterpart: kth_chain_sync_block_header_by_hash.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_block_header(method_context& ctx, request const& req) {
-    auto const args = params_strings(req.params);
-    if (args.empty() || args[0].empty()) {
-        co_return kth::fail(make_error(error_code::invalid_params,
-            "getblockheader requires [blockhash]"));
-    }
-    auto const hash = decode_hash(args[0]);
+    auto const hash = header_target(ctx.chain, req);
     if ( ! hash) {
-        co_return kth::fail(make_error(error_code::invalid_params, "invalid block hash"));
+        co_return kth::fail(hash.error());
     }
     auto const verbose = params_bool(req.params, 1, /*fallback*/ true);
     if ( ! verbose) {
@@ -1021,6 +1157,11 @@ get_block_header(method_context& ctx, request const& req) {
     }
     auto const result = co_await ctx.chain.fetch_block_header(*hash);
     if ( ! result) {
+        // A header the node does not have is -5, as for getblock.
+        if (result.error() == error::not_found) {
+            co_return kth::fail(make_error(error_code::invalid_address_or_key,
+                "Block not found"));
+        }
         co_return kth::fail(from_code(result.error()));
     }
     if ( ! *verbose) {
@@ -1042,7 +1183,73 @@ get_block_header(method_context& ctx, request const& req) {
 
 }
 
-// sendrawtransaction <hexstring> -> the accepted txid, or a reject error.
+// The output `outpoint` names in the confirmed UTXO set at height `tip`, or
+// none when it is not there. "Not resolved" means only that the active versions
+// cannot answer: the older ones are asked with a request of one, and only their
+// miss is absence.
+std::expected<std::optional<blockchain::block_chain::output_info>, rpc_error>
+confirmed_unspent(method_context& ctx, domain::chain::output_point const& outpoint, size_t tip) {
+    auto const unreadable = [] {
+        return kth::fail(make_error(error_code::internal_error,
+            "the UTXO store could not be read"));
+    };
+    auto utxo = ctx.chain.get_utxo(outpoint, tip);
+    if (utxo) {
+        return std::optional{std::move(*utxo)};
+    }
+    if (utxo.error() != database::result_code::not_resolved) {
+        return unreadable();
+    }
+    auto const height = database::to_store_height(tip);
+    if ( ! height) {
+        return kth::fail(make_error(error_code::internal_error,
+            "tip height does not fit the UTXO store"));
+    }
+    auto const& txid = outpoint.hash();
+    std::array<utxoz::lookup_request, 1> const own{utxoz::lookup_request{
+        utxoz::make_outpoint(std::span<uint8_t const, 32>{txid.data(), 32}, outpoint.index()),
+        *height}};
+    auto const resolved = ctx.chain.utxo_resolve(own);
+    if ( ! resolved) {
+        return unreadable();
+    }
+    auto const it = resolved->found.find(own[0].key);
+    if (it == resolved->found.end()) {
+        return std::optional<blockchain::block_chain::output_info>{};
+    }
+    return std::optional{blockchain::block_chain::output_info{
+        it->second.output(), it->second.height(),
+        it->second.median_time_past(), it->second.coinbase()}};
+}
+
+// Whether a block already holds `tx`, as far as the UTXO set can say: one of
+// its outputs is still unspent there. Once every output is spent the set no
+// longer knows the transaction, and it reads as one with missing inputs.
+std::expected<bool, rpc_error> confirmed_with_unspent_output(
+        method_context& ctx, domain::chain::transaction const& tx) {
+    auto const view = ctx.chain.chain_view();
+    if ( ! view || ! view->state) {
+        return kth::fail(make_error(error_code::internal_error,
+            "chain state unavailable"));
+    }
+    auto const hash = tx.hash();
+    for (size_t index = 0; index < tx.outputs().size(); ++index) {
+        auto const utxo = confirmed_unspent(ctx,
+            domain::chain::output_point{hash, uint32_t(index)}, view->connected_tip_height);
+        if ( ! utxo) {
+            return kth::fail(utxo.error());
+        }
+        if (*utxo) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// sendrawtransaction <hexstring> -> the txid once the mempool holds the
+// transaction, also when it already did. A refusal carries the code a
+// broadcaster acts on: -27 when a block already holds it, -25 when its inputs
+// are missing or spent, -26 when it is invalid or against policy.
 // C-API counterpart: kth_chain_sync_organize_transaction.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 send_raw_transaction(method_context& ctx, request const& req) {
@@ -1051,28 +1258,170 @@ send_raw_transaction(method_context& ctx, request const& req) {
         co_return kth::fail(make_error(error_code::invalid_params,
             "sendrawtransaction requires [hexstring]"));
     }
+    auto const undecodable = [] {
+        return kth::fail(make_error(error_code::deserialization_error, "TX decode failed"));
+    };
     auto const raw = decode_base16(args[0]);
     if ( ! raw) {
-        co_return kth::fail(make_error(error_code::invalid_params,
-            "hexstring is not valid hex"));
+        co_return undecodable();
     }
     byte_reader reader(*raw);
     auto tx = domain::chain::transaction::from_data(reader, /*wire*/ true);
-    if ( ! tx) {
-        co_return kth::fail(make_error(error_code::invalid_params,
-            "transaction decode failed"));
+    if ( ! tx || ! reader.is_exhausted()) {
+        co_return undecodable();
     }
 
-    auto const txid = encode_hash(tx->hash());
+    writer txid;
+    txid.value(encode_hash(tx->hash()));
     auto const pooled = std::make_shared<domain::message::transaction>(std::move(*tx));
     auto const ec = co_await ctx.chain.submit_transaction(pooled);
-    if (ec) {
-        co_return kth::fail(make_error(error_code::misc_error, ec.message()));
+    if ( ! ec) {
+        co_return txid.str();
     }
 
-    writer w;
-    w.value(txid);
-    co_return w.str();
+    auto const refusal = classify_refusal(ec);
+    if (refusal == tx_refusal::unanswered) {
+        co_return kth::fail(make_error(error_code::internal_error, ec.message()));
+    }
+    // Admission reports a pooled transaction sent again as a conflict with its
+    // own spends.
+    if (refusal == tx_refusal::already_pooled ||
+        (refusal == tx_refusal::pool_conflict && ctx.chain.mempool_ref().contains(pooled->hash()))) {
+        co_return txid.str();
+    }
+    if (refusal == tx_refusal::pool_conflict) {
+        co_return kth::fail(make_error(error_code::verify_rejected,
+            "txn-mempool-conflict (code 18)"));
+    }
+    // A confirmed transaction is refused for what it is now: its inputs are
+    // spent, by itself, or it is a coinbase. Whatever the refusal, a block
+    // that holds it is the answer.
+    auto const confirmed = confirmed_with_unspent_output(ctx, *pooled);
+    if ( ! confirmed) {
+        co_return kth::fail(confirmed.error());
+    }
+    if (*confirmed) {
+        co_return kth::fail(make_error(error_code::verify_already_in_chain,
+            "transaction already in block chain"));
+    }
+    if (refusal == tx_refusal::missing_inputs) {
+        co_return kth::fail(make_error(error_code::verify_error, "Missing inputs"));
+    }
+    co_return kth::fail(make_error(error_code::verify_rejected, ec.message()));
+}
+
+// testmempoolaccept [rawtx] (allowhighfees) -> whether the mempool would admit
+// the transaction. It runs the checks sendrawtransaction runs, through the
+// same admission path, but the transaction is neither added to the pool nor
+// announced. One transaction per call. allowhighfees is accepted and changes
+// nothing: the node sets no maximum fee. A refusal names missing inputs, a
+// transaction the pool already holds, or a conflict with a pooled spend, the
+// last two with BIP61's code 18 (duplicate); any other refusal is the node's
+// own reason.
+// C-API counterpart: none yet (kth_chain_transaction_validate does not apply
+// the pool's first-seen rule).
+::asio::awaitable<std::expected<std::string, rpc_error>>
+test_mempool_accept(method_context& ctx, request const& req) {
+    auto const invalid_params = [] {
+        return kth::fail(make_error(error_code::invalid_params,
+            "testmempoolaccept requires [[rawtx]] and an optional allowhighfees boolean"));
+    };
+    simdjson::ondemand::parser parser;
+    simdjson::padded_string padded(req.params.empty() ? std::string_view{"[]"} : req.params);
+    simdjson::ondemand::document doc;
+    simdjson::ondemand::array params;
+    if (parser.iterate(padded).get(doc) != simdjson::SUCCESS ||
+        doc.get_array().get(params) != simdjson::SUCCESS) {
+        co_return invalid_params();
+    }
+    std::string rawtx;
+    size_t transactions = 0;
+    size_t count = 0;
+    for (auto element : params) {
+        simdjson::ondemand::value value;
+        if (element.get(value) != simdjson::SUCCESS) {
+            co_return invalid_params();
+        }
+        if (count == 0) {
+            simdjson::ondemand::array rawtxs;
+            if (value.get_array().get(rawtxs) != simdjson::SUCCESS) {
+                co_return invalid_params();
+            }
+            for (auto entry : rawtxs) {
+                std::string_view text;
+                if (entry.get_string().get(text) != simdjson::SUCCESS) {
+                    co_return invalid_params();
+                }
+                if (transactions++ == 0) {
+                    rawtx.assign(text);
+                }
+            }
+        } else if (count == 1) {
+            simdjson::ondemand::json_type type;
+            if (value.type().get(type) != simdjson::SUCCESS ||
+                (type != simdjson::ondemand::json_type::boolean &&
+                 type != simdjson::ondemand::json_type::null)) {
+                co_return invalid_params();
+            }
+        } else {
+            co_return invalid_params();
+        }
+        ++count;
+    }
+    if (count == 0) {
+        co_return invalid_params();
+    }
+    if (transactions != 1) {
+        co_return kth::fail(make_error(error_code::invalid_parameter,
+            "testmempoolaccept takes exactly one transaction"));
+    }
+
+    auto const raw = decode_base16(rawtx);
+    if ( ! raw) {
+        co_return kth::fail(make_error(error_code::deserialization_error,
+            "rawtx is not valid hex"));
+    }
+    byte_reader reader(*raw);
+    auto tx = domain::chain::transaction::from_data(reader, /*wire*/ true);
+    if ( ! tx || ! reader.is_exhausted()) {
+        co_return kth::fail(make_error(error_code::deserialization_error,
+            "rawtx is not a decodable transaction"));
+    }
+
+    auto const pooled = std::make_shared<domain::message::transaction>(std::move(*tx));
+    auto const tested = co_await ctx.chain.test_accept(pooled);
+
+    mempool_accept_result result{.txid = pooled->hash(), .allowed = tested.has_value()};
+    if (tested) {
+        result.size = pooled->serialized_size(true);
+        // What the mempool prices: the size, or the signature checks it
+        // yields at 50 bytes each if they weigh more.
+        result.vsize = blockchain::virtual_size(result.size, *tested);
+        // Validation filled in the prevouts, so the fee is known now.
+        result.fee = pooled->fees();
+        co_return render_mempool_accept(result);
+    }
+
+    auto const ec = tested.error();
+    switch (classify_refusal(ec)) {
+        case tx_refusal::unanswered:
+            co_return kth::fail(make_error(error_code::internal_error, ec.message()));
+        case tx_refusal::missing_inputs:
+            result.reject_reason = "missing-inputs";
+            break;
+        case tx_refusal::already_pooled:
+            result.reject_reason = "18: txn-already-in-mempool";
+            result.reject_details = ec.message();
+            break;
+        case tx_refusal::pool_conflict:
+            result.reject_reason = "18: txn-mempool-conflict";
+            result.reject_details = ec.message();
+            break;
+        case tx_refusal::rejected:
+            result.reject_reason = ec.message();
+            break;
+    }
+    co_return render_mempool_accept(result);
 }
 
 // validateaddress <address> -> whether it is a P2PKH or P2SH address of this
@@ -1117,6 +1466,47 @@ validate_address(method_context& ctx, request const& req) {
             "chain state unavailable"));
     }
     co_return render_validate_address(address, view->state->network());
+}
+
+// getindexinfo [index_name] -> the indexes the node runs, keyed by name, each
+// with whether it is synced and the height it has reached; with a name, only
+// that one. kth keeps no transaction, coin statistics or block filter index
+// (compact filters are built from the block when asked for), so the answer is
+// always an empty object. The name, when given, is a string or null, as other
+// Bitcoin Cash nodes take it; anything else is refused rather than answered.
+// C-API counterpart: none; there is no index to describe.
+::asio::awaitable<std::expected<std::string, rpc_error>>
+get_index_info(method_context& /*ctx*/, request const& req) {
+    auto const invalid_params = [] {
+        return kth::fail(make_error(error_code::invalid_params,
+            "getindexinfo takes no argument or [index_name]"));
+    };
+    if ( ! req.params.empty()) {
+        simdjson::ondemand::parser parser;
+        simdjson::padded_string padded(req.params);
+        simdjson::ondemand::document document;
+        simdjson::ondemand::array args;
+        if (parser.iterate(padded).get(document) != simdjson::SUCCESS ||
+            document.get_array().get(args) != simdjson::SUCCESS) {
+            co_return invalid_params();
+        }
+        size_t count = 0;
+        for (auto element : args) {
+            simdjson::ondemand::value value;
+            simdjson::ondemand::json_type type;
+            std::string_view name;
+            if (count++ != 0 || element.get(value) != simdjson::SUCCESS ||
+                value.type().get(type) != simdjson::SUCCESS ||
+                (type != simdjson::ondemand::json_type::null &&
+                    value.get_string().get(name) != simdjson::SUCCESS)) {
+                co_return invalid_params();
+            }
+        }
+    }
+    writer w;
+    w.begin_object();
+    w.end_object();
+    co_return w.str();
 }
 
 // estimatefee [nblocks] -> the fee per kB, in BCH, that the size part of this
@@ -1232,44 +1622,21 @@ get_tx_out(method_context& ctx, request const& req) {
         }
     }
 
-    // The confirmed UTXO set at the connected tip. "Not resolved" means only
-    // that the active versions cannot answer: the older ones are asked with a
-    // request of one, and only their miss is absence.
+    // The confirmed UTXO set at the connected tip.
     auto const tip = view->connected_tip_height;
-    auto utxo = ctx.chain.get_utxo(outpoint, tip);
-    if ( ! utxo && utxo.error() == database::result_code::not_resolved) {
-        auto const height = database::to_store_height(tip);
-        if ( ! height) {
-            co_return kth::fail(make_error(error_code::internal_error,
-                "tip height does not fit the UTXO store"));
-        }
-        auto const& txid = outpoint.hash();
-        std::array<utxoz::lookup_request, 1> const own{utxoz::lookup_request{
-            utxoz::make_outpoint(std::span<uint8_t const, 32>{txid.data(), 32}, outpoint.index()),
-            *height}};
-        auto const resolved = ctx.chain.utxo_resolve(own);
-        if ( ! resolved) {
-            co_return kth::fail(make_error(error_code::internal_error,
-                "the UTXO store could not be read"));
-        }
-        auto const it = resolved->found.find(own[0].key);
-        if (it == resolved->found.end()) {
-            co_return none.str();
-        }
-        utxo = blockchain::block_chain::output_info{
-            it->second.output(), it->second.height(),
-            it->second.median_time_past(), it->second.coinbase()};
-    }
+    auto const utxo = confirmed_unspent(ctx, outpoint, tip);
     if ( ! utxo) {
-        co_return kth::fail(make_error(error_code::internal_error,
-            "the UTXO store could not be read"));
+        co_return kth::fail(utxo.error());
+    }
+    if ( ! *utxo) {
+        co_return none.str();
     }
     co_return render_tx_out(view->tip_hash,
-        int64_t(tip - utxo->height + 1), utxo->output, utxo->coinbase, net, flags
+        int64_t(tip - (*utxo)->height + 1), (*utxo)->output, (*utxo)->coinbase, net, flags
 #if defined(KTH_CURRENCY_BCH)
         , int64_t(view->state->ticks().height_to_tick(tip)
-            - view->state->ticks().height_to_tick(utxo->height)
-            + view->state->ticks().block_interval(utxo->height))
+            - view->state->ticks().height_to_tick((*utxo)->height)
+            + view->state->ticks().block_interval((*utxo)->height))
 #endif
     );
 }
@@ -1406,11 +1773,17 @@ get_raw_mempool(method_context& ctx, request const& req) {
     co_return render_raw_mempool_verbose(listings);
 }
 
-// getmempoolinfo -> mempool size, byte total, and fee total.
+// getmempoolinfo -> mempool size, byte total and fee total, and in BCH per kB
+// the lowest fee rate the mempool accepts now (mempoolminfee) and the relay
+// floor (minrelaytxfee). The floor is the size part of the node's transaction
+// price, chain.byte_fee_satoshis per byte. The mempool asks more only once it
+// has been full, and mempoolminfee is never below the floor.
 // C-API counterpart: kth_chain_get_mempool_info.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_mempool_info(method_context& ctx, request const& /*req*/) {
-    co_return render_mempool_info(ctx.chain.get_mempool_info());
+    auto const minimum = co_await ctx.chain.mempool_minimum_fee();
+    co_return render_mempool_info(ctx.chain.get_mempool_info(), minimum,
+        relay_floor_per_kb(ctx.chain.chain_settings().byte_fee_satoshis));
 }
 
 // getmempoolentry <txid> -> the entry's fee/size/time plus depends/spentby.
@@ -1529,7 +1902,9 @@ void register_builtin_methods(dispatcher& d) {
     d.add("getrawtransaction", get_raw_transaction);
     d.add("getblock", get_block);
     d.add("sendrawtransaction", send_raw_transaction);
+    d.add("testmempoolaccept", test_mempool_accept);
     d.add("validateaddress", validate_address);
+    d.add("getindexinfo", get_index_info);
     d.add("decoderawtransaction", decode_raw_transaction);
     d.add("gettxout", get_tx_out);
     d.add("getrawmempool", get_raw_mempool);
