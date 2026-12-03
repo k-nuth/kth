@@ -65,7 +65,18 @@ TEST_CASE("parse_request echoes string id verbatim", "[rpc json]") {
 }
 
 TEST_CASE("parse_request rejects malformed json", "[rpc json]") {
-    REQUIRE_FALSE(parse_request("{bad").has_value());
+    // Cut short at every point of a request, with the id before and after
+    // the method, and with text after the object.
+    for (auto const body : {"{", "{bad", R"({"id":[1,)", R"({"id":"a)", R"({"id":1,"method")",
+                            R"({"id":1,"method":"m","params":[1,)", R"({"method":"m","id":1)",
+                            R"({"method":"m","id":1}x)", R"({"method":"m","id":1,"params":})",
+                            R"({"method":"m","id":1 "params":[]})"}) {
+        CAPTURE(body);
+        auto const req = parse_request(body);
+        REQUIRE_FALSE(req.has_value());
+        CHECK(req.error().error.code == int(error_code::parse_error));
+        CHECK(req.error().id == "null");
+    }
 }
 
 TEST_CASE("parse_request rejects missing method", "[rpc json]") {

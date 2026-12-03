@@ -40,6 +40,7 @@
 #include <kth/node/rpc/dispatch.hpp>
 #include <kth/node/rpc/query.hpp>
 #include <kth/domain/math/mmr.hpp>
+#include <kth/node/rpc/tx_refusal.hpp>
 #include "../../blockchain/test/reorg_chain_fixture.hpp"
 
 using namespace kth;
@@ -1416,6 +1417,146 @@ TEST_CASE("testmempoolaccept dispatch checks one transaction without pooling it"
         CHECK(request(params) == node::rpc::build_error("44", -32602,
             "testmempoolaccept requires [[rawtx]] and an optional allowhighfees boolean"));
     }
+}
+
+TEST_CASE("sendrawtransaction dispatch tells a broadcaster why a transaction was not admitted", "[rpc dispatch]") {
+    test::chain_fixture fixture("rpc_send_raw_transaction");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+
+    auto connect = [&](std::vector<domain::chain::block> const& blocks, uint32_t start_height) {
+        auto const added = fixture.organizer().add_headers(test::headers_of(blocks));
+        REQUIRE(added.headers_added == blocks.size());
+        test::persist_headers(fixture, blocks, start_height);
+        test::connect_bodies(fixture, blocks, start_height);
+    };
+
+    // A hundred connected blocks, so the coinbase of block 1 has matured.
+    constexpr uint32_t trunk_len = 100;
+    auto const base_time = uint32_t(zulu_time()) - (trunk_len + 30) * test::block_spacing;
+    auto const block_time = [&](uint32_t height) { return base_time + height * test::block_spacing; };
+    std::vector<domain::chain::block> trunk;
+    auto prev = domain::chain::block::genesis_regtest().hash();
+    for (uint32_t h = 1; h <= trunk_len; ++h) {
+        trunk.push_back(test::mine_block(prev, h, block_time(h), 0, {}, 0));
+        prev = trunk.back().hash();
+    }
+    connect(trunk, 1);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == trunk_len);
+
+    node::mining::job_store jobs(1, 60);
+    node::rpc::method_context context{fixture.chain(), jobs};
+    node::rpc::dispatcher dispatcher;
+    node::rpc::register_builtin_methods(dispatcher);
+    auto request = [&](std::string const& params) {
+        auto const body = R"({"method":"sendrawtransaction","params":)" + params + R"(,"id":45})";
+        ::asio::io_context io;
+        auto result = ::asio::co_spawn(io, dispatcher.handle(context, body), ::asio::use_future);
+        io.run();
+        return result.get();
+    };
+    auto const send = [&](domain::chain::transaction const& tx) {
+        return request(R"([")" + encode_base16(to_data_chunk(tx, true)) + R"("])");
+    };
+    auto const accepted = [](domain::chain::transaction const& tx) {
+        return node::rpc::build_success("45", '"' + encode_hash(tx.hash()) + '"');
+    };
+    auto const missing_inputs = node::rpc::build_error("45", -25, "Missing inputs");
+    auto const& pool = fixture.chain().mempool_ref();
+    auto const flags = fixture.chain().chain_settings().enabled_flags();
+
+    // Two spends of the same matured coinbase.
+    auto const& coinbase = trunk.front().transactions().front();
+    auto const funds = coinbase.outputs()[0].value();
+    auto const payment = test::spend_p2pkh(coinbase, 0, funds - 1000, flags);
+    auto const rival = test::spend_p2pkh(coinbase, 0, funds - 2000, flags);
+    REQUIRE(payment.hash() != rival.hash());
+
+    // A spend of an output neither the chain nor the pool holds.
+    hash_digest unknown{};
+    unknown[0] = 0x01;
+    domain::chain::input::list ins;
+    ins.emplace_back(domain::chain::output_point{unknown, 0}, domain::chain::script{}, 0xffffffffu);
+    domain::chain::output::list outs;
+    outs.emplace_back(1000u, test::miner_script(), domain::chain::token_data_opt{});
+    outs.emplace_back(1000u, test::miner_script(), domain::chain::token_data_opt{});
+    domain::chain::transaction const orphan{2u, 0u, std::move(ins), std::move(outs)};
+    CHECK(send(orphan) == missing_inputs);
+    CHECK(pool.size() == 0);
+
+    // Admitted, and the txid again for the transaction the pool already holds.
+    CHECK(send(payment) == accepted(payment));
+    CHECK(pool.contains(payment.hash()));
+    CHECK(send(payment) == accepted(payment));
+    CHECK(pool.size() == 1);
+
+    // Another spend of a coin a pooled transaction spends.
+    CHECK(send(rival) == node::rpc::build_error("45", -26, "txn-mempool-conflict (code 18)"));
+    CHECK(pool.size() == 1);
+
+    // A block confirms the payment. Its output is unspent: the chain holds it.
+    std::vector<domain::chain::block> const confirming{
+        test::mine_block(prev, trunk_len + 1, block_time(trunk_len + 1), 0, {payment}, 0)};
+    connect(confirming, trunk_len + 1);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == trunk_len + 1);
+    auto const in_chain = node::rpc::build_error("45", -27, "transaction already in block chain");
+    CHECK(send(payment) == in_chain);
+    CHECK(send(payment) == in_chain);
+    // The rival's coin is spent now, and no block holds the rival.
+    CHECK(send(rival) == missing_inputs);
+
+    // A later block spends that output. The UTXO set no longer knows the
+    // payment, so it reads as a transaction whose inputs are spent.
+    auto const sweep = test::spend_p2pkh(payment, 0, payment.outputs()[0].value() - 1000, flags);
+    std::vector<domain::chain::block> const spending{
+        test::mine_block(confirming.front().hash(), trunk_len + 2, block_time(trunk_len + 2), 0, {sweep}, 0)};
+    connect(spending, trunk_len + 2);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == trunk_len + 2);
+    CHECK(send(payment) == missing_inputs);
+    // The sweep itself is confirmed with its output unspent.
+    CHECK(send(sweep) == in_chain);
+
+    // A coinbase is never admitted. One a block holds, its output unspent, is
+    // in the chain all the same; one that no block holds is refused as what
+    // it is.
+    CHECK(send(trunk[1].transactions().front()) == in_chain);
+    CHECK(send(test::coinbase_tx(trunk_len + 3, 7, 1000)) ==
+        node::rpc::build_error("45", -26, code(error::coinbase_transaction).message()));
+
+    // A transaction the node refuses on its merits: a spend of a coinbase that
+    // has not matured.
+    auto const& young = trunk.back().transactions().front();
+    auto const premature = test::spend_p2pkh(young, 0, young.outputs()[0].value() - 1000, flags);
+    CHECK(send(premature) == node::rpc::build_error("45", -26, code(error::coinbase_maturity).message()));
+    CHECK(pool.size() == 0);
+
+    // Hex that is not one transaction.
+    auto const undecodable = node::rpc::build_error("45", -22, "TX decode failed");
+    CHECK(request(R"(["zz"])") == undecodable);
+    CHECK(request(R"(["00"])") == undecodable);
+    CHECK(request(R"([")" + encode_base16(to_data_chunk(payment, true)) + R"(00"])") == undecodable);
+    CHECK(request("[]") == node::rpc::build_error("45", -32602,
+        "sendrawtransaction requires [hexstring]"));
+}
+
+TEST_CASE("a transaction the node did not admit is sorted into what a client is told", "[rpc dispatch]") {
+    using node::rpc::classify_refusal;
+    using node::rpc::tx_refusal;
+
+    // Nothing here is a verdict on the transaction: sent again, it may be admitted.
+    CHECK(classify_refusal(error::service_stopped) == tx_refusal::unanswered);
+    CHECK(classify_refusal(error::operation_failed) == tx_refusal::unanswered);
+    CHECK(classify_refusal(error::stale_chain) == tx_refusal::unanswered);
+    CHECK(classify_refusal(::asio::error::operation_aborted) == tx_refusal::unanswered);
+
+    CHECK(classify_refusal(error::missing_previous_output) == tx_refusal::missing_inputs);
+    CHECK(classify_refusal(error::duplicate_transaction) == tx_refusal::already_pooled);
+    CHECK(classify_refusal(error::double_spend_mempool) == tx_refusal::pool_conflict);
+
+    // Every other refusal is the node's verdict.
+    CHECK(classify_refusal(error::coinbase_maturity) == tx_refusal::rejected);
+    CHECK(classify_refusal(error::insufficient_fee) == tx_refusal::rejected);
+    CHECK(classify_refusal(error::coinbase_transaction) == tx_refusal::rejected);
 }
 
 TEST_CASE("uptime dispatch counts whole seconds from the node's start", "[rpc dispatch]") {

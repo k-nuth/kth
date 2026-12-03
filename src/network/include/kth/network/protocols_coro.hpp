@@ -245,6 +245,14 @@ KN_API ::asio::awaitable<code> send_addresses_auto(
     peer_session& peer,
     infrastructure::message::network_address::list const& addresses);
 
+/// As send_addresses_auto, without waiting: false when the peer's control
+/// queue is full or the session is stopped, and then nothing is queued. For a
+/// sender that must not be held by a peer that is not reading.
+[[nodiscard]]
+KN_API bool try_send_addresses_auto(
+    peer_session& peer,
+    infrastructure::message::network_address::list const& addresses);
+
 // =============================================================================
 // Blockchain Protocol Handlers (Headers-First Sync)
 // =============================================================================
