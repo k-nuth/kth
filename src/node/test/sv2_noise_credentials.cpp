@@ -916,6 +916,8 @@ TEST_CASE("Noise signs an offline certificate that the node then takes", "[sv2 n
     };
     refused(signing, hex.substr(1), "64 hexadecimal digits");
     refused(signing, "not hexadecimal", "64 hexadecimal digits");
+    // 64 hexadecimal digits that are no point on the curve.
+    refused(signing, std::string(64, 'f'), "not a valid public key");
     auto changed = signing;
     changed.certificate_file.clear();
     refused(changed, hex, "sv2.certificate_file");
@@ -925,6 +927,8 @@ TEST_CASE("Noise signs an offline certificate that the node then takes", "[sv2 n
     changed = signing;
     changed.authority_key_file = (files.directory / "missing.key").string();
     refused(changed, hex, "missing.key");
+    // Such a key is refused before the authority key file is opened.
+    refused(changed, std::string(64, 'f'), "not a valid public key");
 }
 
 TEST_CASE("Noise refuses missing malformed and tampered offline certificates", "[sv2 noise]") {

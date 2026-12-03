@@ -148,6 +148,8 @@ std::expected<noise_certificate, noise_error> noise_certificate::sign(
     hash_digest const& authority_secret, hash_digest const& static_public,
     uint32_t from, uint32_t until, hash_digest const& auxiliary) {
     if (from >= until) return std::unexpected(noise_error::invalid_validity);
+    // A certificate for a key no provider can hold is never made.
+    if ( ! noise_public_key_valid(static_public)) return std::unexpected(noise_error::invalid_public_key);
     secp256k1_keypair authority;
     if ( ! secp256k1_keypair_create(context(), &authority, authority_secret.data())) {
         return std::unexpected(noise_error::invalid_secret_key);
@@ -239,11 +241,13 @@ std::expected<hash_digest, noise_error> noise_parse_authority_key(std::string_vi
     }
     hash_digest result;
     std::copy_n(decoded->begin() + 2, result.size(), result.begin());
-    secp256k1_xonly_pubkey point;
-    if ( ! secp256k1_xonly_pubkey_parse(context(), &point, result.data())) {
-        return std::unexpected(noise_error::invalid_authority_key);
-    }
+    if ( ! noise_public_key_valid(result)) return std::unexpected(noise_error::invalid_authority_key);
     return result;
+}
+
+bool noise_public_key_valid(hash_digest const& public_key) {
+    secp256k1_xonly_pubkey point;
+    return secp256k1_xonly_pubkey_parse(context(), &point, public_key.data()) == 1;
 }
 
 noise_keys::~noise_keys() {

@@ -102,6 +102,10 @@ struct noise_certificate {
 [[nodiscard]] std::string noise_authority_key(hash_digest const& public_key);
 [[nodiscard]] std::expected<hash_digest, noise_error> noise_parse_authority_key(std::string_view text);
 
+// Whether `public_key` is the x coordinate of a point on the curve, as every
+// static and authority public key is (BIP340).
+[[nodiscard]] bool noise_public_key_valid(hash_digest const& public_key);
+
 struct noise_keys {
     hash_digest initiator_to_responder{};
     hash_digest responder_to_initiator{};

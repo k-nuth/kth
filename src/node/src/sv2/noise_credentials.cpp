@@ -192,6 +192,12 @@ std::expected<std::string, std::string> sign_noise_certificate_file(sv2_settings
         return std::unexpected(std::string("the static public key to sign must be 64 hexadecimal "
             "digits, as the node logs it"));
     }
+    // No provider could show a certificate for a key that is no point on the
+    // curve: refused before the authority's secret is read or a file written.
+    if ( ! noise_public_key_valid(*static_public)) {
+        return std::unexpected("the static public key to sign is "
+            + std::string(to_string(noise_error::invalid_public_key)));
+    }
     if (settings.certificate_file.empty()) {
         return std::unexpected(std::string("sv2.certificate_file names the file to write"));
     }
