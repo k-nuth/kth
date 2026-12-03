@@ -18,6 +18,8 @@
 #include <vector>
 
 #if ! defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -261,6 +263,30 @@ struct failing_operations : node::detail::posix_noise_file_operations {
     }
 };
 
+// The node's own operations. At each write and at the link, the key's
+// temporaries are looked at from outside, as another start sharing the
+// directory looks at them.
+struct watched_operations : node::detail::posix_noise_file_operations {
+    std::filesystem::path key;
+    std::vector<std::vector<std::filesystem::path>> seen;
+
+    explicit watched_operations(std::filesystem::path watched)
+        : key(std::move(watched))
+    {}
+
+    void look() {
+        seen.push_back(node::detail::posix_noise_file_operations{}.stale_temporaries(key));
+    }
+    std::ptrdiff_t write(int fd, byte_span bytes) {
+        look();
+        return posix_noise_file_operations::write(fd, bytes);
+    }
+    int link(std::filesystem::path const& from, std::filesystem::path const& to) {
+        look();
+        return posix_noise_file_operations::link(from, to);
+    }
+};
+
 #endif
 
 } // namespace
@@ -488,12 +514,15 @@ TEST_CASE("Noise leaves no key behind when its write fails", "[sv2 noise]") {
     }
 
     // Once the key is linked and only the flush of its directory fails, the
-    // key is whole on disk: the start fails, and the next one reads it.
+    // key is whole on disk: the start fails saying so, and the next one
+    // reads it.
     credential_files files;
     auto const path = std::filesystem::path(files.settings.static_key_file);
     failing_operations operations;
     operations.failing = step::sync_directory;
-    REQUIRE_FALSE(node::detail::load_noise_secret(operations, path, generated_secret).has_value());
+    auto const unflushed = node::detail::load_noise_secret(operations, path, generated_secret);
+    REQUIRE_FALSE(unflushed.has_value());
+    CHECK(unflushed.error().find(path.string() + " is in place") != std::string::npos);
     CHECK(files.names() == std::vector<std::string>{"static.key"});
     node::detail::posix_noise_file_operations working;
     auto const read = node::detail::load_noise_secret(working, path, [] { return hash_digest{}; });
@@ -503,8 +532,11 @@ TEST_CASE("Noise leaves no key behind when its write fails", "[sv2 noise]") {
 
 TEST_CASE("Noise removes the temporary keys a killed start left, and only those", "[sv2 noise]") {
     // A start killed between writing a temporary and removing it leaves a
-    // whole key in `<key>.tmp.<process id>.<random>`. The next start removes
-    // those of a process that has ended, and of its own; nothing else.
+    // whole key in `<key>.tmp.<process id>.<random>`, with no lock on it. The
+    // next start removes those, whatever process id they carry: containers
+    // that share a directory each number their own processes. A temporary
+    // that a start holds locked is being written, and an empty one has no
+    // key yet; both are left, and so is everything else.
     credential_files files;
     auto const ended = ::fork();
     REQUIRE(ended != -1);
@@ -519,10 +551,16 @@ TEST_CASE("Noise removes the temporary keys a killed start left, and only those"
         temporary(key, ended, "12345"),
         temporary(authority, ended, "7"),
         temporary(key, ::getpid(), "99"),
-    };
-    // Process 1 runs for as long as the system does.
-    std::vector<std::string> kept{
+        // Process 1 runs for as long as the system does.
         temporary(key, 1, "5"),
+    };
+    std::vector<std::string> kept{
+        // Held locked by a start writing them, which may run in a container
+        // that numbers it as this process, or as process 1.
+        temporary(key, ::getpid(), "6"),
+        temporary(authority, 1, "7"),
+        // Created, and not locked yet by the start that made it.
+        temporary(key, ended, "10"),
         key + ".tmp.5",
         key + ".tmp.x.5",
         key + ".tmp." + std::to_string(ended) + ".",
@@ -531,15 +569,27 @@ TEST_CASE("Noise removes the temporary keys a killed start left, and only those"
         temporary(key, ended, "9"),
     };
     for (auto const& name : removed) files.write((files.directory / name).string(), fixed_key(4).secret());
-    for (size_t i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < 7; ++i) {
+        if (i == 2) {
+            files.write((files.directory / kept[i]).string(), byte_span{});
+            continue;
+        }
         files.write((files.directory / kept[i]).string(), fixed_key(4).secret());
+    }
+    std::vector<int> held;
+    node::detail::scope_action release([&] { for (auto const fd : held) ::close(fd); }, true);
+    for (size_t i = 0; i < 2; ++i) {
+        auto const fd = ::open((files.directory / kept[i]).c_str(), O_RDONLY | O_CLOEXEC);
+        REQUIRE(fd != -1);
+        held.push_back(fd);
+        REQUIRE(::flock(fd, LOCK_EX) == 0);
     }
     // A link and a directory with a stale temporary's name are not files it
     // made: neither is followed or removed.
     auto const target = files.directory / "target";
     files.write(target.string(), fixed_key(4).secret());
-    std::filesystem::create_symlink(target, files.directory / kept[5]);
-    REQUIRE(std::filesystem::create_directory(files.directory / kept[6]));
+    std::filesystem::create_symlink(target, files.directory / kept[7]);
+    REQUIRE(std::filesystem::create_directory(files.directory / kept[8]));
     kept.push_back("target");
 
     auto const loaded = load_noise_credentials(files.settings, 100);
@@ -551,6 +601,31 @@ TEST_CASE("Noise removes the temporary keys a killed start left, and only those"
     std::sort(expected.begin(), expected.end());
     CHECK(files.names() == expected);
     CHECK(std::filesystem::file_size(target) == 32u);
+
+    // Once their writers are gone, the two that were locked are what a
+    // killed start leaves, and the next start removes them.
+    for (auto const fd : held) ::close(fd);
+    held.clear();
+    REQUIRE(load_noise_credentials(files.settings, 100).has_value());
+    expected.erase(std::remove_if(expected.begin(), expected.end(), [&](std::string const& name) {
+        return name == kept[0] || name == kept[1];
+    }), expected.end());
+    CHECK(files.names() == expected);
+}
+
+TEST_CASE("Noise keeps the temporary it writes locked until its name is gone", "[sv2 noise]") {
+    // Another start sharing the directory, even one whose container numbers
+    // it as this process, removes only temporaries that no one holds: the
+    // one being written is never among them, from its first byte to its link.
+    credential_files files;
+    auto const path = std::filesystem::path(files.settings.static_key_file);
+    watched_operations operations(path);
+    auto const created = node::detail::load_noise_secret(operations, path, generated_secret);
+    INFO(created.error_or(""));
+    REQUIRE(created.has_value());
+    REQUIRE(operations.seen.size() >= 2);
+    for (auto const& stale : operations.seen) CHECK(stale.empty());
+    CHECK(files.names() == std::vector<std::string>{"static.key"});
 }
 
 TEST_CASE("Noise online authority signs at start-up and again past half a lifetime", "[sv2 noise]") {

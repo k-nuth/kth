@@ -24,7 +24,7 @@
 
 #if ! defined(_WIN32)
 #include <fcntl.h>
-#include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -90,13 +90,16 @@ std::expected<byte_array<Size>, std::string> read_noise_file(Operations& operati
 
 // Writes `bytes` to a new file at `path` only while no file is there: a
 // secret key, or a certificate signed offline. The bytes go to a temporary
-// file beside it, created owner-only, written in full and flushed to disk;
-// then the temporary file is linked to `path`, which fails if a file appeared
-// there meanwhile, and the directory is flushed. A rename would replace such
-// a file. The temporary name is removed on every path: a failed write leaves
-// nothing at `path`, so the next start creates the key again instead of
-// refusing a short file. False when a file was already at `path`, which is
-// then left as it is.
+// file beside it, created owner-only and locked, written in full and flushed
+// to disk; then the temporary file is linked to `path`, which fails if a file
+// appeared there meanwhile, and the directory is flushed. A rename would
+// replace such a file. The temporary name is removed on every path, and only
+// then is it closed, which releases its lock: until then another start
+// sharing the directory leaves it alone. A failed write leaves nothing at
+// `path`, so the next start creates the key again instead of refusing a short
+// file. False when a file was already at `path`, which is then left as it is.
+// Once linked, the file is in place whatever follows: a directory that cannot
+// be flushed is reported as that.
 template <typename Operations>
 [[nodiscard]]
 std::expected<bool, std::string> create_noise_file(Operations& operations,
@@ -106,10 +109,11 @@ std::expected<bool, std::string> create_noise_file(Operations& operations,
         path, temporary.error()));
     int const fd = temporary->first;
     std::filesystem::path const name = temporary->second;
-    bool closed = false;
+    // Its bytes are flushed before it is linked: closing it reports nothing
+    // that a failed flush would not have.
     scope_action remove([&] {
-        if ( ! closed) operations.close(fd);
         operations.unlink(name);
+        operations.close(fd);
     }, true);
     if (operations.secure(fd) != 0) {
         return std::unexpected(noise_file_error("cannot make owner-only", name, operations.error()));
@@ -127,17 +131,15 @@ std::expected<bool, std::string> create_noise_file(Operations& operations,
     if (operations.sync(fd) != 0) {
         return std::unexpected(noise_file_error("cannot flush", name, operations.error()));
     }
-    closed = true;
-    if (operations.close(fd) != 0) {
-        return std::unexpected(noise_file_error("cannot close", name, operations.error()));
-    }
     if (operations.link(name, path) != 0) {
         auto const code = operations.error();
         if (code == EEXIST) return false;
         return std::unexpected(noise_file_error("cannot create", path, code));
     }
     if (operations.sync_directory(path) != 0) {
-        return std::unexpected(noise_file_error("cannot flush the directory of", path, operations.error()));
+        auto const code = operations.error();
+        return std::unexpected(path.string() + " is in place, but its directory cannot be flushed, "
+            "so it may not survive a crash: " + std::strerror(code));
     }
     return true;
 }
@@ -174,8 +176,10 @@ struct posix_noise_file_operations {
     // A fresh name beside the key, so that linking it is atomic. O_EXCL and
     // mode 0600 protect the secret from its first byte, without changing the
     // umask while other node tasks create files. The name is
-    // `<key>.tmp.<process id>.<random>`: a later start can tell what it is,
-    // and whether the process that made it still runs.
+    // `<key>.tmp.<process id>.<random>`, so a later start can tell what it
+    // is. It is locked before a byte is written, and stays locked until the
+    // writer has removed its name: see stale_temporaries. On a file system
+    // without locks it is written all the same, and never taken for stale.
     std::expected<std::pair<int, std::filesystem::path>, int> create_temporary(
         std::filesystem::path const& path) const {
         std::random_device random;
@@ -184,18 +188,24 @@ struct posix_noise_file_operations {
             std::filesystem::path const temporary(prefix + std::to_string(random()));
             auto const fd = ::open(temporary.c_str(),
                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            if (fd != -1) return std::pair{fd, temporary};
+            if (fd != -1) {
+                while (::flock(fd, LOCK_EX) == -1 && errno == EINTR) {}
+                return std::pair{fd, temporary};
+            }
             if (errno != EEXIST) return std::unexpected(errno);
         }
         return std::unexpected(EEXIST);
     }
     // The temporaries of `path` that a start killed before it removed them
     // left behind, each holding a whole key. Only regular files of this user,
-    // never links, named `<key>.tmp.<process id>.<random>` with the id of a
-    // process that no longer runs, or of this one, which reads its keys one
-    // at a time and so has none in flight when it looks. The temporary of
-    // another start that is running is left to it. A directory that cannot
-    // be read lists nothing.
+    // never links, named `<key>.tmp.<process id>.<random>`, that hold bytes
+    // and that no one holds locked: a start writing one holds its lock until
+    // it has removed the name. The process id does not decide: containers
+    // that share a directory each have their own process ids, and often run
+    // the node as process 1. An empty temporary is one created and not locked
+    // yet, with no key in it, and one whose lock cannot be taken, as on a
+    // file system without locks, is left too. A directory that cannot be read
+    // lists nothing.
     std::vector<std::filesystem::path> stale_temporaries(std::filesystem::path const& path) const {
         std::vector<std::filesystem::path> stale;
         auto directory = path.parent_path();
@@ -229,12 +239,21 @@ struct posix_noise_file_operations {
             struct stat status{};
             if (::lstat(entry->path().c_str(), &status) != 0) continue;
             if ( ! S_ISREG(status.st_mode) || status.st_uid != ::geteuid()) continue;
-            // kill with no signal only asks whether the process exists.
-            auto const process = ::pid_t(*owner);
-            if (process != ::getpid() && (::kill(process, 0) == 0 || errno != ESRCH)) continue;
+            if ( ! abandoned(entry->path())) continue;
             stale.push_back(entry->path());
         }
         return stale;
+    }
+    // Whether the file at `path`, a regular file of this user, holds bytes
+    // and no one holds its lock. The lock taken to see is released at once.
+    static bool abandoned(std::filesystem::path const& path) {
+        auto const fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd == -1) return false;
+        scope_action release([fd] { ::close(fd); }, true);
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) return false;
+        struct stat status{};
+        if (::fstat(fd, &status) != 0) return false;
+        return S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && status.st_size > 0;
     }
     int secure(int fd) const { return ::fchmod(fd, 0600); }
     std::expected<noise_file_status, int> inspect(int fd) const {
