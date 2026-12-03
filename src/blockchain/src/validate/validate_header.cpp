@@ -14,6 +14,7 @@
 #include <kth/blockchain/settings.hpp>
 #include <kth/domain.hpp>
 #include <kth/domain/chain/faster_blocks.hpp>
+#include <kth/infrastructure/utility/timer.hpp>
 
 namespace kth::blockchain {
 
@@ -399,7 +400,9 @@ code validate_header::accept_full(domain::chain::header const& header,
                                   hash_digest const& hash,
                                   size_t height,
                                   header_index::index_t parent_idx,
-                                  header_index const& index) const {
+                                  header_index const& index,
+                                  bool enforce_ftl,
+                                  std::optional<int64_t> now) const {
     // Basic chain continuity check
     if (parent_idx != header_index::null_index) {
         auto const parent_hash = index.get_hash(parent_idx);
@@ -461,6 +464,29 @@ code validate_header::accept_full(domain::chain::header const& header,
         return error::timestamp_too_early;
     }
 
+#if defined(KTH_CURRENCY_BCH)
+    // 6. Future time limit (CHIP-2025-03 v1.3.0): post-activation tightens the
+    // upper bound to now + 720 with transition floor min(now + 7200, mtp_prev + 1)
+    // when mtp_prev > now + 720, using the node's own local clock. Stored headers
+    // reloaded at startup pass enforce_ftl = false to retain the 2-hour check.
+    if (enforce_ftl) {
+        auto const local_now = now.value_or(static_cast<int64_t>(zulu_time()));
+        auto const max_time = domain::chain::max_block_time(
+            state.is_faster_blocks_active(),
+            static_cast<int64_t>(state.median_time_past()),
+            local_now);
+        if (static_cast<int64_t>(header.timestamp()) > max_time) {
+            spdlog::debug("[validate_header] accept_full: futuristic timestamp at height {}: "
+                "header timestamp={}, max_time={} (MTP={}, now={})",
+                height, header.timestamp(), max_time, state.median_time_past(), local_now);
+            return error::futuristic_timestamp;
+        }
+    }
+#else
+    (void)enforce_ftl;
+    (void)now;
+#endif
+
     return error::success;
 }
 
@@ -471,7 +497,9 @@ code validate_header::accept_full(domain::chain::header const& header,
 code validate_header::accept_header(
     domain::chain::header const& header,
     hash_digest const& hash,
-    domain::chain::chain_state const& state) {
+    domain::chain::chain_state const& state,
+    bool enforce_ftl,
+    std::optional<int64_t> now) {
 
     // 1. Difficulty check
     if (state.work_required() == 0 || header.bits() != state.work_required()) {
@@ -497,6 +525,23 @@ code validate_header::accept_header(
     if (header.timestamp() <= state.median_time_past()) {
         return error::timestamp_too_early;
     }
+
+#if defined(KTH_CURRENCY_BCH)
+    // 6. Future time limit (CHIP-2025-03 v1.3.0).
+    if (enforce_ftl) {
+        auto const local_now = now.value_or(static_cast<int64_t>(zulu_time()));
+        auto const max_time = domain::chain::max_block_time(
+            state.is_faster_blocks_active(),
+            static_cast<int64_t>(state.median_time_past()),
+            local_now);
+        if (static_cast<int64_t>(header.timestamp()) > max_time) {
+            return error::futuristic_timestamp;
+        }
+    }
+#else
+    (void)enforce_ftl;
+    (void)now;
+#endif
 
     return error::success;
 }
