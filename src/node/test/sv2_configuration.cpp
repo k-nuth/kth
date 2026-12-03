@@ -149,8 +149,13 @@ TEST_CASE("sv2 certificate signing is a command line option with a key", "[confi
     CHECK(config_error.str().find("sv2-sign-certificate") != std::string::npos);
     CHECK(with_config.configured.sv2_sign_certificate.empty());
 
-    // Nor is it written out among the settings.
-    CHECK(signing.settings_text().find("sv2-sign-certificate") == std::string::npos);
+    // Nor is it written out among the settings: no line for it and not the
+    // key. Its name alone is there, in the descriptions of sv2.certificate
+    // and sv2.certificate_lifetime.
+    auto const settings = signing.settings_text();
+    CHECK(settings.find(key) == std::string::npos);
+    CHECK_FALSE(settings.starts_with("sv2-sign-certificate"));
+    CHECK(settings.find("\nsv2-sign-certificate") == std::string::npos);
 }
 
 TEST_CASE("sv2 Noise settings that need no file are refused by the parser", "[configuration tests][parser][sv2 noise]") {
