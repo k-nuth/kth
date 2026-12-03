@@ -701,6 +701,8 @@ TEST_CASE("a node stores only the seed addresses it can dial", "[p2p_node][socks
     // it the CONNECT for the seed name, then talks to the seed on that socket.
     auto settings = proxy_connect_settings(behind_proxy ? "127.0.0.1:" + std::to_string(seed_port) : "");
     settings.protocol_maximum = level;
+    // An empty user agent is a prefix of every blacklisted one.
+    settings.user_agent = "/SeedTest:1/";
     if (behind_proxy) {
         settings.seeds.emplace_back("seed.example", 8333);
     } else {
@@ -708,6 +710,7 @@ TEST_CASE("a node stores only the seed addresses it can dial", "[p2p_node][socks
     }
     auto seed_settings = make_test_settings_p2p();
     seed_settings.protocol_maximum = level;
+    seed_settings.user_agent = "/SeedTest:1/";
 
     // The node waits for ten stored addresses: ten IP ones end that wait, so
     // it closes the session once it has read the one reply.
