@@ -488,18 +488,28 @@ debug_snapshot interpreter::debug_begin(program prog) {
     return s;
 }
 
-// static
-debug_snapshot interpreter::debug_step(debug_snapshot snapshot) {
-    if (snapshot.done) return snapshot;
+namespace {
+
+// One operation, on the snapshot itself: what debug_step does to the
+// snapshot it is given.
+void advance(debug_snapshot& snapshot) {
+    if (snapshot.done) return;
 
     snapshot.last = step_one(snapshot);
     if ( ! snapshot.last) {
         snapshot.done = true;
-        return snapshot;
+        return;
     }
     if (snapshot.step >= snapshot.prog.operations().size()) {
         snapshot.done = true;
     }
+}
+
+} // namespace
+
+// static
+debug_snapshot interpreter::debug_step(debug_snapshot snapshot) {
+    advance(snapshot);
     return snapshot;
 }
 
@@ -537,15 +547,18 @@ debug_snapshot interpreter::debug_run(debug_snapshot snapshot) {
 // static
 std::vector<debug_snapshot> interpreter::debug_run_traced(debug_snapshot start) {
     std::vector<debug_snapshot> trace;
+    // One snapshot for the start and one for each operation left. A script
+    // with loops runs more operations than it has, and the trace then grows.
+    auto const operations = start.prog.operations().size();
+    trace.reserve(1 + (start.done || start.step >= operations ? 0 : operations - start.step));
     trace.push_back(std::move(start));
     while ( ! trace.back().done) {
-        // Capture the next snapshot into a local first so we don't
-        // pass a reference to `trace.back()` through a call whose
-        // return value then gets moved into the vector — the pattern
-        // would be C++17-only and fragile against a refactor that
-        // had `debug_step` taking its argument by reference.
-        auto next = debug_step(trace.back());
-        trace.push_back(std::move(next));
+        // Each snapshot is copied once, into its place in the trace, and
+        // advanced there: a snapshot is hundreds of bytes and owns two
+        // stacks, so one handed in and out of debug_step by value is moved
+        // three times and destroyed twice for every operation.
+        trace.push_back(debug_snapshot(trace.back()));
+        advance(trace.back());
     }
     return trace;
 }

@@ -79,6 +79,25 @@ curl --user myuser:mypass -H 'content-type: application/json' \
 Responses use the Bitcoin envelope `{"result":..., "error":..., "id":...}`. Error
 codes follow Bitcoin Core (`-32700` parse error, `-32601` method not found, ...).
 
+### Batches
+
+A body that is a JSON array of request objects is a batch. Every member runs, in
+order, and the reply is an array of their responses in the same order, each the
+one the member would get on its own: an error stays in its member's response,
+with its `id`, and the members after it still run. Clients such as Rostrum send
+batches and match the responses to their requests by `id`. A member without a
+string `method` gets `-32600` with its own `id`, as a single request does, and a
+member that is not an object gets `-32600` `Invalid Request object` with a null
+`id`. An empty array gets an empty array, and a body that is not valid JSON
+gets a single `-32700` error, as a single request does.
+
+```bash
+curl --user myuser:mypass -H 'content-type: application/json' \
+     -d '[{"id":1,"method":"getblockcount"},{"id":2,"method":"nosuchmethod"}]' \
+     http://127.0.0.1:8332/
+# => [{"result":0,"error":null,"id":1},{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":2}]
+```
+
 ## Method equivalences
 
 Each row maps a JSON-RPC method to its C-API function and the underlying C++
@@ -91,7 +110,7 @@ counterpart.
 | `getbestblockhash` | `kth_chain_sync_block_hash` | `chain_view().tip_hash` |
 | `getblockhash` (connected blocks only: a stored header past the connected tip is out of range) | `kth_chain_sync_block_hash` | `chain_view()` + `headers()` (the connected tip's ancestor) |
 | `getdifficulty` | `kth_chain_sync_mining_info` | `fetch_mining_info().difficulty` |
-| `getblockchaininfo` | `kth_chain_sync_mining_info` + `kth_chain_sync_block_hash` | `chain_view()` + `synchronization(view, header_tip)` + `headers()` |
+| `getblockchaininfo` | `kth_chain_sync_mining_info` + `kth_chain_sync_block_hash` | `chain_view()` + `synchronization(view, header_tip)` + `headers()` + `prune_keep_blocks()` |
 | `getnetworkhashps` | `kth_chain_sync_block_header_by_height` | `chain_view()` + `headers()` (chain work, timestamps) |
 | `getchaintips` | — (the C-API does not expose the header index) | `chain_view()` + `headers()` |
 | `getnetworkinfo` | `kth_network_settings` + `kth_blockchain_settings.byte_fee_satoshis` | `p2p_node::network_settings()` + `connection_count()` + `stopped()` |
@@ -99,20 +118,22 @@ counterpart.
 | `getrawtransaction` | `kth_chain_sync_transaction` (+ `kth_chain_sync_block_by_hash`) | `fetch_transaction(hash)` (mempool), or `fetch_block(blockhash)` |
 | `getblock` (verbosity 2: each transaction after the coinbase has its `fee`, in BCH, when the node has the block's undo record; a block connected at or below the checkpoint without `chain.full_validation` has none, and the field is left out) | `kth_chain_sync_block_by_hash` | `fetch_block(hash)` (flat-file block store) + `fetch_spent_outputs(hash, block)` (the block's undo record) |
 | `getblockstats` (a block of the connected chain, by hash or height; the fees, feerates and `utxo_size_inc` need the block's undo record) | `kth_chain_sync_block_by_hash` | `chain_view()` + `headers()` + `fetch_block(hash)` + `fetch_spent_outputs(hash, block)` (the block's undo record) |
-| `getblockheader` (`verbose=false`: raw 80-byte header hex; verbose: `confirmations`, -1 off the connected chain) | `kth_chain_sync_block_header_by_hash` | `fetch_block_header(hash)` + `chain_view()` |
+| `getblockheader` (a hash, or as a number the height of a connected block as `getblockhash` names it: a negative height or one past the connected tip is `-8`, and a hash the node does not have `-5`; `verbose=false`: raw 80-byte header hex; verbose: `confirmations`, -1 off the connected chain) | `kth_chain_sync_block_header_by_hash` | `fetch_block_header(hash)` + `chain_view()` (+ `headers()` for a height) |
 | `sendrawtransaction` | `kth_chain_sync_organize_transaction` | `submit_transaction(tx)` |
+| `testmempoolaccept` | — (`kth_chain_transaction_validate` does not apply the pool's first-seen rule) | `test_accept(tx)` |
 | `validateaddress` | `kth_wallet_payment_address_parse_from` | `wallet::payment_address::parse_from(address, network)` |
+| `getindexinfo` (always `{}`, with or without `index_name`) | — (there is no index to describe) | — |
 | `decoderawtransaction` | `kth_chain_transaction_construct_from_data` | `transaction::from_data()` |
 | `gettxout` | — (no C-API UTXO reader yet) | `get_utxo()` + `utxo_resolve()` + `mempool_ref().spender()` / `resolve()` |
 | `getrawmempool` | `kth_chain_get_mempool_txids` | `get_mempool_txids()` |
 
 | `getrawmempool` (`verbose=true`: entries keyed by txid) | `kth_chain_get_mempool_txids` (+ `kth_chain_get_mempool_entry`) | `get_mempool_txids()` (+ `get_mempool_entry()`) |
-| `getmempoolinfo` | `kth_chain_get_mempool_info` | `get_mempool_info()` |
+| `getmempoolinfo` | `kth_chain_get_mempool_info` (+ `kth_blockchain_settings.byte_fee_satoshis`) | `get_mempool_info()` + `mempool_minimum_fee()` + `chain_settings().byte_fee_satoshis` |
 | `estimatefee` | `kth_blockchain_settings.byte_fee_satoshis` | `chain_settings().byte_fee_satoshis` |
 | `getmempoolentry` | `kth_chain_get_mempool_entry` | `get_mempool_entry()` (+ depends/spentby) |
 | `getmempoolancestors` | `kth_chain_get_mempool_ancestors` | `get_mempool_ancestors()` |
 | `getmempooldescendants` | `kth_chain_get_mempool_descendants` | `get_mempool_descendants()` |
-| `getblocktemplate` | `kth_chain_sync_mining_template` / `kth_chain_async_mining_template` | `fetch_mining_template()` |
+| `getblocktemplate` | `kth_chain_sync_mining_template` / `kth_chain_async_mining_template` | `fetch_mining_template()` (long polling: `chain_view()`, `mempool_ref().generation()`, `tip_changes()`, `mempool_ref().changes()`) |
 | `getblocktemplatelight` | `kth_chain_sync_mining_template` / `kth_chain_async_mining_template` | `fetch_mining_template()` |
 | `getmininginfo` | `kth_chain_sync_mining_info` / `kth_chain_async_mining_info` | `fetch_mining_info()` |
 | `submitblock` | `kth_chain_sync_submit_block` / `kth_chain_async_submit_block` | `submit_block(block)` |
@@ -135,6 +156,14 @@ help results are prepared during registration. Custom methods must be
 registered before the built-ins, which install `help` last. An omitted parameter
 or an empty string lists all methods. Parameters must be an array containing
 at most one string; other types or extra arguments return invalid params.
+
+## getindexinfo
+
+`getindexinfo ["index_name"]` always returns `{}`, with or without a name: the
+node keeps no transaction, coin statistics or block filter index (compact
+filters are built from the block when asked for), so there is no index whose
+`synced` and `best_block_height` to report. The name must be a string or null;
+other types and extra arguments are rejected with `-32602`.
 
 ## estimatefee
 
@@ -192,7 +221,12 @@ view, so they always describe the same tip.
   files grow in 128 MiB chunks). Only `blk`/`rev` files with numbered `.dat`
   names count, symlinked ones included. A file that cannot be read is skipped;
   it never turns the whole call into an error.
-- `pruned` is not reported.
+- `pruned` is `true` on a node that removes old block files
+  (`db.prune_keep_blocks` is not zero) and `false` on one that keeps every
+  block. A pruning node also reports `pruneheight`, the lowest height from which
+  it holds every block up to the connected tip. It keeps a number of blocks, not
+  a size on disk, so `automatic_pruning` and `prune_target_size` are not
+  reported.
 
 ## getchaintips
 
@@ -211,6 +245,30 @@ against), `confirmations`, `value` in BCH, `scriptPubKey` and `tokenData` as
 `decoderawtransaction` shows them, and `coinbase`. With `include_mempool`, an
 output that a mempool transaction spends is `null`, and an output of a mempool
 transaction is returned with `0` confirmations.
+
+## testmempoolaccept
+
+`testmempoolaccept ["<hex>"] [allowhighfees]` answers whether the mempool would
+admit the transaction, without admitting it: it runs the checks
+`sendrawtransaction` runs, through the same admission path, and the transaction
+is neither pooled nor announced. The array holds exactly one transaction; any
+other count is a `-8` error, and hex that does not decode to one transaction is
+a `-22` error. `allowhighfees` is accepted and changes nothing, since the node
+sets no maximum fee.
+
+The answer is a one-element array with `txid` and `allowed`. An allowed
+transaction also has `size`, `vsize` and `fees` (`base` and `effective-feerate`
+per kB of `vsize`, in BCH). `vsize` is the size the mempool's fee rates are per:
+the serialized size, or 50 bytes per signature check if that is more. A refused
+one has `reject-reason`: `missing-inputs` when a prevout is neither unspent in
+the chain nor an output of a pooled transaction, `18: txn-already-in-mempool`
+and `18: txn-mempool-conflict` (BIP61 code 18, duplicate) when the pool already
+holds it or already holds a spend of one of its prevouts, each with the node's
+own message as `reject-details`, and otherwise the node's own reason.
+
+The answer is for the pool as it was when the test ran, and a pool changes: a
+transaction it allows can still be refused when it is submitted later.
+
 ## Mining: getblocktemplate
 
 `getblocktemplate [template_request]` returns the next-block template with its
@@ -219,12 +277,36 @@ submit the whole block: `capabilities`, `version`, `previousblockhash`,
 `transactions` (each with `data`, `txid`, `hash`, `depends` when it spends an
 earlier template transaction, and `fee` and `sigops`, the transaction's
 sigchecks, from the captured selection), `coinbaseaux`, `coinbasevalue`,
-`target`, `mintime`, `mutable`, `noncerange`, `sigoplimit` (the
+`longpollid`, `target`, `mintime`, `mutable`, `noncerange`, `sigoplimit` (the
 block's sigchecks limit), `sizelimit`, `curtime`, `bits` and `height`. It is the
 same template `getblocktemplatelight` serves, so the two agree on the selection.
-Only `template` mode is supported; long polling is unsupported, so `longpollid`
-is omitted. Fees and sigchecks are captured with the selected transactions and
-remain unchanged when a cached template is served after mempool changes.
+Only `template` mode is supported. Fees and sigchecks are captured with the
+selected transactions and remain unchanged when a cached template is served
+after mempool changes.
+
+### Long polling
+
+`longpollid` names what the template was built on: the tip, and the mempool's
+change counter when its transactions were selected. A request that sends it
+back in its `template_request`, `[{"longpollid":"<id>"}]`, long-polls as BIP22
+describes:
+
+- If the tip has moved on, or the id is not one this node gave out, it is
+  answered at once.
+- Otherwise it is held. A new tip answers it as soon as the block is connected.
+  A mempool change answers it only once it has been held for 60 seconds, since
+  transactions arrive all the time: then at once if the mempool has changed
+  since the template, or else at its next change.
+- If the client closes the connection, or the node shuts down, the hold ends
+  at once. A client that only closed its sending side still gets its template.
+
+The answer is a fresh template with its own `longpollid`. Pools that wait for
+new work this way, instead of asking for a template every few seconds, need it
+to learn of a new block the moment it connects. Requests on other connections
+are answered while one is held; requests pipelined behind it on the same
+connection wait for it. `longpollid` must be a string; any other value is a
+`-32602` error. `getblocktemplatelight` does not long-poll and has no
+`longpollid`.
 
 ## getnetworkinfo
 
@@ -246,6 +328,19 @@ an empty array is a `-32602` error.
 It reads the steady clock, so changing the system clock does not change the
 answer. The method takes no arguments: anything other than omitted params or an
 empty array is a `-32602` error.
+
+## getmempoolinfo
+
+`getmempoolinfo` returns the mempool's `size`, `bytes` and `total_fee`
+(satoshis), and in BCH per kB `mempoolminfee`, the lowest fee rate the mempool
+accepts now, and `minrelaytxfee`, the relay floor. The floor is the size part
+of the node's transaction price, `node.byte_fee_satoshis` per byte, rounded to
+whole satoshis per kB (`0.00001` with the default `1`). The mempool asks more
+only once it has been full: the rate it last evicted plus the increment,
+decaying as blocks come. `mempoolminfee` is never below the floor. Electrum
+servers such as Rostrum answer `blockchain.estimatefee` with it. `loaded`,
+`usage`, `maxmempool`, `permitbaremultisig` and `maxdatacarriersize` are not
+reported.
 
 ## Blocks and transactions
 
