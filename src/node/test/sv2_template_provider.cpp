@@ -1415,6 +1415,27 @@ struct noise_listener_fixture : listener_fixture {
         return std::move(*loaded);
     }
 
+    // Credentials whose certificate was signed offline for [from, until]:
+    // the authority's public key is pinned and its secret not loaded.
+    noise_credentials offline(uint32_t from, uint32_t until) {
+        auto const online = credentials();
+        REQUIRE(online.authority.has_value());
+        auto const certificate = noise_certificate::sign(online.authority->secret(),
+            online.static_key.public_key(), from, until);
+        REQUIRE(certificate.has_value());
+        noise_settings.certificate_file = (chain.dir() / "offline-certificate").string();
+        {
+            auto const bytes = certificate->bytes();
+            std::ofstream output(noise_settings.certificate_file, std::ios::binary);
+            std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
+            REQUIRE(output.good());
+        }
+        noise_settings.authority_public_key = noise_authority_key(authority);
+        auto loaded = credentials();
+        REQUIRE_FALSE(loaded.authority.has_value());
+        return loaded;
+    }
+
     void configure(noise_credentials value, ::asio::any_io_executor handshakes = {}) {
         provider = std::make_shared<template_provider>(noise_settings, io.get_executor(),
             chain.chain(), work_changes.subscribe(), std::move(value), provider_clock(clock),
@@ -1787,6 +1808,60 @@ TEST_CASE("sv2 Noise listener refuses handshakes once an offline certificate exp
     noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
     fixture.write(*client, fixture.first_flight(initiator));
     fixture.require_closed(*client);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener does not send an offline certificate that ends while it computes the answer", "[sv2 noise]") {
+    // The client checks the window when the answer reaches it, so it is
+    // checked again before the answer is sent. The handshake is computed on
+    // an executor this case holds while the certificate ends.
+    captured_log log;
+    ::asio::io_context handshakes;
+    noise_listener_fixture fixture(handshakes.get_executor());
+    fixture.computing = &handshakes;
+    auto const now = fixture.clock->unix_now;
+    fixture.configure(fixture.offline(now - 10, now + 3), handshakes.get_executor());
+    auto const port = fixture.start();
+    // The certificate's watch has read the clock and waits.
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 1; }));
+
+    // The first flight arrives in the certificate's last second, and its
+    // answer is held.
+    fixture.clock->unix_now = now + 3;
+    fixture.computing = nullptr;
+    auto const reads = fixture.clock->unix_reads;
+    auto client = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*client, fixture.first_flight(initiator));
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->unix_reads == reads + 1; }));
+
+    // The certificate ends before the answer is computed: nothing is sent.
+    fixture.clock->unix_now = now + 4;
+    fixture.computing = &handshakes;
+    fixture.require_closed(*client);
+    CHECK(log.count("Refusing every Noise handshake") == 1);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener notices a system clock set past an offline certificate's end", "[sv2 noise]") {
+    // The watch waits on a steady clock, at most certificate_recheck at a
+    // time, for moments on the system clock. One set past the certificate's
+    // end, as at boot, is noticed at the next recheck, not once the wait for
+    // the middle of the window, an hour away, would have ended.
+    captured_log log;
+    noise_listener_fixture fixture;
+    auto const now = fixture.clock->unix_now;
+    fixture.configure(fixture.offline(now - 10, now + 7200));
+    (void)fixture.start();
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 1; }));
+    fixture.drain();
+    CHECK(log.count("every Noise handshake is refused") == 0);
+
+    fixture.clock->unix_now = now + 7201;
+    fixture.clock->advance(template_provider::certificate_recheck);
+    REQUIRE(fixture.wait_until([&] { return log.count("every Noise handshake is refused") == 1; }));
+    // Ended already: there is nothing left to renew it before.
+    CHECK(log.count("sign a new one for the static public key") == 0);
     fixture.stop();
 }
 
