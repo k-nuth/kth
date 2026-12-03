@@ -155,7 +155,10 @@ The steps:
    node. A key that is not a valid public key is refused before anything is
    read or written. The option is taken from the command line only, never from
    a settings file. When the certificate is written but its directory cannot
-   be flushed, the error says that the file is in place.
+   be flushed, the error says that the file is in place. Run again once the
+   disk is fixed: it keeps a file already there that is a certificate for the
+   same static key, signed by the same authority and valid at that moment, and
+   flushes its directory; any other file there is refused and left as it is.
 3. Copy the certificate to `sv2.certificate_file` on the node and start it.
 
 Once a certificate is there, a missing static key file is not created again,

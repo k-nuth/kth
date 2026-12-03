@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +45,8 @@ struct file_operations {
     int open_result = descriptor;
     int open_error = 0;
     int temporary_error = 0;
+    int lock_result = 0;
+    int lock_error = 0;
     int secure_result = 0;
     int inspect_error = 0;
     int sync_result = 0;
@@ -74,6 +77,11 @@ struct file_operations {
         auto name = path;
         name += ".tmp";
         return std::pair{descriptor, name};
+    }
+    int lock(int fd) {
+        REQUIRE(fd == descriptor);
+        last_error = lock_error;
+        return lock_result;
     }
     int secure(int fd) const {
         REQUIRE(fd == descriptor);
@@ -227,6 +235,7 @@ struct failing_operations : node::detail::posix_noise_file_operations {
     enum class step { none, write, short_write, sync, link, sync_directory };
     step failing = step::none;
     int code = 0;
+    int directory_flushes = 0;
 
     std::ptrdiff_t write(int fd, byte_span bytes) {
         if (failing == step::write) {
@@ -255,6 +264,7 @@ struct failing_operations : node::detail::posix_noise_file_operations {
         return posix_noise_file_operations::link(from, to);
     }
     int sync_directory(std::filesystem::path const& path) {
+        ++directory_flushes;
         if (failing == step::sync_directory) {
             errno = EIO;
             return -1;
@@ -287,6 +297,41 @@ struct watched_operations : node::detail::posix_noise_file_operations {
     }
 };
 
+// The node's own operations, with a temporary whose lock cannot be taken, as
+// on a file system without locks or out of lock records. Another start
+// sharing the directory then takes that lock, as it does before it removes a
+// temporary it takes for one a killed start left.
+struct unlockable_operations : node::detail::posix_noise_file_operations {
+    std::filesystem::path temporary;
+    bool taken_by_other = false;
+    int writes = 0;
+    int links = 0;
+
+    std::expected<std::pair<int, std::filesystem::path>, int> create_temporary(
+        std::filesystem::path const& path) {
+        auto created = posix_noise_file_operations::create_temporary(path);
+        if (created) temporary = created->second;
+        return created;
+    }
+    int lock(int) {
+        auto const other = ::open(temporary.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (other != -1) {
+            taken_by_other = ::flock(other, LOCK_EX | LOCK_NB) == 0;
+            ::close(other);
+        }
+        errno = ENOLCK;
+        return -1;
+    }
+    std::ptrdiff_t write(int fd, byte_span bytes) {
+        ++writes;
+        return posix_noise_file_operations::write(fd, bytes);
+    }
+    int link(std::filesystem::path const& from, std::filesystem::path const& to) {
+        ++links;
+        return posix_noise_file_operations::link(from, to);
+    }
+};
+
 #endif
 
 } // namespace
@@ -307,6 +352,11 @@ TEST_CASE("Noise secret file IO refuses failures and releases what it took", "[s
         operations.temporary_error = EACCES;
         expected_closes = 0;
         expected_unlinks = 0;
+    }
+    SECTION("the temporary file cannot be locked") {
+        operations.absent();
+        operations.lock_result = -1;
+        operations.lock_error = ENOLCK;
     }
     SECTION("permissions cannot be secured") {
         operations.absent();
@@ -353,6 +403,8 @@ TEST_CASE("Noise secret file IO refuses failures and releases what it took", "[s
     CHECK(operations.unlinks == expected_unlinks);
     CHECK(generated == operations.temporaries);
     if (operations.link_result == 0) CHECK(operations.links == 0);
+    // Nothing is written into a temporary that is not locked.
+    if (operations.lock_result != 0) CHECK(operations.writes == 0);
     if (operations.open_result != -1 || operations.open_error == EACCES) {
         CHECK(operations.temporaries == 0);
         CHECK(operations.writes == 0);
@@ -626,6 +678,90 @@ TEST_CASE("Noise keeps the temporary it writes locked until its name is gone", "
     REQUIRE(operations.seen.size() >= 2);
     for (auto const& stale : operations.seen) CHECK(stale.empty());
     CHECK(files.names() == std::vector<std::string>{"static.key"});
+}
+
+TEST_CASE("Noise writes no key into a temporary it cannot lock", "[sv2 noise]") {
+    // Another start sharing the directory removes a temporary that holds
+    // bytes and that it can lock. A start that cannot lock its own, which
+    // that other start then can, stops before writing a byte and removes it.
+    credential_files files;
+    auto const path = std::filesystem::path(files.settings.static_key_file);
+    unlockable_operations operations;
+    auto const failed = node::detail::load_noise_secret(operations, path, generated_secret);
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == "cannot lock " + operations.temporary.string() + ": "
+        + std::strerror(ENOLCK));
+    CHECK(operations.taken_by_other);
+    CHECK(operations.writes == 0);
+    CHECK(operations.links == 0);
+    CHECK(files.names().empty());
+    // The next start, which can lock its temporary, creates the key.
+    node::detail::posix_noise_file_operations working;
+    auto const created = node::detail::load_noise_secret(working, path, generated_secret);
+    INFO(created.error_or(""));
+    REQUIRE(created.has_value());
+    CHECK(files.names() == std::vector<std::string>{"static.key"});
+}
+
+TEST_CASE("Noise keeps a file it finds in place and flushes its directory again", "[sv2 noise]") {
+    // A write that fails before its link leaves nothing. One whose link
+    // succeeds and whose directory flush fails leaves the file in place. A
+    // later run that finds there what it would have written keeps it and
+    // flushes the directory again; nothing is ever replaced.
+    using step = failing_operations::step;
+    credential_files files;
+    auto const path = std::filesystem::path(files.settings.static_key_file);
+    auto const secret = generated_secret();
+    failing_operations operations;
+    operations.failing = step::link;
+    auto const unlinked = node::detail::create_noise_file(operations, path, secret);
+    REQUIRE_FALSE(unlinked.has_value());
+    CHECK_FALSE(unlinked.error().in_place);
+    CHECK(files.names().empty());
+
+    operations.failing = step::sync_directory;
+    auto const unflushed = node::detail::create_noise_file(operations, path, secret);
+    REQUIRE_FALSE(unflushed.has_value());
+    CHECK(unflushed.error().in_place);
+    CHECK(unflushed.error().message == path.string() + " is in place, but its directory cannot be "
+        "flushed, so it may not survive a crash: " + std::strerror(EIO));
+    CHECK(files.names() == std::vector<std::string>{"static.key"});
+
+    auto const same = [&](hash_digest const& found) -> std::expected<int, std::string> {
+        if (found != secret) return std::unexpected(std::string("it holds other bytes"));
+        return 1;
+    };
+    // While the directory still cannot be flushed, the run says so again.
+    auto const flushes = operations.directory_flushes;
+    auto const still = node::detail::keep_noise_file<32>(operations, path, true, same);
+    REQUIRE_FALSE(still.has_value());
+    CHECK(still.error() == unflushed.error().message);
+    CHECK(operations.directory_flushes == flushes + 1);
+    // Once it can be, the file is kept and its directory flushed.
+    operations.failing = step::none;
+    auto const kept = node::detail::keep_noise_file<32>(operations, path, true, same);
+    INFO(kept.error_or(""));
+    REQUIRE(kept.has_value());
+    CHECK(*kept == 1);
+    CHECK(operations.directory_flushes == flushes + 2);
+
+    // Anything else is refused without a flush, and left as it is: bytes
+    // the caller would not have written, and a file it cannot read as one.
+    auto const refused = node::detail::keep_noise_file<32>(operations, path, true,
+        [](hash_digest const&) -> std::expected<int, std::string> {
+            return std::unexpected(std::string("it holds other bytes"));
+        });
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == path.string() + " already exists, and is not replaced: it holds "
+        "other bytes");
+    data_chunk const other(5, 0x2a);
+    files.write(path.string(), other);
+    auto const unreadable = node::detail::keep_noise_file<32>(operations, path, true, same);
+    REQUIRE_FALSE(unreadable.has_value());
+    CHECK(unreadable.error() == path.string() + " already exists, and is not replaced: "
+        + path.string() + " holds 5 bytes, not 32");
+    CHECK(operations.directory_flushes == flushes + 2);
+    CHECK(std::filesystem::file_size(path) == other.size());
 }
 
 TEST_CASE("Noise online authority signs at start-up and again past half a lifetime", "[sv2 noise]") {
@@ -971,14 +1107,37 @@ TEST_CASE("Noise signs an offline certificate that the node then takes", "[sv2 n
     CHECK(loaded->certificate.valid_from == 5000u - 3600u);
     CHECK(loaded->certificate.not_valid_after == 5000u + 1000u);
 
-    // An existing certificate is never replaced.
+    // A certificate already there is never replaced. One for this static key
+    // from this authority, valid now, is what a run whose directory flush
+    // failed leaves: signing again keeps it and flushes its directory.
     auto const bytes = loaded->certificate.bytes();
-    auto const again = sign_noise_certificate_file(signing, files.directory, hex, 6000);
-    REQUIRE_FALSE(again.has_value());
-    CHECK(again.error().find("not replaced") != std::string::npos);
+    auto const again = sign_noise_certificate_file(signing, files.directory, hex, 5500);
+    INFO(again.error_or(""));
+    REQUIRE(again.has_value());
+    CHECK(*again == path.string() + " holds a certificate for the static public key " + hex
+        + ", valid from 1400 to 6000, signed by the authority "
+        + noise_authority_key(authority.public_key()) + "; it is kept, and its directory is flushed");
+    // Anything else there is refused and left as it is: a certificate for
+    // another static key, one past its window, and a file that is none.
+    auto const not_kept = [&](std::string const& key, uint32_t now, std::string const& reason) {
+        auto const result = sign_noise_certificate_file(signing, files.directory, key, now);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == path.string() + " already exists, and is not replaced: " + reason);
+    };
+    not_kept(encode_base16(fixed_key(3).public_key()), 5500,
+        "it is a certificate not signed by the authority for this static key");
+    not_kept(hex, 6001, "it is a certificate outside its validity window");
     auto const reloaded = load_noise_credentials(files.settings, 5000);
     REQUIRE(reloaded.has_value());
     CHECK(reloaded->certificate.bytes() == bytes);
+    data_chunk const none(noise_certificate::size, 0x2a);
+    files.write(path.string(), none);
+    not_kept(hex, 5500, "it is a certificate version other than 0");
+    {
+        std::ifstream input(path, std::ios::binary);
+        data_chunk const left{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        CHECK(left == none);
+    }
 
     // What cannot be signed is refused, and nothing is written.
     std::filesystem::remove(path);
