@@ -19,6 +19,13 @@ TEST_CASE("sv2 settings default to disabled localhost listener", "[settings test
     REQUIRE(configuration.port == 8442u);
 }
 
+TEST_CASE("sv2 mining defaults to disabled without a payout address", "[settings tests][sv2 mining]") {
+    node::sv2_settings const configuration;
+    CHECK_FALSE(configuration.mining.enabled);
+    CHECK(configuration.mining.address.empty());
+    CHECK(configuration.mining.open_channel_timeout_seconds == 60u);
+}
+
 TEST_CASE("settings construct default context expected", "[settings tests]") {
     node::settings configuration;
     REQUIRE(configuration.sync_peers == 0u);
