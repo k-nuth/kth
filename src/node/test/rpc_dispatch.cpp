@@ -187,8 +187,13 @@ TEST_CASE("getshv dispatch exposes proofs and preserves CHIP-2026-02 error prece
 
     // Side-branch block at height 1: stored in header/block store, but not on
     // the active chain, so shvroot is omitted and by-hash getshv returns -8.
+    // The organizer stores it and reports the batch as not advancing the tip
+    // (`stale_chain`, nothing added), which is the contract for a side branch.
     auto const side = test::mine_block(genesis.hash(), 1, base_time + test::block_spacing + 1, 0, {}, 0);
-    REQUIRE(fixture.organizer().add_headers({side.header()}).headers_added == 1);
+    auto const stored = fixture.organizer().add_headers({side.header()});
+    REQUIRE(stored.headers_added == 0u);
+    REQUIRE(stored.error == error::stale_chain);
+    REQUIRE(fixture.chain().headers().find(side.hash()) != blockchain::header_index::null_index);
     test::persist_headers(fixture, {side}, 1);
     auto const side_hex = encode_hash(side.hash());
     auto const side_header = request("getblockheader", "[\"" + side_hex + "\"]");
