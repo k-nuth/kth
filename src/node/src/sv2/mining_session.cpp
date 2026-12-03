@@ -82,6 +82,10 @@ bool mining_session::needs_template() const {
     return ready() && engine_.channel_count() > 0 && ! template_prev_;
 }
 
+bool mining_session::has_work_for(hash_digest const& tip) const {
+    return template_prev_ && *template_prev_ == tip;
+}
+
 bool mining_session::awaiting_channel() const {
     return ready() && ! channel_opened_;
 }

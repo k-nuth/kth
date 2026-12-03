@@ -83,7 +83,6 @@ TEST_CASE("sv2 JD validation keeps dormant settings inert and accepts both expli
     settings.jd.mode = "coinbase-only";
     settings.jd.user_identity = std::string(255, 'x');
     settings.jd.response_timeout_seconds = 600;
-    settings.handshake_timeout_seconds = 600;
     CHECK(validate_jd_settings(settings, error));
     settings.jd.user_identity = "\xc2\xa3\xe2\x82\xac\xf0\x90\x80\x80";
     CHECK(validate_jd_settings(settings, error));
@@ -145,10 +144,7 @@ TEST_CASE("sv2 JD validation refuses missing prerequisites and malformed upstrea
     }
     for (auto const timeout : {0u, 601u}) {
         settings = valid;
-        settings.handshake_timeout_seconds = timeout;
-        check(settings, "deadlines");
-        settings = valid;
         settings.jd.response_timeout_seconds = timeout;
-        check(settings, "deadlines");
+        check(settings, "sv2.jd.response_timeout_seconds");
     }
 }
