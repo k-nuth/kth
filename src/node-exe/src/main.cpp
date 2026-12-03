@@ -18,6 +18,9 @@
 #include <kth/infrastructure/display_mode.hpp>
 #include <kth/node/executor/executor.hpp>
 #include <kth/node/executor/executor_info.hpp>
+#if defined(KTH_WITH_SV2)
+#include <kth/node/sv2/noise_credentials.hpp>
+#endif
 #include <kth/domain/version.hpp>
 
 #include <crypto/sha256.h>
@@ -74,6 +77,27 @@ bool compact_utxo_offline(kth::node::configuration const& config) {
     }
     auto const elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
     spdlog::info("[maintenance] UTXO compaction complete in {:.3f}s; database closed", elapsed);
+    return true;
+}
+#endif
+
+#if defined(KTH_WITH_SV2)
+// Offline too: signs a Noise certificate for a Template Provider whose
+// authority key is kept off it, and opens no database (docs/sv2.md).
+bool sign_sv2_certificate(kth::node::configuration const& config, std::ostream& output) {
+    auto const now = kth::node::sv2::noise_clock();
+    if ( ! now) {
+        spdlog::error("[sv2] Cannot sign a Noise certificate: the clock is {}",
+            kth::node::sv2::to_string(now.error()));
+        return false;
+    }
+    auto const written = kth::node::sv2::sign_noise_certificate_file(config.sv2,
+        config.database.directory, config.sv2_sign_certificate, *now);
+    if ( ! written) {
+        spdlog::error("[sv2] Cannot sign a Noise certificate: {}", written.error());
+        return false;
+    }
+    output << *written << std::endl;
     return true;
 }
 #endif
@@ -248,6 +272,10 @@ bool menu(kth::node::parser& metadata, kth::node::executor& host, std::ostream& 
         host.print_version(version());
         return true;
     }
+
+#if defined(KTH_WITH_SV2)
+    if ( ! config.sv2_sign_certificate.empty()) return sign_sv2_certificate(config, output);
+#endif
 
 #if ! defined(KTH_DB_READONLY)
     if (config.compact_utxo) return compact_utxo_offline(config);

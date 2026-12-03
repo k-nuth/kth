@@ -7,8 +7,10 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include <kth/domain/message/version.hpp>
 #include <kth/domain/concepts.hpp>
 #include <kth/domain/constants.hpp>
 #include <kth/domain/define.hpp>
@@ -49,11 +51,11 @@ struct KD_API addrv2_entry {
     static
     size_t expected_addr_size(bip155_network net);
 
-    /// Convert IP, Tor v3 and I2P entries to a tagged network address.
+    /// Convert to network_address (only for IPv4/IPv6)
     [[nodiscard]]
     std::optional<infrastructure::message::network_address> to_network_address() const;
 
-    /// Create from a tagged IP, Tor v3 or I2P network address.
+    /// Create from network_address. IPv4/IPv6 always yield a valid entry.
     static
     addrv2_entry from_network_address(infrastructure::message::network_address const& addr);
 
@@ -88,7 +90,7 @@ struct KD_API addrv2 {
     entry_list const& addresses() const;
 
 
-    /// Convert supported entries, retaining their network tags.
+    /// Convert to legacy network_address list (IPv4/IPv6 only)
     [[nodiscard]]
     infrastructure::message::network_address::list to_network_addresses() const;
 
@@ -101,14 +103,9 @@ struct KD_API addrv2 {
     [[nodiscard]]
     size_t serialized_size(uint32_t version) const;
 
-    static
-    std::string const command;
-
-    static
-    uint32_t const version_minimum;
-
-    static
-    uint32_t const version_maximum;
+    static constexpr std::string_view command = "addrv2";
+    static constexpr uint32_t version_minimum = version::level::feature_negotiation;
+    static constexpr uint32_t version_maximum = version::level::maximum;
 
     /// Maximum addresses per message (same as addr message)
     static constexpr size_t max_addresses = 1000;

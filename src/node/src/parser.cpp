@@ -4,6 +4,7 @@
 
 #include <kth/node/parser.hpp>
 
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -32,6 +33,9 @@
 
 #include <kth/node/full_node.hpp>
 #include <kth/node/settings.hpp>
+#if defined(KTH_WITH_SV2)
+#include <kth/node/sv2/noise_credentials.hpp>
+#endif
 
 namespace kth::node {
 
@@ -146,6 +150,13 @@ void add_command_options(CLI::App& app, configuration& cfg) {
     app.add_flag("--" KTH_SETTINGS_VARIABLE ",-s", cfg.settings,
         "Display all configuration settings.");
 
+#if defined(KTH_WITH_SV2)
+    app.add_option("--sv2-sign-certificate", cfg.sv2_sign_certificate,
+        "Sign a Noise certificate for this Template Provider static public key (64 hex digits, as "
+        "the node logs it) with the authority secret key in sv2.authority_key_file, write it to "
+        "sv2.certificate_file and exit. Run it where the authority key is kept.");
+#endif
+
     app.add_flag("--" KTH_VERSION_VARIABLE ",-v", cfg.version,
         "Display version information.");
 
@@ -205,16 +216,13 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--net.manual_attempt_limit", cfg.network.manual_attempt_limit);
     app.add_option("--net.connect_batch_size",   cfg.network.connect_batch_size);
     app.add_option("--net.connect_timeout_seconds", cfg.network.connect_timeout_seconds);
+    // Read by every build, so that one without the feature refuses it (see
+    // check_proxy) and never takes a proxy it was given for no proxy at all.
     app.add_option("--net.proxy", cfg.network.proxy,
-        "SOCKS5 proxy as numeric IP:port; empty disables proxying.");
+        "SOCKS5 proxy as numeric IP:port; empty disables proxying. "
+        "Needs a build with the option socks5.");
     app.add_option("--net.proxy_randomize", cfg.network.proxy_randomize,
         "Use fresh SOCKS5 credentials for each outbound connection (default true).");
-    app.add_option("--net.i2psam", cfg.network.i2psam,
-        "I2P SAM 3.1 bridge as numeric IP:port; empty disables I2P.");
-    app.add_option("--net.i2p_accept_incoming", cfg.network.i2p_accept_incoming,
-        "Accept I2P peers and keep a persistent destination (default true).");
-    app.add_option("--net.i2p_private_key_file", cfg.network.i2p_private_key_file,
-        "I2P private key file; defaults to i2p_private_key next to the database.");
     app.add_option("--net.channel_handshake_seconds", cfg.network.channel_handshake_seconds);
     app.add_option("--net.channel_heartbeat_minutes", cfg.network.channel_heartbeat_minutes);
     app.add_option("--net.channel_inactivity_minutes", cfg.network.channel_inactivity_minutes);
@@ -223,7 +231,7 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--net.host_pool_capacity",   cfg.network.host_pool_capacity);
     app.add_option("--net.hosts_file",           cfg.network.peers_file);
     add_parse_from_option(app, "--net.self", cfg.network.self,
-        "The advertised public address of this node.");
+        "The public address this node announces as its own. Without one, each peer is given the address it reports seeing.");
     add_parse_from_list(app, "--net.blacklist", cfg.network.blacklist,
         "IP addresses to disallow as peers.");
     add_parse_from_list(app, "--net.peer", cfg.network.peers,
@@ -246,6 +254,20 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--db.nocow",            cfg.database.nocow,
         "On btrfs, create the UTXO and LMDB stores without copy-on-write (default true).");
     app.add_option("--db.cache_capacity",   cfg.database.cache_capacity);
+    app.add_option("--db.prune_keep_blocks", cfg.database.prune_keep_blocks,
+        "Keep the block and undo data of this many blocks below the tip and remove older "
+        "block files. 0 keeps every block (default); otherwise at least 288.")
+        ->check(CLI::Validator([](std::string& text) -> std::string {
+            uint32_t value = 0;
+            auto const [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (ec != std::errc{} || end != text.data() + text.size()) {
+                return "not a number of blocks";
+            }
+            if (value != 0 && value < kth::database::settings::minimum_prune_keep_blocks) {
+                return "a pruning node keeps at least 288 blocks";
+            }
+            return {};
+        }, "0 or >= 288"));
 
     // [chain]
     app.add_option("--chain.cores",                cfg.chain.cores);
@@ -257,8 +279,11 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--chain.fix_checkpoints", cfg.chain.fix_checkpoints);
     app.add_option("--chain.full_validation", cfg.chain.full_validation);
     app.add_option("--chain.validation_batch_blocks", cfg.chain.validation_batch_blocks,
-        "Fully validated blocks connected per batch, 1..1000 (default 500; about 1 GB of memory per 100).")
-        ->check(CLI::Range(1u, 1000u));
+        "The most fully validated blocks connected per batch, 1..20000 (default 20000).")
+        ->check(CLI::Range(1u, 20000u));
+    app.add_option("--chain.validation_batch_bytes", cfg.chain.validation_batch_bytes,
+        "The most bytes of blocks in a fully validated batch, its first block aside (default 512 MiB; about ten times that in memory at peak).")
+        ->check(CLI::Range(uint64_t{1}, uint64_t{1} << 40));
 
     // [fork]
     app.add_option("--fork.easy_blocks", cfg.chain.easy_blocks);
@@ -280,6 +305,12 @@ void add_settings(CLI::App& app, configuration& cfg) {
 #endif
 
     // [node]
+    // Known to every build: a build without the feature refuses it (see
+    // check_bloom_filters) rather than ignore it in a configuration file.
+    app.add_option("--node.bloom_filters",         cfg.node.bloom_filters,
+        "Serve wallets that load a bloom filter: filterload, filteradd, filterclear and merkleblock "
+        "answers. Needs a build with the option bloom_filters, where it is on by default; "
+        "off in a build without it.");
     app.add_option("--node.block_latency_seconds", cfg.node.block_latency_seconds);
     app.add_option("--node.notify_limit_hours",    cfg.chain.notify_limit_hours);
     app.add_option("--node.byte_fee_satoshis",     cfg.chain.byte_fee_satoshis);
@@ -314,6 +345,11 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--node.refresh_transactions",           cfg.node.refresh_transactions);
     app.add_option("--node.compact_blocks_high_bandwidth",  cfg.node.compact_blocks_high_bandwidth);
     app.add_option("--node.ds_proofs",                      cfg.node.ds_proofs_enabled);
+#if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)
+    app.add_option("--node.compact_filters",                cfg.node.compact_filters,
+        "Serve compact block filters to light wallets: getcfilters, getcfheaders and getcfcheckpt "
+        "(default false). Not on a pruning node.");
+#endif
     add_enum_option(app, "--node.display",
         cfg.node.display, parse_display_mode,
         "Display mode (tui, log, daemon).");
@@ -336,25 +372,40 @@ void add_settings(CLI::App& app, configuration& cfg) {
 
     // [sv2]
     app.add_option("--sv2.enabled", cfg.sv2.enabled,
-        "Enable the Stratum V2 listener.");
+        "Enable the Stratum V2 Template Provider, in plaintext unless sv2.noise. Needs a build with the option sv2.");
     app.add_option("--sv2.bind", cfg.sv2.bind,
-        "Address the Stratum V2 listener binds to (default 127.0.0.1).");
+        "Address the Template Provider binds to (default 127.0.0.1).");
     app.add_option("--sv2.port", cfg.sv2.port,
-        "TCP port for the Stratum V2 listener (default 8442).");
+        "TCP port for the Template Provider (default 8442).");
+    // Known to every build: a build without the feature refuses it (see
+    // check_sv2) rather than ignore it in a configuration file.
     app.add_option("--sv2.noise", cfg.sv2.noise,
-        "Require the Noise handshake and encrypted transport (default true).");
+        "Require the Noise handshake and encrypted frames on every connection (default false). "
+        "Needs a build with the option sv2.");
+#if defined(KTH_WITH_SV2)
     app.add_option("--sv2.static_key_file", cfg.sv2.static_key_file,
-        "Provider's 32-byte static secret key file (generated if absent).");
+        "The provider's 32-byte static secret key, owner-only (default sv2_static_key in the data "
+        "directory). Created when absent on a start with sv2.noise; with sv2.certificate_file, only "
+        "while there is no certificate that can be read. A relative path is taken from the data "
+        "directory.");
     app.add_option("--sv2.authority_key_file", cfg.sv2.authority_key_file,
-        "Certificate authority's 32-byte secret key file (generated if absent).");
+        "The authority's 32-byte secret key, which signs the provider's certificates (default "
+        "sv2_authority_key in the data directory). Created when absent on a start with sv2.noise, "
+        "unless sv2.authority_public_key is set: then it must already hold that key. Not read with "
+        "sv2.certificate_file. A relative path is taken from the data directory.");
     app.add_option("--sv2.certificate_file", cfg.sv2.certificate_file,
-        "Offline-signed 74-byte certificate file (empty signs at startup).");
+        "A 74-byte certificate for the static key, signed offline with --sv2-sign-certificate; the "
+        "authority's secret key then stays off the node (default empty: the node signs its own). "
+        "Must be a regular file, not a symbolic link. A relative path is taken from the data "
+        "directory.");
     app.add_option("--sv2.authority_public_key", cfg.sv2.authority_public_key,
-        "Base58Check authority public key (required with an offline certificate).");
+        "The authority public key (sv2-spec 4.7 encoding): required with sv2.certificate_file; "
+        "otherwise sv2.authority_key_file must already hold its secret key.");
     app.add_option("--sv2.certificate_validity_seconds", cfg.sv2.certificate_validity_seconds,
-        "Lifetime in seconds of certificates signed at startup (default 2592000).");
-    app.add_option("--sv2.handshake_timeout_seconds", cfg.sv2.handshake_timeout_seconds,
-        "Deadline in seconds for the complete Noise handshake (default 10).");
+        "Lifetime of the certificates the node signs, and of those --sv2-sign-certificate signs "
+        "(default 2592000, 30 days); each also starts an hour before the clock. The node signs one "
+        "at start-up and another at the first handshake once less than half of this lifetime is "
+        "left.");
     app.add_option("--sv2.mining.enabled", cfg.sv2.mining.enabled,
         "Accept Mining Protocol clients on the Stratum V2 listener.");
     app.add_option("--sv2.mining.address", cfg.sv2.mining.address,
@@ -364,13 +415,11 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--sv2.jd.enabled", cfg.sv2.jd.enabled,
         "Enable the Stratum V2 Job Declaration client (default false).");
     app.add_option("--sv2.jd.mining_address", cfg.sv2.jd.mining_address,
-        "Pool Mining Protocol host:port or [IPv6]:port; an onion address needs net.proxy, "
-        "and a .b32.i2p address takes port 0 and needs net.i2psam.");
+        "Pool Mining Protocol host:port or [IPv6]:port; an onion address needs net.proxy.");
     app.add_option("--sv2.jd.mining_authority_public_key", cfg.sv2.jd.mining_authority_public_key,
         "Base58Check Noise authority key pinned for the pool Mining Protocol connection.");
     app.add_option("--sv2.jd.jds_address", cfg.sv2.jd.jds_address,
-        "Job Declaration Server host:port or [IPv6]:port; an onion address needs net.proxy, "
-        "and a .b32.i2p address takes port 0 and needs net.i2psam.");
+        "Job Declaration Server host:port or [IPv6]:port; an onion address needs net.proxy.");
     app.add_option("--sv2.jd.jds_authority_public_key", cfg.sv2.jd.jds_authority_public_key,
         "Base58Check Noise authority key pinned for the Job Declaration Server.");
     app.add_option("--sv2.jd.user_identity", cfg.sv2.jd.user_identity,
@@ -378,7 +427,9 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--sv2.jd.mode", cfg.sv2.jd.mode,
         "Job Declaration mode: coinbase-only or full-template (default coinbase-only).");
     app.add_option("--sv2.jd.response_timeout_seconds", cfg.sv2.jd.response_timeout_seconds,
-        "Upstream response deadline in seconds, from 1 to 600 (default 10).");
+        "Upstream deadline in seconds for connecting, the Noise handshake and each response, "
+        "from 1 to 600 (default 10).");
+#endif
 }
 
 // Read KTH_* env vars once and, for the subset of names that map to CLI11
@@ -419,25 +470,87 @@ void set_flat_config(CLI::App& app, std::filesystem::path const& config_path) {
 
 // Preserve the historical non-BCH configuration restriction. BCH uses the
 // independent Knuth policy and can disable it without relaxing consensus.
-bool check_standardness_policy([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
-#if !defined(KTH_CURRENCY_BCH)
-    if (cfg.net == domain::config::network::mainnet && cfg.chain.accept_non_standard_transactions) {
-        error << "Error: acceptnonstdtxn is not allowed on mainnet; "
-                 "standardness policy cannot be disabled on the main network." << std::endl;
+// A filter header chains back to the first block, and a filter is built from
+// its block: a node that removes old blocks can serve neither.
+bool check_compact_filters(configuration const& cfg, std::ostream& error) {
+    if (cfg.node.compact_filters && cfg.database.prune_keep_blocks != 0) {
+        error << "Error: node.compact_filters is not allowed on a pruning node "
+                 "(db.prune_keep_blocks); it needs every block." << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// A build without the feature has no Template Provider, so it does not start
+// as if it listened, nor take sv2.noise as if it encrypted anything. With
+// the feature, the Noise settings that need no file are refused here, before
+// the node starts anything; the keys and the certificate are read before the
+// chain starts (full_node::start).
+bool check_sv2([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+#if ! defined(KTH_WITH_SV2)
+    if (cfg.sv2.enabled) {
+        error << "Error: sv2.enabled needs a build with the option sv2." << std::endl;
+        return false;
+    }
+    if (cfg.sv2.noise) {
+        error << "Error: sv2.noise needs a build with the option sv2." << std::endl;
+        return false;
+    }
+#else
+    if (cfg.sv2.enabled && cfg.sv2.noise) {
+        auto const checked = sv2::check_noise_settings(cfg.sv2);
+        if ( ! checked) {
+            error << "Error: " << checked.error() << "." << std::endl;
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+// A build without the feature does not serve bloom filters, so it does not
+// start as if it did.
+bool check_bloom_filters([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+#if ! defined(KTH_WITH_BLOOM_FILTERS)
+    if (cfg.node.bloom_filters) {
+        error << "Error: node.bloom_filters needs a build with the option bloom_filters." << std::endl;
         return false;
     }
 #endif
     return true;
 }
 
-bool check_i2p_bridge([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+// A node given a proxy was asked not to connect directly. A build without the
+// feature cannot use one, so it refuses to start: going on would connect
+// directly and show every peer the address the proxy was there to hide.
+bool check_proxy([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+// A WebAssembly build has no network settings: it makes no connections of its own.
 #if ! defined(__EMSCRIPTEN__)
-    if ( ! cfg.network.i2psam.empty()) {
-        auto const bridge = authority::parse_from(cfg.network.i2psam);
-        if ( ! bridge || bridge->is_overlay() || bridge->port() == 0) {
-            error << "Error: net.i2psam requires a numeric IP and nonzero port." << std::endl;
-            return false;
-        }
+#if ! defined(KTH_WITH_SOCKS5)
+    if ( ! cfg.network.proxy.empty()) {
+        error << "Error: net.proxy needs a build with the option socks5; "
+                 "this one would connect directly." << std::endl;
+        return false;
+    }
+#endif
+    // WebSocket discovery resolves, with the system's resolver, the names its
+    // peers announce. Behind a proxy that is a lookup no proxy carries, of a
+    // name a peer chose.
+    if ( ! cfg.network.proxy.empty() && cfg.network.ws_discovery) {
+        error << "Error: net.ws_discovery is not allowed with net.proxy; "
+                 "it resolves names without the proxy." << std::endl;
+        return false;
+    }
+#endif // ! defined(__EMSCRIPTEN__)
+    return true;
+}
+
+bool check_standardness_policy([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+#if !defined(KTH_CURRENCY_BCH)
+    if (cfg.net == domain::config::network::mainnet && cfg.chain.accept_non_standard_transactions) {
+        error << "Error: acceptnonstdtxn is not allowed on mainnet; "
+                 "standardness policy cannot be disabled on the main network." << std::endl;
+        return false;
     }
 #endif
     return true;
@@ -499,6 +612,7 @@ bool parser::parse(int argc, char const* argv[], std::ostream& error) {
             merged.help = configured.help;
             merged.settings = configured.settings;
             merged.version = configured.version;
+            merged.sv2_sign_certificate = configured.sv2_sign_certificate;
 #if ! defined(KTH_DB_READONLY)
             merged.initchain = configured.initchain;
             merged.init_and_run = configured.init_and_run;
@@ -559,7 +673,9 @@ bool parser::parse(int argc, char const* argv[], std::ostream& error) {
             }
         }
 
-        if ( ! check_standardness_policy(configured, error) || ! check_i2p_bridge(configured, error)) {
+        if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
+            || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
+            || ! check_sv2(configured, error)) {
             return false;
         }
 
@@ -635,7 +751,9 @@ bool parser::parse_from_file(kth::path const& config_path, std::ostream& error) 
         }
     }
 
-    if ( ! check_standardness_policy(configured, error) || ! check_i2p_bridge(configured, error)) {
+    if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
+            || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
+            || ! check_sv2(configured, error)) {
         return false;
     }
 

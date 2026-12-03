@@ -216,7 +216,7 @@ KN_API ::asio::awaitable<code> run_ping_pong(
 /// @param timeout Maximum time to wait for response
 /// @return Vector of addresses or error
 [[nodiscard]]
-KN_API awaitable_expected<infrastructure::message::network_address::list> request_addresses(
+KN_API awaitable_expected<domain::message::address> request_addresses(
     peer_session& peer,
     std::chrono::seconds timeout);
 
@@ -242,6 +242,14 @@ KN_API ::asio::awaitable<code> send_addrv2(
 /// @param addresses Addresses to send (will be converted to appropriate format)
 [[nodiscard]]
 KN_API ::asio::awaitable<code> send_addresses_auto(
+    peer_session& peer,
+    infrastructure::message::network_address::list const& addresses);
+
+/// As send_addresses_auto, without waiting: false when the peer's control
+/// queue is full or the session is stopped, and then nothing is queued. For a
+/// sender that must not be held by a peer that is not reading.
+[[nodiscard]]
+KN_API bool try_send_addresses_auto(
     peer_session& peer,
     infrastructure::message::network_address::list const& addresses);
 
@@ -342,7 +350,10 @@ struct batch_timing_stats {
 /// @param peer The peer session
 /// @param blocks Vector of {height, hash} pairs to request
 /// @param timeout Maximum time to wait for ALL blocks
-/// @return Vector of received blocks with heights, or error
+/// @return Vector of received blocks with heights, or error. When the time
+///         runs out: error::peer_throttling if none of the requested blocks
+///         arrived, error::channel_timeout if at least one did. A block that
+///         was not requested does not count.
 /// @note Blocks may be received out of order; vector is sorted by height on return
 template<sync_mode Mode>
 [[nodiscard]]

@@ -3,7 +3,6 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chrono>
-#include <exception>
 #include <optional>
 #include <set>
 #include <string>
@@ -164,54 +163,6 @@ TEST_CASE("peer_manager keys proxied peers by destination", "[peer_manager][sock
     CHECK(manager.count_snapshot() == 0);
 }
 
-TEST_CASE("peer_manager distinguishes overlays and refuses duplicate overlay addresses", "[peer_manager][i2p][onion]") {
-    ::asio::io_context ctx;
-    peer_manager manager(ctx.get_executor());
-    auto const settings = make_test_settings_pm();
-    auto make = [&](infrastructure::message::address_network network, uint8_t value, uint16_t port, uint64_t nonce) {
-        infrastructure::message::overlay_address bytes{};
-        bytes[0] = value;
-        infrastructure::config::authority const address(
-            infrastructure::message::network_address(0, 0, network, bytes, port));
-        auto peer = std::make_shared<peer_session>(::asio::ip::tcp::socket(ctx), settings, true,
-            infrastructure::config::endpoint(address));
-        peer->set_nonce(nonce);
-        return peer;
-    };
-    auto i2p = make(infrastructure::message::address_network::i2p, 1, 0, 1);
-    auto other_i2p = make(infrastructure::message::address_network::i2p, 2, 0, 2);
-    auto onion = make(infrastructure::message::address_network::torv3, 1, 8333, 3);
-    auto duplicate = make(infrastructure::message::address_network::i2p, 1, 0, 4);
-    auto other_port = make(infrastructure::message::address_network::torv3, 1, 18333, 5);
-    REQUIRE(i2p->has_peer_address());
-    REQUIRE( ! i2p->has_numeric_authority());
-    CHECK(i2p->destination() != onion->destination());
-    std::vector<code> admissions;
-    std::vector<bool> found;
-    std::exception_ptr exception;
-    bool done = false;
-    ::asio::co_spawn(ctx, [&]() -> ::asio::awaitable<void> {
-        for (auto const& peer : {i2p, other_i2p, onion, duplicate, other_port}) {
-            admissions.push_back(co_await manager.add(peer));
-        }
-        found.push_back(co_await manager.exists_by_authority(i2p->authority()));
-        found.push_back(co_await manager.exists_by_destination(other_port->destination()));
-        found.push_back(co_await manager.exists_by_ip(::asio::ip::address_v6::any()));
-        co_await manager.remove(i2p);
-        found.push_back(co_await manager.exists_by_destination(i2p->destination()));
-        found.push_back(co_await manager.exists_by_destination(other_i2p->destination()));
-        manager.stop_all();
-    }, [&](std::exception_ptr e) { exception = e; done = true; });
-    run_until_pm(ctx, [&] { return done; });
-    REQUIRE(done);
-    REQUIRE( ! exception);
-    REQUIRE(admissions == std::vector<code>{error::success, error::success, error::success,
-        error::address_in_use, error::address_in_use});
-    CHECK(found == std::vector<bool>{true, true, false, false, true});
-    kth::test::drain_context(ctx);
-    CHECK(manager.count_snapshot() == 0);
-}
-
 // =============================================================================
 // Add/Remove Tests
 // =============================================================================
@@ -265,6 +216,62 @@ TEST_CASE("peer_manager add multiple peers", "[peer_manager]") {
 
     REQUIRE(added == 5);
     REQUIRE(manager.count_snapshot() == 5);
+}
+
+// BIP152: a node asks a few peers for high-bandwidth compact blocks. The
+// slots are counted where the peers are held, so one is free again as its
+// peer is removed, with nothing else to tell.
+TEST_CASE("peer_manager gives out compact block slots and takes them back with their peers", "[peer_manager][compact_blocks]") {
+    ::asio::io_context ctx;
+    test_peers pool(ctx);
+    peer_manager manager(ctx.get_executor(), 100);
+
+    std::vector<peer_session::ptr> peers;
+    for (int i = 0; i < 4; ++i) {
+        auto peer = pool.make();
+        peer->set_nonce(2000 + i);
+        peers.push_back(peer);
+    }
+    auto const stranger = pool.make();
+    stranger->set_nonce(2999);
+
+    bool done = false;
+    std::vector<bool> taken;
+    bool again = false;
+    bool unknown = true;
+    size_t held = 0;
+    bool fourth_before = true;
+    bool fourth_after = false;
+    size_t held_after = 0;
+    ::asio::co_spawn(ctx, [&]() -> ::asio::awaitable<void> {
+        for (auto const& peer : peers) {
+            (void)co_await manager.add(peer);
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            taken.push_back(co_await manager.take_compact_slot(peers[i], 3));
+        }
+        // Its own slot, asked for again: still one slot.
+        again = co_await manager.take_compact_slot(peers[0], 3);
+        // A peer the manager does not hold gets none.
+        unknown = co_await manager.take_compact_slot(stranger, 3);
+        fourth_before = co_await manager.take_compact_slot(peers[3], 3);
+        held = co_await manager.compact_slots();
+
+        co_await manager.remove(peers[1]);
+        held_after = co_await manager.compact_slots();
+        fourth_after = co_await manager.take_compact_slot(peers[3], 3);
+        done = true;
+    }, ::asio::detached);
+    run_until_pm(ctx, [&]{ return done; });
+
+    REQUIRE(done);
+    CHECK(taken == std::vector<bool>{true, true, true});
+    CHECK(again);
+    CHECK_FALSE(unknown);
+    CHECK_FALSE(fourth_before);
+    CHECK(held == 3);
+    CHECK(held_after == 2);
+    CHECK(fourth_after);
 }
 
 TEST_CASE("peer_manager add duplicate nonce rejected", "[peer_manager]") {

@@ -47,9 +47,7 @@ domain::message::version make_version_message(
     version.set_value(config.protocol_version);
     version.set_services(config.services);
     version.set_timestamp(uint64_t(zulu_time()));
-    // Version still carries a legacy IP address, even on an overlay stream.
-    version.set_address_receiver((peer_authority.is_overlay()
-        ? infrastructure::config::authority::any() : peer_authority).to_network_address());
+    version.set_address_receiver(peer_authority.to_network_address());
     version.set_nonce(config.nonce);
     version.set_user_agent(config.user_agent);
     version.set_start_height(config.start_height);
@@ -485,7 +483,7 @@ handshake_config make_handshake_config(
 // Address Protocol
 // =============================================================================
 
-awaitable_expected<infrastructure::message::network_address::list> request_addresses(
+awaitable_expected<domain::message::address> request_addresses(
     peer_session& peer,
     std::chrono::seconds timeout)
 {
@@ -519,19 +517,28 @@ awaitable_expected<infrastructure::message::network_address::list> request_addre
     auto const& command = raw.heading.command();
     byte_reader reader(raw.payload);
 
-    spdlog::info("[protocol] Received address response from [{}]: command='{}', payload_size={}",
+    spdlog::debug("[protocol] Received address response from [{}]: command='{}', payload_size={}",
         peer.authority(), command, raw.payload.size());
 
     // Handle both addr (legacy) and addrv2 (BIP155) formats
     if (command == domain::message::addrv2::command) {
-        // Keep the network tag when converting from addrv2.
+        // Parse as addrv2 and convert to legacy address format
         auto addrv2_result = domain::message::addrv2::from_data(reader, peer.negotiated_version());
         if (!addrv2_result) {
             spdlog::debug("[protocol] Failed to parse addrv2 from [{}]", peer.authority());
             co_return std::unexpected(error::bad_stream);
         }
 
-        co_return addrv2_result->to_network_addresses();
+        // Convert to legacy format (only IPv4/IPv6 addresses)
+        auto addresses = addrv2_result->to_network_addresses();
+        spdlog::debug("[protocol] Parsed addrv2 from [{}]: {} entries, {} convertible to legacy",
+            peer.authority(), addrv2_result->addresses().size(), addresses.size());
+
+        auto legacy = domain::message::address::create(std::move(addresses));
+        if ( ! legacy) {
+            co_return std::unexpected(legacy.error());
+        }
+        co_return std::move(*legacy);
     }
 
     // Parse as legacy addr
@@ -541,7 +548,7 @@ awaitable_expected<infrastructure::message::network_address::list> request_addre
         co_return std::unexpected(error::bad_stream);
     }
 
-    co_return std::move(addr_result->addresses());
+    co_return std::move(*addr_result);
 }
 
 ::asio::awaitable<code> send_addresses(
@@ -558,19 +565,26 @@ awaitable_expected<infrastructure::message::network_address::list> request_addre
     co_return co_await peer.send(addresses);
 }
 
+namespace {
+
+auto to_addrv2(infrastructure::message::network_address::list const& addresses) {
+    domain::message::addrv2::entry_list entries;
+    entries.reserve(addresses.size());
+    for (auto const& addr : addresses) {
+        entries.push_back(domain::message::addrv2_entry::from_network_address(addr));
+    }
+    return domain::message::addrv2::create(std::move(entries));
+}
+
+} // namespace
+
 ::asio::awaitable<code> send_addresses_auto(
     peer_session& peer,
     infrastructure::message::network_address::list const& addresses)
 {
     // If peer supports addrv2, send addrv2; otherwise send addr
     if (peer.wants_addrv2()) {
-        // Convert to addrv2 format
-        domain::message::addrv2::entry_list entries;
-        entries.reserve(addresses.size());
-        for (auto const& addr : addresses) {
-            entries.push_back(domain::message::addrv2_entry::from_network_address(addr));
-        }
-        auto message = domain::message::addrv2::create(std::move(entries));
+        auto message = to_addrv2(addresses);
         if ( ! message) {
             co_return message.error();
         }
@@ -582,6 +596,18 @@ awaitable_expected<infrastructure::message::network_address::list> request_addre
         }
         co_return co_await peer.send(*message);
     }
+}
+
+bool try_send_addresses_auto(
+    peer_session& peer,
+    infrastructure::message::network_address::list const& addresses)
+{
+    if (peer.wants_addrv2()) {
+        auto const message = to_addrv2(addresses);
+        return message && peer.try_send(*message);
+    }
+    auto const message = domain::message::address::create(addresses);
+    return message && peer.try_send(*message);
 }
 
 // =============================================================================
@@ -791,7 +817,11 @@ awaitable_expected<std::vector<block_result<Mode>>> request_blocks_batch(
         if (index == 1) {
             spdlog::debug("[protocol] Timeout waiting for batch blocks from [{}] ({}/{} received)",
                 peer.authority(), received_blocks.size(), blocks.size());
-            co_return std::unexpected(error::channel_timeout);
+            // A peer that sent part of the batch is slow. One that sent
+            // nothing in the whole time is not serving blocks at all, which
+            // the caller treats differently.
+            co_return std::unexpected(received_blocks.empty()
+                ? error::peer_throttling : error::channel_timeout);
         }
 
         // Ours now; the slot is cleared when the next wait begins.
