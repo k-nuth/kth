@@ -22,11 +22,14 @@
 #include <utility>
 #include <vector>
 
+#include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/address_v4.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
@@ -44,6 +47,7 @@
 #include <kth/infrastructure/utility/data.hpp>
 #include <kth/node/full_node.hpp>
 #include <kth/node/mining/work.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/jd_client.hpp>
@@ -108,7 +112,23 @@ struct operation {
 // There are no worker threads. Each pending operation is driven only until a
 // fixed deadline, including when an assertion unwinds and cleanup cancels it.
 struct io_driver {
+    // As in the node: the one consumer of the chain's doorbells, whose rings
+    // reach the provider, or a client started on its own, through a
+    // subscription each.
+    node::mining::work_changes work_changes;
+    std::future<void> work_changes_done;
+    // What the listener gives its client: a bell rung on each change of the
+    // mining work. One thread runs io, so it is used from one strand.
+    node::mining::work_bell work;
+    node::mining::doorbell work_ends{1};
+    std::future<void> rings;
+    // After what its coroutines wait on, so it is destroyed first.
     ::asio::io_context io;
+
+    // Every subscription is made before this.
+    void run_work_changes(blockchain::block_chain& chain) {
+        work_changes_done = ::asio::co_spawn(io, work_changes.run(chain), ::asio::use_future);
+    }
 
     template <typename Predicate>
     bool wait_until(Predicate predicate, std::chrono::milliseconds limit = 5s) {
@@ -252,9 +272,8 @@ struct fake_upstream {
         noise_responder responder(keypair(2), static_key, *certificate);
         auto const second = responder.respond(first);
         REQUIRE(second);
-        driver.write(socket, *second);
-        REQUIRE(responder.keys());
-        transport.emplace(*responder.keys(), false);
+        driver.write(socket, second->flight);
+        transport.emplace(second->keys, false, u24_max);
     }
 
     template <typename Message>
@@ -262,9 +281,9 @@ struct fake_upstream {
         auto const end = std::chrono::steady_clock::now() + 5s;
         while (frames.empty() && std::chrono::steady_clock::now() < end) {
             auto const bytes = driver.read(socket, 8192, false);
-            auto parsed = transport->feed(bytes);
-            REQUIRE(parsed);
-            for (auto& message : *parsed) frames.push_back(std::move(message));
+            auto fed = transport->feed(bytes);
+            REQUIRE(fed.status);
+            for (auto& message : fed.frames) frames.push_back(std::move(message));
         }
         REQUIRE_FALSE(frames.empty());
         auto bytes = std::move(frames.front());
@@ -321,7 +340,6 @@ node::sv2_settings settings(fake_upstream const& pool, fake_upstream const& jds)
     value.port = 0;
     value.mining.enabled = true;
     value.mining.address = payout_address();
-    value.handshake_timeout_seconds = 3;
     value.jd.enabled = true;
     value.jd.mining_address = "127.0.0.1:" + std::to_string(pool.port);
     value.jd.jds_address = "127.0.0.1:" + std::to_string(jds.port);
@@ -377,16 +395,26 @@ struct client_fixture : io_driver {
 
     ~client_fixture() {
         if (client) client->stop();
+        work_ends.close();
+        work_changes.stop();
         std::error_code ignored;
         pool.socket.close(ignored);
         jds.socket.close(ignored);
-        if (result.valid()) {
-            (void)wait_until([&] { return result.wait_for(0s) == std::future_status::ready; }, 1s);
+        for (auto* running : {&result, &rings, &work_changes_done}) {
+            if (running->valid()) {
+                (void)wait_until([&] { return running->wait_for(0s) == std::future_status::ready; }, 1s);
+            }
         }
     }
 
     void start(node::sv2_settings const& configuration, blockchain::block_chain* chain = nullptr) {
-        client = std::make_shared<jd_client>(configuration, io.get_executor(), chain);
+        if (chain) {
+            rings = ::asio::co_spawn(io, node::mining::ring_on_work_changes(
+                work_changes.subscribe(), work, work_ends), ::asio::use_future);
+            run_work_changes(*chain);
+        }
+        client = std::make_shared<jd_client>(configuration, io.get_executor(), chain,
+            chain ? &work : nullptr);
         ready = ::asio::co_spawn(io, await_client_ready(client), ::asio::use_future);
         result = ::asio::co_spawn(io, run_client(client), ::asio::use_future);
     }
@@ -494,6 +522,20 @@ void solo_job(io_driver& driver, uint16_t port, domain::chain::script const& pay
     REQUIRE(transaction->outputs().front().script() == payout);
     REQUIRE(transaction->outputs().front().value() == 50 * uint64_t{100000000});
     driver.eof(miner);
+}
+
+// The provider's setup and first-channel deadlines never pass in these cases,
+// so none depends on how fast it runs: a wait ends only when the operation
+// that awaits it is cancelled. The deadlines these cases test are the JD
+// client's own.
+template_provider_clock provider_clock() {
+    template_provider_clock clock;
+    clock.wait = [](std::chrono::steady_clock::duration) -> ::asio::awaitable<void> {
+        ::asio::steady_timer never(co_await ::asio::this_coro::executor,
+            ::asio::steady_timer::time_point::max());
+        (void)co_await never.async_wait(::asio::as_tuple(::asio::use_awaitable));
+    };
+    return clock;
 }
 
 ::asio::awaitable<void> run_provider(std::shared_ptr<template_provider> provider,
@@ -682,7 +724,9 @@ struct provider_run {
         std::shared_ptr<test::chain_fixture> chain)
         : driver(driver) {
         provider = std::make_shared<template_provider>(configuration, driver.io.get_executor(),
-            chain->chain(), domain::config::network::regtest);
+            chain->chain(), driver.work_changes.subscribe(), std::nullopt, provider_clock(),
+            ::asio::any_io_executor{}, domain::config::network::regtest);
+        driver.run_work_changes(chain->chain());
         result = ::asio::co_spawn(driver.io, run_provider(provider, std::move(chain)), ::asio::use_future);
         auto listening = ::asio::co_spawn(driver.io, provider->wait_until_listening(), ::asio::use_future);
         REQUIRE(driver.wait_until([&] {
@@ -1402,7 +1446,9 @@ TEST_CASE("sv2 JD silent setup or channel closes both upstreams while solo jobs 
     test::connect_bodies(*chain, blocks, 1);
     auto const configuration = settings(fixture.pool, fixture.jds);
     auto provider = std::make_shared<template_provider>(configuration, fixture.io.get_executor(),
-        chain->chain(), domain::config::network::regtest);
+        chain->chain(), fixture.work_changes.subscribe(), std::nullopt, provider_clock(),
+        ::asio::any_io_executor{}, domain::config::network::regtest);
+    fixture.run_work_changes(chain->chain());
     auto result = ::asio::co_spawn(fixture.io, run_provider(provider, chain), ::asio::use_future);
     auto listening = ::asio::co_spawn(fixture.io, provider->wait_until_listening(), ::asio::use_future);
     struct stop_provider {
@@ -1458,7 +1504,9 @@ TEST_CASE("sv2 JD invalid listener configuration reports failure before acceptin
     auto configuration = settings(fixture.pool, fixture.jds);
     configuration.jd.jds_address.clear();
     auto provider = std::make_shared<template_provider>(configuration, fixture.io.get_executor(),
-        chain->chain(), domain::config::network::regtest);
+        chain->chain(), fixture.work_changes.subscribe(), std::nullopt, provider_clock(),
+        ::asio::any_io_executor{}, domain::config::network::regtest);
+    fixture.run_work_changes(chain->chain());
     auto result = ::asio::co_spawn(fixture.io, run_provider(provider, chain), ::asio::use_future);
     auto listening = ::asio::co_spawn(fixture.io, provider->wait_until_listening(), ::asio::use_future);
     fixture.await(listening);
@@ -1576,41 +1624,6 @@ TEST_CASE("sv2 JD publications wake every subscriber and coalesce to the latest 
     REQUIRE_THROWS_AS(quiet.get(), std::system_error);
 }
 
-TEST_CASE("sv2 JD client ends both upstreams when chain notifications stop", "[sv2 jd]") {
-    bool before_run = false;
-    bool queued_tip = false;
-    SECTION("subscription is already stopped") { before_run = true; }
-    SECTION("waiting for a tip") {}
-    SECTION("tip queued at shutdown") { queued_tip = true; }
-    auto chain = started_chain("sv2_jd_chain_stop");
-    client_fixture fixture;
-    if (before_run) REQUIRE(chain->chain().stop());
-    fixture.start(settings(fixture.pool, fixture.jds), &chain->chain());
-    if (before_run) {
-        fixture.finished(false);
-        CHECK_FALSE(fixture.pool.accepted->done);
-        CHECK_FALSE(fixture.jds.accepted->done);
-        return;
-    }
-
-    handshake_upstreams(fixture, true);
-    fixture.await(fixture.ready);
-    REQUIRE_NOTHROW(fixture.ready.get());
-    auto const allocation = fixture.jds.receive<allocate_mining_job_token>();
-    REQUIRE(allocation.request_id != 0);
-    if (queued_tip) {
-        REQUIRE(chain->chain().begin_transition());
-        chain->chain().end_transition();
-    }
-    REQUIRE(chain->chain().stop());
-    REQUIRE(fixture.wait_until([&] {
-        return fixture.result.wait_for(0s) == std::future_status::ready;
-    }, 1s));
-    REQUIRE_NOTHROW(fixture.result.get());
-    fixture.eof(fixture.pool.socket);
-    fixture.eof(fixture.jds.socket);
-}
-
 TEST_CASE("sv2 JD fallback finishes before a later tip and chain shutdown", "[sv2 jd]") {
     auto chain = started_chain("sv2_jd_fallback_tip_stop");
     client_fixture fixture;
@@ -1697,7 +1710,8 @@ TEST_CASE("sv2 JD fallback finishes before a later tip and chain shutdown", "[sv
         return fixture.result.wait_for(0s) == std::future_status::ready;
     }, 1s));
     REQUIRE_NOTHROW(fixture.result.get());
-    // run() has joined its receiver, so chain shutdown can outlive the client.
+    // run() has joined its watch of the work bell, so a later ring and chain
+    // shutdown can outlive the client.
     std::weak_ptr<jd_client> const ended = fixture.client;
     fixture.client.reset();
     REQUIRE(ended.expired());

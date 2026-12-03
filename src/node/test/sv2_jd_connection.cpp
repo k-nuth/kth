@@ -191,7 +191,7 @@ struct upstream_fixture {
         auto const second = responder.respond(first);
         REQUIRE(second);
         auto const flight = mode == behavior::short_handshake || mode == behavior::delayed_certificate
-            ? byte_span(*second).first(100) : byte_span(*second);
+            ? byte_span(second->flight).first(100) : byte_span(second->flight);
         auto [write_error, written] = co_await ::asio::async_write(peer,
             ::asio::buffer(flight.data(), flight.size()), ::asio::as_tuple(::asio::use_awaitable));
         if (write_error || stopping) co_return;
@@ -205,20 +205,20 @@ struct upstream_fixture {
             auto [pause_error] = co_await pause.async_wait(::asio::as_tuple(::asio::use_awaitable));
             if (pause_error || stopping) co_return;
             auto [tail_error, tail_size] = co_await ::asio::async_write(peer,
-                ::asio::buffer(second->data() + 100, second->size() - 100),
+                ::asio::buffer(second->flight.data() + 100, second->flight.size() - 100),
                 ::asio::as_tuple(::asio::use_awaitable));
             if (tail_error || stopping) co_return;
         }
 
-        noise_transport transport(*responder.keys(), false);
+        noise_transport transport(second->keys, false, u24_max);
         std::array<uint8_t, 8192> encrypted{};
         while (sent.empty()) {
             auto [read_error, size] = co_await peer.async_read_some(
                 ::asio::buffer(encrypted), ::asio::as_tuple(::asio::use_awaitable));
             if (read_error) co_return;
-            auto frames = transport.feed(byte_span(encrypted).first(size));
-            REQUIRE(frames);
-            for (auto& bytes : *frames) sent.push_back(std::move(bytes));
+            auto fed = transport.feed(byte_span(encrypted).first(size));
+            REQUIRE(fed.status);
+            for (auto& bytes : fed.frames) sent.push_back(std::move(bytes));
         }
         if (mode == behavior::quiet) {
             pause.expires_after(2s);

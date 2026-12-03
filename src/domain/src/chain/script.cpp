@@ -1065,6 +1065,16 @@ operation::list operations(script const& s) {
     // ************************************************************************
 
     while ( ! reader.is_exhausted()) {
+        // An opcode with no payload in the script, which nearly every opcode
+        // of a script is, is the whole operation: it is built in the list, as
+        // operation::from_data would return it.
+        auto const code = opcode(*reader.peek_byte());
+        if ( ! operation::is_payload(code)) {
+            reader.unsafe_skip_byte();
+            res.emplace_back(code);
+            continue;
+        }
+
         auto op = operation::from_data(reader);
         if ( ! op) {
             res.emplace_back(operation{});

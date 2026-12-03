@@ -11,13 +11,16 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <utility>
 
 #include <asio/as_tuple.hpp>
 #include <asio/cancellation_state.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/deferred.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
+#include <asio/experimental/channel_select.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
@@ -114,15 +117,17 @@ struct jd_client::attempt {
     // authority keys always come from the configuration.
     attempt(size_t index, jd_endpoint mining_endpoint, jd_endpoint declaration_endpoint,
         sv2_settings::jd_upstream const& upstream, sv2_settings const& settings,
-        ::asio::any_io_executor executor)
+        ::asio::any_io_executor executor, ::asio::any_io_executor handshakes)
         : index(index)
         , mining_at(std::move(mining_endpoint))
         , declaration_at(std::move(declaration_endpoint))
+        // One deadline covers connecting, the Noise handshake and each response,
+        // as the listener's setup timeout covers its handshake.
         , mining(executor, mining_at.host, mining_at.port, authority(upstream.mining_authority_public_key),
-            std::chrono::seconds(settings.handshake_timeout_seconds))
+            std::chrono::seconds(settings.jd.response_timeout_seconds), handshakes)
         , declaration(executor, declaration_at.host, declaration_at.port,
             authority(upstream.jds_authority_public_key),
-            std::chrono::seconds(settings.handshake_timeout_seconds))
+            std::chrono::seconds(settings.jd.response_timeout_seconds), handshakes)
         , mining_session(jd_peer::mining, mining_at.host, mining_at.port,
             upstream.user_identity, upstream.mode == "full-template")
         , declaration_session(jd_peer::declaration, declaration_at.host, declaration_at.port,
@@ -207,13 +212,16 @@ struct jd_client::attempt {
 };
 
 jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor executor,
-    blockchain::block_chain* chain)
+    blockchain::block_chain* chain, mining::work_bell* work,
+    ::asio::any_io_executor handshakes)
     : owner_(::asio::make_strand(executor))
+    , handshakes_(handshakes)
     , settings_(settings)
     , upstreams_(jd_upstreams(settings.jd))
     , policy_(upstreams_.size(), settings.jd)
     , redirects_(upstreams_.size())
     , chain_(chain)
+    , work_(work)
     , response_timeout_(settings.jd.response_timeout_seconds)
     , ready_(owner_, 1)
     , wake_(owner_, 1)
@@ -404,7 +412,8 @@ void jd_client::start_attempt(size_t index, bool probe) {
     auto const& moved = redirects_[index];
     auto value = std::make_shared<attempt>(index,
         moved.mining.value_or(endpoint(upstream.mining_address)),
-        moved.declaration.value_or(endpoint(upstream.jds_address)), upstream, settings_, owner_);
+        moved.declaration.value_or(endpoint(upstream.jds_address)), upstream, settings_, owner_,
+        handshakes_);
     value->redirected = moved.mining || moved.declaration;
     // Before its channel request is built. Only the active pair's pool is sent
     // shares, so a probe opens with zero and an active pair with the sum.
@@ -426,48 +435,32 @@ void jd_client::start_attempt(size_t index, bool probe) {
 ::asio::awaitable<void> jd_client::run_owned() {
     using namespace ::asio::experimental::awaitable_operators;
 
-    // Subscribe before the first snapshot so a completed transition cannot
-    // leave the declaration loop asleep on an older tip. The channel's
-    // executor is this strand: a completion, including the close notice, is
-    // posted there. Chain stop closes subscribers and then stops the chain
-    // executor, so a receive posted on that executor never resumes.
-    auto tips = chain_
-        ? chain_->subscribe_blockchain(::asio::any_io_executor(owner_))
-        : nullptr;
-    // Invoked only on owner_: by the schedule's exit, which stop() wakes,
-    // and by the cleanup.
-    auto const end_tips = [tips] {
-        if (tips) {
-            tips->cancel();
-            tips->close();
-        }
-    };
-    detail::scope_action cleanup([&] {
-        end_tips();
-        if (chain_) chain_->unsubscribe_blockchain(tips);
-    }, true);
-    if (chain_ && ! tips) {
-        stop();
-        co_return;
-    }
-    auto receive_tips = [&]() -> ::asio::awaitable<void> {
-        if ( ! tips) co_return;
+    // Each ring of the mining work has every pair's declarations read the tip
+    // again, and the schedule look for a job boundary. The watch is taken
+    // before those wakes, so a change after the reads they lead to finds it.
+    auto receive_work = [&]() -> ::asio::awaitable<void> {
+        using namespace ::asio::experimental;
+        if ( ! work_) co_return;
+        auto const executor = co_await ::asio::this_coro::executor;
+        // In this order: a stop ends the wait even when the work changed too.
+        channel_select_options options;
+        options.biased = true;
         while ( ! stopped_) {
-            auto [error, height, incoming, outgoing] = co_await tips->async_receive(
-                ::asio::as_tuple(::asio::use_awaitable));
-            if (stopped_) co_return;
-            if (error || chain_->stopped()) {
-                stop();
-                co_return;
-            }
+            auto const watched = work_->watch();
             if (active_) active_->wake_declarations();
             if (probe_) probe_->wake_declarations();
             (void)wake_.try_send(std::error_code{}, 1);
+            auto completion = co_await make_select(
+                receive(work_watch_ends_),
+                receive(*watched)
+            ).async_wait(executor, options, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+            auto const& [ec, selected] = completion;
+            if (selected.index == 0) co_return;
         }
     };
     auto schedule = [&]() -> ::asio::awaitable<void> {
-        // Cancel the pending tip receive before closing and joining it.
-        detail::scope_action finish(end_tips, true);
+        // End the wait for work before the join observes this child finishing.
+        detail::scope_action finish([this] { work_watch_ends_.close(); }, true);
         ::asio::steady_timer deadline(owner_);
         std::exception_ptr failure;
         std::optional<hash_digest> previous;
@@ -555,7 +548,7 @@ void jd_client::start_attempt(size_t index, bool probe) {
         }
         if (failure) std::rethrow_exception(failure);
     };
-    co_await (schedule() && receive_tips());
+    co_await (schedule() && receive_work());
 }
 
 bool jd_client::dispatch(attempt& value, jd_declaration::result result) {
@@ -857,7 +850,7 @@ void jd_client::stop() {
     stopped_ = true;
     // Early blocks are flushed only on this strand. Drop them before a
     // DeclareMiningJob.Success already in hand can push one after stop.
-    // The schedule still ends the tip wait; this is not a second cancel hook.
+    // The schedule still ends the wait for work; this is not a second cancel hook.
     auto drop_blocks = [this] {
         if (active_) active_->pending_solutions.clear();
         if (probe_) probe_->pending_solutions.clear();
