@@ -43,7 +43,8 @@ struct noise_credentials {
 };
 
 // The clock as certificates carry it: U32 seconds (sv2-spec 4.5.2).
-[[nodiscard]] std::expected<uint32_t, noise_error> noise_clock();
+[[nodiscard]] KND_API
+std::expected<uint32_t, noise_error> noise_clock();
 
 // Key and certificate paths that are empty or relative are taken from the
 // data directory: the static and authority keys default to sv2_static_key and
@@ -77,7 +78,7 @@ std::expected<noise_credentials, std::string> load_noise_credentials(sv2_setting
 // from `data_directory`, as the node takes them. The certificate is valid
 // from an hour before `now` for sv2.certificate_validity_seconds, the window
 // the node gives the ones it signs. The answer says what was written.
-[[nodiscard]]
+[[nodiscard]] KND_API
 std::expected<std::string, std::string> sign_noise_certificate_file(sv2_settings const& settings,
     std::filesystem::path const& data_directory, std::string_view static_public_key, uint32_t now);
 

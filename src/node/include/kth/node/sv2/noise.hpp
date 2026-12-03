@@ -16,6 +16,7 @@
 
 #include <kth/infrastructure/hash_define.hpp>
 #include <kth/infrastructure/utility/data.hpp>
+#include <kth/node/define.hpp>
 #include <kth/node/sv2/framing.hpp>
 
 // The Noise transport of Stratum V2 (sv2-spec 4): the NX handshake over
@@ -47,7 +48,8 @@ enum class noise_error {
     clock_out_of_range,         // a clock outside the certificate's U32 seconds
 };
 
-[[nodiscard]] std::string_view to_string(noise_error error);
+[[nodiscard]] KND_API
+std::string_view to_string(noise_error error);
 
 // The EllSwift encoding is part of the transcript and of the ECDH input. The
 // actual encoding is kept, never one regenerated from the same point.
