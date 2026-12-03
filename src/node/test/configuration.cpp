@@ -120,9 +120,29 @@ TEST_CASE("the sv2 listener is off, and refused, in a build without the feature"
     SECTION("turned off, it is what the build does anyway") {
         node::parser parser(domain::config::network::regtest);
         char const* argv[]{"kth", "--network", "regtest", "--sv2.enabled", "false",
-            "--sv2.bind", "::1", "--sv2.port", "18442"};
+            "--sv2.bind", "::1", "--sv2.port", "18442", "--sv2.noise", "false"};
         std::ostringstream error;
-        CHECK(parser.parse(9, argv, error));
+        CHECK(parser.parse(11, argv, error));
+    }
+}
+
+// Nor does it take sv2.noise from a configuration as if it encrypted anything:
+// the setting is refused, not ignored.
+TEST_CASE("sv2.noise is refused in a build without the feature", "[configuration tests][parser][sv2]") {
+    CHECK_FALSE(node::parser(domain::config::network::regtest).configured.sv2.noise);
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--sv2.noise", "true"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("sv2.noise needs a build with the option sv2") != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("sv2_noise_refused", "sv2.noise=true");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("sv2.noise needs a build with the option sv2") != std::string::npos);
     }
 }
 
@@ -182,6 +202,13 @@ TEST_CASE("outbound proxy settings are empty and randomized by default", "[confi
     node::parser defaults(domain::config::network::regtest);
     CHECK(defaults.configured.network.proxy.empty());
     CHECK(defaults.configured.network.proxy_randomize);
+}
+
+TEST_CASE("I2P settings are empty and accept incoming peers by default", "[configuration tests][parser][i2p]") {
+    node::parser defaults(domain::config::network::regtest);
+    CHECK(defaults.configured.network.i2psam.empty());
+    CHECK(defaults.configured.network.i2p_accept_incoming);
+    CHECK(defaults.configured.network.i2p_private_key_file.empty());
 }
 
 #if ! defined(KTH_WITH_BLOOM_FILTERS)
@@ -267,6 +294,56 @@ TEST_CASE("a proxy is refused by a build without the SOCKS5 feature", "[configur
         std::ostringstream error;
         CHECK(parser.parse(5, argv, error));
     }
+}
+#endif
+
+#if ! defined(KTH_WITH_I2P)
+// A build without the feature has no SAM client, so it does not start as one
+// that was asked for I2P peers.
+TEST_CASE("an I2P bridge is refused by a build without the I2P feature", "[configuration tests][parser][i2p]") {
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--net.i2psam", "127.0.0.1:7656"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("net.i2psam needs a build with the option i2p") != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("i2p_refused", "net.i2psam=127.0.0.1:7656");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("net.i2psam needs a build with the option i2p") != std::string::npos);
+    }
+    SECTION("an empty one is no bridge") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--net.i2psam", ""};
+        std::ostringstream error;
+        CHECK(parser.parse(5, argv, error));
+    }
+}
+
+TEST_CASE("a node built without I2P does not start as one that uses it", "[configuration tests][node][i2p]") {
+    auto const dir = std::filesystem::temp_directory_path() / ("kth_i2p_node_refused_" + std::to_string(process_id()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // A configuration built by hand, which no parser checked.
+    node::configuration cfg{domain::config::network::regtest};
+    cfg.database.directory = dir;
+    cfg.database.db_max_size = 16ULL << 20;
+    cfg.network.threads = 0;
+    cfg.network.peers_file = dir / "peers.dat";
+    cfg.network.hosts_file = dir / "hosts.dat";
+    cfg.network.i2psam = "127.0.0.1:7656";
+
+    node::full_node node{cfg};
+    ::asio::io_context io;
+    auto started = ::asio::co_spawn(io, node.start(), ::asio::use_future);
+    io.run();
+    CHECK(started.get() == error::operation_failed);
+    std::filesystem::remove_all(dir, ec);
 }
 #endif
 
