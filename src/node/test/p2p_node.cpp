@@ -104,9 +104,10 @@ TEST_CASE("p2p_node leaves proxy hostname peers out of the peer database", "[p2p
     CHECK( ! node.is_banned(unspecified));
     CHECK( ! node.peer_db().get(unspecified));
     for (int i = 0; i < 3; ++i) {
-        node.record_peer_performance(first, 1, 1000);
-        node.record_peer_performance(second, 1, 1000);
+        CHECK( ! node.record_peer_performance(first, 1, 1000));
+        CHECK( ! node.record_peer_performance(second, 1, 1000));
     }
+    CHECK( ! node.is_slow_peer(first));
     CHECK( ! node.is_slow_peer(unspecified));
     CHECK(node.get_peer_speed(unspecified) == 0.0);
     node.ban_peer(second, 60s);
@@ -148,6 +149,83 @@ TEST_CASE("p2p_node bans a numeric proxy destination under its own address", "[p
     node.ban_peer(second, 60s);
     CHECK(node.is_banned(second->authority()));
     CHECK(second->stopped());
+    ctx.poll();
+}
+
+TEST_CASE("p2p_node keys overlay bans and misbehavior by the peer address", "[p2p_node][i2p][onion]") {
+    auto settings = make_test_settings_p2p();
+    settings.peers_file.clear();
+    p2p_node node(settings);
+    ::asio::io_context ctx;
+    auto make = [&](infrastructure::message::address_network network, uint8_t value, uint16_t port) {
+        infrastructure::message::overlay_address bytes{};
+        bytes[0] = value;
+        infrastructure::config::authority const address(
+            infrastructure::message::network_address(0, 0, network, bytes, port));
+        return std::make_shared<peer_session>(::asio::ip::tcp::socket(ctx), settings, true,
+            infrastructure::config::endpoint(address));
+    };
+    for (auto const network : {infrastructure::message::address_network::i2p,
+                              infrastructure::message::address_network::torv3}) {
+        auto const port = network == infrastructure::message::address_network::i2p ? uint16_t(0) : uint16_t(8333);
+        auto first = make(network, 1, port);
+        auto second = make(network, 2, port);
+        REQUIRE(first->has_peer_address());
+        REQUIRE( ! first->has_numeric_authority());
+        REQUIRE(first->authority().is_overlay());
+        CHECK( ! node.report_misbehavior(first, 40));
+        CHECK( ! first->stopped());
+        CHECK( ! node.report_misbehavior(second, 60));
+        CHECK(node.report_misbehavior(first, 60, "invalid block"));
+        CHECK(first->stopped());
+        CHECK(node.is_banned(first->authority()));
+        CHECK( ! node.is_banned(second->authority()));
+        REQUIRE(node.peer_db().get(first->authority()));
+        CHECK(node.peer_db().get(first->authority())->reputation_score == 100);
+        REQUIRE(node.peer_db().get(second->authority()));
+        CHECK(node.peer_db().get(second->authority())->reputation_score == 60);
+        node.ban_peer(second, 60s);
+        CHECK(second->stopped());
+        CHECK(node.is_banned(second->authority()));
+    }
+    CHECK( ! node.peer_db().get(infrastructure::config::authority::any()));
+    CHECK(node.peer_db().size() == 4);
+    ctx.poll();
+}
+
+// The sync peer provider records download samples and leaves slow peers out
+// through these two calls, so an I2P or onion peer is measured like an IP one.
+TEST_CASE("p2p_node records download samples of overlay peers by their address", "[p2p_node][i2p][onion]") {
+    auto settings = make_test_settings_p2p();
+    settings.peers_file.clear();
+    p2p_node node(settings);
+    ::asio::io_context ctx;
+    auto make = [&](infrastructure::message::address_network network, uint8_t value, uint16_t port) {
+        infrastructure::message::overlay_address bytes{};
+        bytes[0] = value;
+        infrastructure::config::authority const address(
+            infrastructure::message::network_address(0, 0, network, bytes, port));
+        return std::make_shared<peer_session>(::asio::ip::tcp::socket(ctx), settings, false,
+            infrastructure::config::endpoint(address));
+    };
+    for (auto const network : {infrastructure::message::address_network::i2p,
+                              infrastructure::message::address_network::torv3}) {
+        auto const port = network == infrastructure::message::address_network::i2p ? uint16_t(0) : uint16_t(8333);
+        auto slow = make(network, 1, port);
+        auto fast = make(network, 2, port);
+        REQUIRE(slow->has_peer_address());
+        REQUIRE( ! slow->has_numeric_authority());
+        for (int i = 0; i < 3; ++i) {
+            CHECK(node.record_peer_performance(slow, 1, 1000));
+            CHECK(node.record_peer_performance(fast, 10, 100));
+        }
+        CHECK(node.is_slow_peer(slow));
+        CHECK(node.get_peer_speed(slow->authority()) == 1000.0);
+        CHECK( ! node.is_slow_peer(fast));
+        CHECK(node.get_peer_speed(fast->authority()) == 10.0);
+    }
+    CHECK(node.peer_db().size() == 4);
+    CHECK( ! node.peer_db().get(infrastructure::config::authority::any()));
     ctx.poll();
 }
 

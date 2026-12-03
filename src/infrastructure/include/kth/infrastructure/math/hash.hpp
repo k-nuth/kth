@@ -92,6 +92,9 @@ KI_API data_chunk sha256_hash_chunk(byte_span data);
 /// This hash function was used in electrum seed stretching (obsoleted).
 KI_API hash_digest sha256_hash(byte_span first, byte_span second);
 
+/// Generate a SHA3-256 hash (FIPS 202), of input of any length.
+KI_API hash_digest sha3_256_hash(byte_span data);
+
 // Generate a hmac sha256 hash.
 KI_API hash_digest hmac_sha256_hash(byte_span data, byte_span key);
 
