@@ -28,6 +28,65 @@ TEST_CASE("operation take_data transfers the decoded allocation and resets the o
     CHECK(parsed->data().empty());
 }
 
+TEST_CASE("operation from_data: every opcode byte reads what it pushes and nothing more", "[operation]") {
+    // Each of the 256 opcode bytes, followed by 80 bytes it may or may not take.
+    for (size_t value = 0; value < 256; ++value) {
+        CAPTURE(value);
+        data_chunk bytes{uint8_t(value)};
+        for (uint8_t i = 0; i < 80; ++i) {
+            bytes.push_back(uint8_t(0xa0 + i));
+        }
+        // What follows the opcode byte: a size prefix of 0, 1, 2 or 4 bytes,
+        // then that many bytes of data.
+        size_t prefix = 0;
+        size_t pushed = 0;
+        if (value <= 75) {
+            pushed = value;
+        } else if (value == 76) {
+            prefix = 1;
+            bytes[1] = 3;
+            pushed = 3;
+        } else if (value == 77) {
+            prefix = 2;
+            bytes[1] = 5;
+            bytes[2] = 0;
+            pushed = 5;
+        } else if (value == 78) {
+            prefix = 4;
+            bytes[1] = 7;
+            bytes[2] = 0;
+            bytes[3] = 0;
+            bytes[4] = 0;
+            pushed = 7;
+        }
+
+        byte_reader reader(bytes);
+        auto const op = operation::from_data(reader);
+        REQUIRE(op.has_value());
+        CHECK(op->is_valid());
+        CHECK(op->code() == opcode(uint8_t(value)));
+        CHECK(reader.position() == 1 + prefix + pushed);
+        data_chunk const expected(bytes.begin() + 1 + prefix, bytes.begin() + 1 + prefix + pushed);
+        CHECK(op->data() == expected);
+
+        // The opcode alone, at the end of a script.
+        data_chunk const alone{uint8_t(value)};
+        byte_reader last(alone);
+        auto const end = operation::from_data(last);
+        if (value == 0 || value > 78) {
+            REQUIRE(end.has_value());
+            CHECK(end->is_valid());
+            CHECK(end->code() == opcode(uint8_t(value)));
+            CHECK(end->data().empty());
+            CHECK(last.is_exhausted());
+            // It serializes back to its one byte.
+            CHECK(end->to_data() == alone);
+        } else {
+            CHECK_FALSE(end.has_value());
+        }
+    }
+}
+
 TEST_CASE("operation constructor 1 always returns default initialized", "[operation]") {
     operation instance;
 

@@ -224,7 +224,7 @@ void add_settings(CLI::App& app, configuration& cfg) {
     app.add_option("--net.host_pool_capacity",   cfg.network.host_pool_capacity);
     app.add_option("--net.hosts_file",           cfg.network.peers_file);
     add_parse_from_option(app, "--net.self", cfg.network.self,
-        "The advertised public address of this node.");
+        "The public address this node announces as its own. Without one, each peer is given the address it reports seeing.");
     add_parse_from_list(app, "--net.blacklist", cfg.network.blacklist,
         "IP addresses to disallow as peers.");
     add_parse_from_list(app, "--net.peer", cfg.network.peers,

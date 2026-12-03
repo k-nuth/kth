@@ -313,6 +313,7 @@ set(kth_headers
   include/kth/node/rpc/mining.hpp
   include/kth/node/rpc/query.hpp
   include/kth/node/rpc/chain_progress.hpp
+  include/kth/node/rpc/tx_refusal.hpp
   include/kth/node/rpc/server.hpp
 
   # Optional gRPC server (compiled only when KTH_WITH_GRPC is set).
@@ -537,6 +538,8 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
           test/header_announcement_attribution.cpp
           test/local_block_admission.cpp
           test/local_admission_tasks.cpp
+          test/result_bridge.cpp
+          test/stored_chunks.cpp
           test/local_admission_range.cpp
           test/main.cpp
           test/node.cpp
@@ -544,6 +547,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
           test/p2p_node.cpp
           test/p2p_connection_close.cpp
           test/outbound_retry.cpp
+          test/self_announcement.cpp
           test/p2p_status_timer.cpp
           test/sync_decisions.cpp
           test/mining_job_store.cpp

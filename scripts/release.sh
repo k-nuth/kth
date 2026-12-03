@@ -126,32 +126,36 @@ else
 fi
 
 rm -rf build
-rm -rf conan.lock
-rm -rf conan-wasm.lock
 
-echo "🔒 Creating conan-wasm.lock for version ${VERSION}..."
-conan lock create conanfile.py --version="${VERSION}" --update -pr:h ./ci_utils/conan/profiles/ems6
-mv conan.lock conan-wasm.lock
+BUILD_RELEASE_DIR="build-release-${VERSION}"
+rm -rf "${BUILD_RELEASE_DIR}"
 
-echo "🔒 Creating conan.lock for version ${VERSION}..."
-conan lock create conanfile.py --version="${VERSION}" --update
+# A release changes the version, not the dependencies, so conan.lock and
+# conan-wasm.lock are left as they are. They pin the dependencies of every
+# configuration CI builds, optional features included; a lockfile created
+# here would hold those of the default configuration only. What a release
+# needs to know is that they still resolve, with the commands CI uses.
+#
+# The project needs C++23 whatever the default profile of this machine says.
+NATIVE_SETTINGS=(-s compiler.cppstd=23 -s build_type=Release)
 
-# Check if lockfiles were created/changed
-echo "🔒 Checking lockfile changes..."
-if git status --porcelain | grep -q "conan.lock\|conan-wasm.lock"; then
-    echo "📝 Lockfiles were updated"
-    CHANGES_MADE=true
-else
-    echo "📝 No lockfile changes detected"
+echo "🔒 Checking that conan.lock resolves for version ${VERSION}..."
+conan lock create conanfile.py --version "${VERSION}" --lockfile=conan.lock --lockfile-out="${BUILD_RELEASE_DIR}/conan.lock" "${NATIVE_SETTINGS[@]}" -o consensus=True \
+    || { echo "❌ conan.lock does not resolve"; exit 1; }
+
+echo "🔒 Checking that conan-wasm.lock resolves for version ${VERSION}..."
+conan lock create conanfile.py --version "${VERSION}" --lockfile=conan-wasm.lock --lockfile-out="${BUILD_RELEASE_DIR}/conan-wasm.lock" -pr:h ./ci_utils/conan/profiles/ems6 -o consensus=True \
+    || { echo "❌ conan-wasm.lock does not resolve"; exit 1; }
+
+if ! git diff --quiet -- conan.lock conan-wasm.lock; then
+    echo "❌ conan.lock or conan-wasm.lock changed; a release must not change them"
+    exit 1
 fi
 
 # Generate version.hpp via conan install + cmake configure (no build needed)
 echo "📦 Generating version.hpp for ${VERSION}..."
-BUILD_RELEASE_DIR="build-release-${VERSION}"
-rm -rf "${BUILD_RELEASE_DIR}"
-
-conan lock create conanfile.py --version "${VERSION}" --lockfile=conan.lock --lockfile-out="${BUILD_RELEASE_DIR}/conan.lock"
-conan install conanfile.py --version="${VERSION}" --lockfile="${BUILD_RELEASE_DIR}/conan.lock" -of "${BUILD_RELEASE_DIR}" --build=missing
+conan install conanfile.py --version="${VERSION}" --lockfile="${BUILD_RELEASE_DIR}/conan.lock" -of "${BUILD_RELEASE_DIR}" --build=missing "${NATIVE_SETTINGS[@]}" -o consensus=True \
+    || { echo "❌ conan install failed"; exit 1; }
 
 # Temporarily point CMakeUserPresets.json to the release build directory
 PRESETS_BAK=""
@@ -197,7 +201,6 @@ if [ "$CHANGES_MADE" = true ]; then
     git commit -m "release: prepare version ${VERSION}
 
 - Update README versions to ${VERSION}
-- Generate conan.lock and conan-wasm.lock for ${VERSION}
 - Update version.hpp to ${VERSION}"
 else
     echo "📝 No changes to commit"
@@ -269,7 +272,7 @@ MAX_WAIT_TIME=7200  # 2 hours
 ELAPSED=0
 while [ $ELAPSED -lt $MAX_WAIT_TIME ]; do
     # Get workflow runs for the current branch, including event type
-    run_info=$(gh run list --branch "release/${VERSION}" --workflow "Build and Test" --limit 10 --json status,conclusion,url,number,event,createdAt)
+    run_info=$(gh run list --branch "release/${VERSION}" --workflow main.yml --limit 10 --json status,conclusion,url,number,event,createdAt)
     
     if [ -z "$run_info" ] || [ "$run_info" == "[]" ]; then
         echo "No workflow runs found for branch release/${VERSION}. Waiting..."

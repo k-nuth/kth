@@ -26,7 +26,10 @@ bool copy_raw(simdjson::ondemand::value value, std::string& out) {
 
 } // namespace
 
-std::expected<request, rpc_error> parse_request(std::string_view body) {
+std::expected<request, request_error> parse_request(std::string_view body) {
+    auto const parse_error = [] {
+        return std::unexpected(request_error{make_error(error_code::parse_error, "Parse error")});
+    };
     simdjson::ondemand::parser parser;
     simdjson::padded_string padded(body);
 
@@ -35,37 +38,99 @@ std::expected<request, rpc_error> parse_request(std::string_view body) {
     // (it reads "not json" as a document that is no object).
     simdjson::dom::parser validator;
     if (validator.parse(padded).error() != simdjson::SUCCESS) {
-        return std::unexpected(make_error(error_code::parse_error, "Parse error"));
+        return parse_error();
     }
 
     simdjson::ondemand::document doc;
     if (parser.iterate(padded).get(doc) != simdjson::SUCCESS) {
-        return std::unexpected(make_error(error_code::parse_error, "Parse error"));
+        return parse_error();
     }
+
+    // A lookup that fails for any reason other than an absent field leaves
+    // the document unreadable, so it is the last one. A body that is cut
+    // short, or otherwise not JSON, is a parse error.
+
+    // "id" is optional; echoed back verbatim. Absent => "null" (default). Read
+    // first, so an error from here on still carries it: a client that sent a
+    // batch matches each response to its request by id.
+    request req;
+    simdjson::ondemand::value id;
+    auto const id_read = doc["id"].get(id);
+    if (id_read == simdjson::INCORRECT_TYPE) {
+        // The body is not an object.
+        return std::unexpected(request_error{
+            make_error(error_code::invalid_request, "Missing or invalid 'method'")});
+    }
+    if (id_read != simdjson::SUCCESS && id_read != simdjson::NO_SUCH_FIELD) {
+        return parse_error();
+    }
+    if (id_read == simdjson::SUCCESS && ! copy_raw(id, req.id)) {
+        return parse_error();
+    }
+    req.has_id = id_read == simdjson::SUCCESS;
 
     // "method" is mandatory and must be a string.
     std::string_view method;
-    if (doc["method"].get_string().get(method) != simdjson::SUCCESS) {
-        return std::unexpected(
-            make_error(error_code::invalid_request, "Missing or invalid 'method'"));
+    auto const method_read = doc["method"].get_string().get(method);
+    if (method_read == simdjson::NO_SUCH_FIELD || method_read == simdjson::INCORRECT_TYPE) {
+        return std::unexpected(request_error{
+            make_error(error_code::invalid_request, "Missing or invalid 'method'"), req.id});
     }
-
-    request req;
+    if (method_read != simdjson::SUCCESS) {
+        return parse_error();
+    }
     req.method.assign(method);
 
     // "params" is optional (any JSON type) — kept as raw text for the handler.
     simdjson::ondemand::value params;
-    if (doc["params"].get(params) == simdjson::SUCCESS) {
-        copy_raw(params, req.params);
+    auto const params_read = doc["params"].get(params);
+    if (params_read != simdjson::SUCCESS && params_read != simdjson::NO_SUCH_FIELD) {
+        return parse_error();
     }
-
-    // "id" is optional; echoed back verbatim. Absent => "null" (default).
-    simdjson::ondemand::value id;
-    if (doc["id"].get(id) == simdjson::SUCCESS) {
-        req.has_id = copy_raw(id, req.id);
+    if (params_read == simdjson::SUCCESS && ! copy_raw(params, req.params)) {
+        return parse_error();
     }
 
     return req;
+}
+
+bool is_batch(std::string_view body) {
+    auto const first = body.find_first_not_of(" \t\n\r");
+    return first != std::string_view::npos && body[first] == '[';
+}
+
+std::expected<std::vector<batch_member>, rpc_error> parse_batch(std::string_view body) {
+    auto const parse_error = [] {
+        return std::unexpected(make_error(error_code::parse_error, "Parse error"));
+    };
+    simdjson::ondemand::parser parser;
+    simdjson::padded_string padded(body);
+
+    simdjson::ondemand::document doc;
+    simdjson::ondemand::array members;
+    if (parser.iterate(padded).get(doc) != simdjson::SUCCESS ||
+        doc.get_array().get(members) != simdjson::SUCCESS) {
+        return parse_error();
+    }
+
+    std::vector<batch_member> out;
+    for (auto element : members) {
+        simdjson::ondemand::value value;
+        simdjson::ondemand::json_type type;
+        std::string_view raw;
+        // The type is read first: raw_json() consumes an object or an array.
+        if (element.get(value) != simdjson::SUCCESS ||
+            value.type().get(type) != simdjson::SUCCESS ||
+            value.raw_json().get(raw) != simdjson::SUCCESS) {
+            return parse_error();
+        }
+        out.push_back({std::string(raw), type == simdjson::ondemand::json_type::object});
+    }
+    // Nothing may follow the array.
+    if ( ! doc.at_end()) {
+        return parse_error();
+    }
+    return out;
 }
 
 std::vector<std::string> params_strings(std::string_view params_json) {
