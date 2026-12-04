@@ -82,7 +82,9 @@ A start that is killed before it removes the temporary file leaves it, with the
 whole key in it; the next start removes it. A start holds a lock on its
 temporary file until it has removed it, and a locked or empty one is left
 alone. Process ids are not compared: containers that share the directory each
-number their own processes.
+number their own processes. The directory of the keys therefore needs a file
+system with `flock`: a start that cannot lock its temporary file removes it
+before writing a byte and stops with `cannot lock <temporary>: <error>`.
 
 An existing key file must hold exactly one valid secret key, be a regular file,
 belong to the node's user and have no group or other permissions. The file
