@@ -562,22 +562,23 @@ TEST_CASE("sv2 JD payout work keeps a split coinbase and the committed script", 
     REQUIRE(proof.pool);
 }
 
-TEST_CASE("sv2 JD payout work keeps the coinbase and its scriptSig within BCH limits", "[sv2 jd]") {
+TEST_CASE("sv2 JD payout work keeps its scriptSig and extranonce within limits", "[sv2 jd]") {
     auto const tmpl = mining_template();
     domain::chain::output::list const split{
         {1, domain::chain::script(data_chunk{0x51}, false), std::nullopt},
         {tmpl.coinbase_value - 1, domain::chain::script(data_chunk{0x52}, false), std::nullopt}};
-    // With these two outputs the coinbase is 71 bytes, the scriptSig prefix
-    // and the 24 extranonce bytes. Nothing pads the pool's prefix.
-    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, {}, 24, data_chunk(4, 0x51), 2, 0xfffffffeu, 99));
-    auto const smallest = make_payout_work(tmpl, split, 7, {}, 24, data_chunk(5, 0x51),
-        2, 0xfffffffeu, 99);
-    REQUIRE(smallest);
-    REQUIRE(smallest->coinbase_tx_prefix.size() + 24 + smallest->coinbase_tx_suffix.size() == 100);
-
-    // The scriptSig is the prefix and the extranonce: 100 bytes at most.
+    // The scriptSig is the pool's prefix and the extranonce: 100 bytes at most.
     REQUIRE(make_payout_work(tmpl, split, 7, {}, 24, data_chunk(76, 0x51), 2, 0xfffffffeu, 99));
     REQUIRE_FALSE(make_payout_work(tmpl, split, 7, {}, 24, data_chunk(77, 0x51), 2, 0xfffffffeu, 99));
+
+    // The extranonce prefix and size together are 32 bytes at most, whatever
+    // the prefix the pool answered.
+    auto const prefix = answered_prefix(tmpl.height, 7);
+    REQUIRE(make_payout_work(tmpl, split, 7, data_chunk(8, 0x12), 24, prefix, 2, 0xfffffffeu, 99));
+    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, data_chunk(9, 0x12), 24, prefix, 2, 0xfffffffeu, 99));
+    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, {}, 33, prefix, 2, 0xfffffffeu, 99));
+    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, data_chunk(33, 0x12), jd_min_extranonce_size, prefix,
+        2, 0xfffffffeu, 99));
 }
 
 TEST_CASE("sv2 JD downstream reserve fits an eight-byte pool grant", "[sv2 jd]") {

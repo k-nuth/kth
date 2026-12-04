@@ -459,7 +459,7 @@ jd_declaration::result jd_declaration::accept_payout(request_payout_outputs_succ
     work_ = mining::make_payout_work(template_, *outputs, request_id_,
         channel_.extranonce_prefix, channel_.extranonce_size, prefix,
         version, sequence, locktime);
-    if ( ! work_) return fail("payout coinbase or template is outside mining limits");
+    if ( ! work_) return fail("payout coinbase or template exceeds mining limits");
     work_->upstream_channel_id = channel_.channel_id;
     work_->upstream_target = channel_.target;
     return declare_work(token_);

@@ -40,11 +40,6 @@ constexpr uint32_t diff1_bits = 0x1d00ffffu;
 // BIP34 pushes are at most 8 bytes in the templates this node already serves.
 constexpr size_t bip34_reserve = 8;
 
-// BCH required transactions of at least 100 bytes until the May 2023 upgrade
-// lowered the minimum to 65. Payout coinbases kept to 100 by padding; the
-// pool's answered prefix is used as it is, so a smaller one is refused.
-constexpr size_t min_coinbase_size = 100;
-
 // A payout request's head is the height push, then a four-byte push of the
 // generation. The push of a U32 height is at most the opcode and five script
 // number bytes, the fifth for the sign bit of heights from 2^31.
@@ -367,9 +362,7 @@ std::optional<declared_work> make_payout_work(blockchain::mining_template const&
     }
     auto parts = assemble_fixed_coinbase(script_prefix, upstream_prefix, upstream_extranonce_size,
         outputs, version, input_sequence, locktime);
-    if ( ! parts || parts->size < min_coinbase_size || ! within_template(tmpl, parts->size)) {
-        return std::nullopt;
-    }
+    if ( ! parts || ! within_template(tmpl, parts->size)) return std::nullopt;
 
     declared_work work;
     work.tmpl = tmpl;

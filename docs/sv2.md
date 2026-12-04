@@ -445,8 +445,8 @@ At most one such request is in flight.
 scriptSig bytes before the extranonce: the head the node sent, then the tag the
 pool wrote. The job declares exactly these bytes, and its scriptSig is
 `coinbase_prefix` followed by the extranonce, with or without the flag below.
-A `coinbase_prefix` that does not start with the head the node sent, a
-scriptSig past 100 bytes, or a coinbase under 100 bytes falls back to solo.
+A `coinbase_prefix` that does not start with the head the node sent, or a
+scriptSig past 100 bytes, falls back to solo.
 
 `RequestPayoutOutputs.Success` with `EXACT_OUTPUTS` set (flag bit 0; every
 other bit must be clear) makes the coinbase outputs exactly the returned

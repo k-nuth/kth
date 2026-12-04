@@ -1486,7 +1486,7 @@ TEST_CASE("sv2 JD payout coinbase that does not fit the template size limit is r
     REQUIRE(decode<request_payout_outputs>(requested.declaration).request_id == 1);
     auto const result = process(state, jd_peer::declaration, payout_success(1, paid_outputs(), true));
     require_failure(state, result);
-    REQUIRE(result.error.find("payout coinbase or template is outside mining limits") != std::string::npos);
+    REQUIRE(result.error.find("payout coinbase or template exceeds mining limits") != std::string::npos);
     REQUIRE(state.has_template());
 }
 
@@ -1523,28 +1523,13 @@ TEST_CASE("sv2 JD payout coinbase prefix that does not start with the sent head 
     auto state = requesting();
     auto bare = payout_success(1, paid_outputs(), true);
     bare.coinbase_prefix = head;
-    // A wider output keeps that coinbase at 100 bytes or more.
-    domain::chain::output::list const wide{paid_outputs().front(),
-        domain::chain::output{mining_template().coinbase_value - 1,
-            domain::chain::script(data_chunk(20, 0x51), false), std::nullopt}};
-    bare.coinbase_tx_outputs = output_bytes(wide);
-    REQUIRE(bare.coinbase_tx_outputs.size() <= allocation().coinbase_tx_outputs.size());
     auto const accepted = process(state, jd_peer::declaration, bare);
     REQUIRE(accepted.error.empty());
     REQUIRE(state.work());
     REQUIRE(state.work()->coinbase_prefix == head);
 }
 
-TEST_CASE("sv2 JD payout coinbase under 100 bytes or with a scriptSig past 100 bytes is refused", "[sv2 jd]") {
-    // Without padding, the head alone and two small outputs make an 88-byte
-    // coinbase: valid since the 65-byte minimum, not before it.
-    auto tiny = requesting();
-    auto bare = payout_success(1, paid_outputs(), true);
-    bare.coinbase_prefix = script_head(1);
-    auto const under = process(tiny, jd_peer::declaration, bare);
-    require_failure(tiny, under);
-    REQUIRE(under.error.find("payout coinbase or template is outside mining limits") != std::string::npos);
-
+TEST_CASE("sv2 JD payout coinbase with a scriptSig past 100 bytes is refused", "[sv2 jd]") {
     // A prefix that fills the scriptSig to exactly 100 bytes with the
     // channel's extranonce is declared; one byte more does not fit.
     auto const upstream = channel();
@@ -1564,7 +1549,7 @@ TEST_CASE("sv2 JD payout coinbase under 100 bytes or with a scriptSig past 100 b
             REQUIRE(state.work()->coinbase_prefix.size() + extranonce == node::mining::coinbase_script_limit);
         } else {
             require_failure(state, result);
-            REQUIRE(result.error.find("payout coinbase or template is outside mining limits") != std::string::npos);
+            REQUIRE(result.error.find("payout coinbase or template exceeds mining limits") != std::string::npos);
         }
     }
 }

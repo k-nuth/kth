@@ -227,7 +227,7 @@ std::optional<data_chunk> payout_coinbase_script_head(size_t height, uint32_t ge
 // Outputs may split the coinbase value. `script_prefix` is the scriptSig
 // before the extranonce that the pool answered; the caller checks that it
 // starts with the head it sent. Nothing when the scriptSig would pass 100
-// bytes, the coinbase would be under 100 bytes, or the template has no room.
+// bytes or the template has no room.
 [[nodiscard]]
 std::optional<declared_work> make_payout_work(blockchain::mining_template const& tmpl,
     domain::chain::output::list const& outputs, uint32_t generation,
