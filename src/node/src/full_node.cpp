@@ -180,6 +180,11 @@ full_node::~full_node() {
         spdlog::error("[node] {}", reason);
         co_return error::operation_failed;
     }
+    // A coinbase tag too long for the scriptSig is cut, never refused.
+    if (auto const warning = mining::coinbase_tag_warning(sv2_settings_.coinbase_tag);
+            ! warning.empty()) {
+        spdlog::warn("[node] {}", warning);
+    }
     std::string jd_error;
     if ( ! sv2::validate_jd_settings(sv2_settings_, jd_error)) {
         spdlog::error("[node] {}", jd_error);

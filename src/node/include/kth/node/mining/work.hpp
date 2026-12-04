@@ -96,6 +96,19 @@ struct payout {
 [[nodiscard]]
 std::string mining_startup_reason(sv2_settings const& settings, domain::config::network network);
 
+// sv2.coinbase_tag as every coinbase carries it: spaces at its ends dropped,
+// then, past max_coinbase_tag_size bytes, cut at the last UTF-8 character
+// boundary that fits, without the spaces the cut leaves at its end. A tag is
+// cut to fit, never refused: BCH still limits a coinbase scriptSig to 100
+// bytes, and the tag gets the 40 the other pushes leave.
+[[nodiscard]]
+data_chunk coinbase_tag_bytes(std::string_view text);
+
+// Empty when sv2.coinbase_tag is written whole. Otherwise the warning the
+// node logs at startup, naming the tag the coinbases carry.
+[[nodiscard]]
+std::string coinbase_tag_warning(std::string_view text);
+
 // The script the configured cashaddr pays. `error` explains a refusal.
 [[nodiscard]]
 std::optional<payout> payout_from_address(std::string_view address,

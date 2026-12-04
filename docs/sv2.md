@@ -264,7 +264,10 @@ Distribution; without `sv2.noise` its frames are plaintext too.
   scriptSig of every coinbase the node builds, for its own Mining channels and
   for jobs it declares to a pool, right after the BIP34 height and before the
   job's four generation bytes and the extranonce, where pools put their text.
-  A longer tag stops the node at startup.
+  BCH limits a coinbase scriptSig to 100 bytes, which leaves the tag 40. The
+  spaces at its ends are dropped, and a longer tag is cut to 40 bytes, never
+  in the middle of a UTF-8 character, with a warning at startup; it never
+  stops the node.
 - Standard channels receive `NewMiningJob` with a merkle root computed by the
   node. Extended channels receive `NewExtendedMiningJob` with coinbase prefix
   and suffix, the merkle branch, a unique extranonce prefix and 12 to 32 bytes
