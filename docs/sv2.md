@@ -399,7 +399,8 @@ within it ends the attempt, as a pool that does not answer does.
 
 A pool that runs a share chain (P2Pool v2) names the chain in the coinbase tag
 of the jobs it builds: one data push of lines split by 0x0F, `P2Poolv2`, an
-operator line, a node line and a chain line. It refuses a declared job with
+operator line, a node line and a chain line. Explorers attribute a block to the
+share chain by that tag, and a pool may refuse a declared job with
 `invalid-coinbase-tag` unless the declared scriptSig carries such a tag after
 the height, with its own chain line. While the pool's latest job carries one,
 each declaration writes the tag
@@ -411,8 +412,11 @@ The chain line is copied from the pool's job, never computed by the node. The
 lines follow the pool's name rules: at most 24 characters on the operator line
 and 23 on the node line, only letters, digits, spaces, `.`, `_` and `-`, and no
 word of 20 or more base58, hex or CashAddr characters, which may be an address.
-A `sv2.coinbase_tag` that breaks them is left out: the operator line stays
-empty and a warning is logged. A declaration keeps the tag it started with, so
+A `sv2.coinbase_tag` is never refused for them: the spaces at its ends are
+dropped and a longer one is cut to 24 characters, and one that still breaks
+them is left out. An empty or left-out `sv2.coinbase_tag` gives the operator
+line `Unknown`, so the line always names someone; a cut or left-out one is
+logged as a warning. A declaration keeps the tag it started with, so
 a payout request and the job built from its answer carry the same bytes. A
 pool whose jobs carry no such tag gets `sv2.coinbase_tag`, as before.
 

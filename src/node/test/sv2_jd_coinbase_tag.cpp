@@ -184,10 +184,47 @@ TEST_CASE("sv2 JD share-chain lines follow the pool's name rules", "[sv2 jd]") {
     REQUIRE(share_chain_name("qqs3e0lnydqqs3e0lny", max_share_chain_operator));
 }
 
+TEST_CASE("sv2 JD fits sv2.coinbase_tag to the operator line and never refuses it", "[sv2 jd]") {
+    SECTION("a name that fits is the operator line, without the spaces at its ends") {
+        REQUIRE(share_chain_operator("CyberAshven") == "CyberAshven");
+        REQUIRE(share_chain_operator("  CyberAshven \t") == "CyberAshven");
+        REQUIRE(share_chain_operator(std::string(24, '-')) == std::string(24, '-'));
+    }
+    SECTION("a longer name is cut to 24 characters, without the space the cut leaves") {
+        REQUIRE(share_chain_operator("This Pool Name Is Too Long") == "This Pool Name Is Too Lo");
+        REQUIRE(share_chain_operator("Twenty-Three-Characters Pool") == "Twenty-Three-Characters");
+        // A character the rules refuse past the cut goes with the cut.
+        REQUIRE(share_chain_operator("Longest-Operator-Name-24 @home")
+            == "Longest-Operator-Name-24");
+    }
+    SECTION("an empty name, or one the name rules leave out, is the unknown operator") {
+        REQUIRE(share_chain_operator("") == unknown_operator);
+        REQUIRE(share_chain_operator("   ") == unknown_operator);
+        REQUIRE(share_chain_operator("/CyberAshven Knuth/") == unknown_operator);
+        REQUIRE(share_chain_operator("pool@example.com") == unknown_operator);
+        REQUIRE(share_chain_operator("caf\xc3\xa9") == unknown_operator);
+        // The cut leaves 24 CashAddr characters: an address pasted without
+        // its prefix.
+        REQUIRE(share_chain_operator("qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a")
+            == unknown_operator);
+        // A cut inside a two-byte character leaves a byte the rules refuse.
+        REQUIRE(share_chain_operator(std::string(23, 'a') + "\xc3\xa9") == unknown_operator);
+    }
+    SECTION("the operator line always passes the name rules") {
+        for (std::string_view const text : {"", "CyberAshven", "This Pool Name Is Too Long",
+                 "/CyberAshven Knuth/", "pool@example.com"}) {
+            CAPTURE(text);
+            auto const line = share_chain_operator(text);
+            REQUIRE_FALSE(line.empty());
+            REQUIRE(share_chain_name(line, max_share_chain_operator));
+        }
+    }
+}
+
 TEST_CASE("sv2 JD writes the share-chain tag the pool checks", "[sv2 jd]") {
     REQUIRE(share_chain_tag("CyberAshven", "Knuth 0.81.0", "q7xnyd")
         == tag({"CyberAshven", "Knuth 0.81.0", "q7xnyd"}));
-    // A line the pool would refuse is written empty, so the rest still counts.
+    // A line the name rules refuse is written empty, so the pool reads the rest.
     REQUIRE(share_chain_tag("/CyberAshven Knuth/", "Knuth 0.81.0", "q7xnyd")
         == tag({"", "Knuth 0.81.0", "q7xnyd"}));
     REQUIRE(share_chain_tag("CyberAshven", std::string(24, '-'), "q7xnyd")

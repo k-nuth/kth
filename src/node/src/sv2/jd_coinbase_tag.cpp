@@ -91,6 +91,20 @@ bool share_chain_name(std::string_view name, size_t max_length) {
     }
 }
 
+std::string share_chain_operator(std::string_view coinbase_tag) {
+    auto const first = coinbase_tag.find_first_not_of(" \t");
+    auto name = first == std::string_view::npos ? std::string_view{} : coinbase_tag.substr(first);
+    // The name rules allow ASCII alone, so a byte is a character here: a cut
+    // inside a longer UTF-8 character leaves bytes the rules refuse.
+    name = name.substr(0, max_share_chain_operator);
+    auto const last = name.find_last_not_of(" \t");
+    name = last == std::string_view::npos ? std::string_view{} : name.substr(0, last + 1);
+    if (name.empty() || ! share_chain_name(name, max_share_chain_operator)) {
+        return std::string(unknown_operator);
+    }
+    return std::string(name);
+}
+
 std::optional<std::string> share_chain_line(data_chunk const& coinbase_tx_prefix,
     data_chunk const& coinbase_tx_suffix, size_t extranonce_size) {
     auto const& prefix = coinbase_tx_prefix;

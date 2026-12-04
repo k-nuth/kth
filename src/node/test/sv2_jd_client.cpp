@@ -1807,18 +1807,26 @@ TEST_CASE("sv2 JD granted payout outputs are what downstream miners and the pool
 }
 
 TEST_CASE("sv2 JD declares the pool's share-chain tag after the height", "[sv2 jd]") {
-    // A pool that runs a share chain names it in the tag of its jobs and
-    // refuses a declared job without a tag naming the same chain.
+    // A pool that runs a share chain names it in the tag of its jobs, and
+    // explorers attribute a declared block by a tag naming the same chain.
     std::string const chain_line = "q7xnyd";
     std::string coinbase_tag = "CyberAshven";
     std::string operator_line = coinbase_tag;
     bool tagged = true;
+    bool warned = false;
     char const* name = "sv2_jd_tag_operator";
     SECTION("sv2.coinbase_tag is the operator line") {}
-    SECTION("a coinbase tag the pool would refuse leaves the operator line empty") {
+    SECTION("a coinbase tag the name rules leave out gives the unknown operator") {
         coinbase_tag = "/CyberAshven Knuth/";
-        operator_line.clear();
-        name = "sv2_jd_tag_refused";
+        operator_line = unknown_operator;
+        warned = true;
+        name = "sv2_jd_tag_unknown";
+    }
+    SECTION("a coinbase tag too long for the operator line is cut to it") {
+        coinbase_tag = "CyberAshven Knuth node in Lisbon";
+        operator_line = "CyberAshven Knuth node i";
+        warned = true;
+        name = "sv2_jd_tag_cut";
     }
     SECTION("a pool without a share-chain tag gets sv2.coinbase_tag") {
         tagged = false;
@@ -1842,7 +1850,10 @@ TEST_CASE("sv2 JD declares the pool's share-chain tag after the height", "[sv2 j
     auto const expected = share_chain_text(operator_line, node_line, chain_line);
     auto const declared = tagged ? data_chunk(expected.begin(), expected.end())
         : data_chunk(coinbase_tag.begin(), coinbase_tag.end());
-    if (tagged) REQUIRE(declared == share_chain_tag(coinbase_tag, node_line, chain_line));
+    if (tagged) {
+        REQUIRE(declared == share_chain_tag(share_chain_operator(coinbase_tag), node_line,
+            chain_line));
+    }
     auto const round = complete_payout(fixture, miner, true, true, tip->connected_tip_height + 1,
         declared);
     // The pool reads the chain line back from the job declared to it.
@@ -1851,7 +1862,7 @@ TEST_CASE("sv2 JD declares the pool's share-chain tag after the height", "[sv2 j
     if (tagged) REQUIRE(read == chain_line);
     else REQUIRE_FALSE(read);
     REQUIRE(log.count("names share chain q7xnyd") == (tagged ? 1u : 0u));
-    REQUIRE(log.count("the operator line stays empty") == (tagged && operator_line.empty() ? 1u : 0u));
+    REQUIRE(log.count("does not fit a share-chain tag line") == (tagged && warned ? 1u : 0u));
     fixture.pool.send(set_custom_mining_job_success{round.custom.channel_id,
         round.custom.request_id, 77});
     auto quiet = fixture.begin_read(fixture.pool.socket, 1);

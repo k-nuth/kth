@@ -23,15 +23,16 @@ namespace kth::node::sv2 {
 //
 //     P2Poolv2 0x0F <operator> 0x0F <node> 0x0F <chain>
 //
-// with later lines allowed after the chain line. Such a pool refuses a job
-// declared to it (SetCustomMiningJob, invalid-coinbase-tag) unless the
-// declared scriptSig prefix carries a tag after the height whose chain line is
-// its own. The operator and node lines name whoever declares.
+// with later lines allowed after the chain line. Explorers attribute a block
+// to the share chain by that tag, so a job declared to such a pool carries one
+// after the height whose chain line is the pool's; a pool may refuse a
+// declared job without it (SetCustomMiningJob, invalid-coinbase-tag). The
+// operator and node lines name whoever declares.
 inline constexpr std::string_view share_chain_tag_marker = "P2Poolv2";
 inline constexpr uint8_t share_chain_tag_separator = 0x0F;
 
 // The longest operator and node lines, and the longest chain line a declared
-// tag carries beside both: the pool refuses a tag of more than 64 bytes.
+// tag carries beside both: a pool reads no tag of more than 64 bytes.
 inline constexpr size_t max_share_chain_operator = 24;
 inline constexpr size_t max_share_chain_node = 23;
 inline constexpr size_t max_share_chain_tag = 64;
@@ -44,6 +45,16 @@ inline constexpr size_t max_share_chain_line = max_share_chain_tag
 // address. The pool applies the same rules, so no address, email or URL goes
 // into a block through a tag.
 [[nodiscard]] bool share_chain_name(std::string_view name, size_t max_length);
+
+// The operator line when sv2.coinbase_tag gives none a tag line can carry.
+inline constexpr std::string_view unknown_operator = "Unknown";
+
+// The operator line of a declared tag, from sv2.coinbase_tag: the spaces at
+// its ends dropped, cut to max_share_chain_operator characters, and the
+// spaces the cut leaves at its end dropped. A tag that then still breaks the
+// name rules is left out. An empty or left-out tag gives unknown_operator, so
+// the line always names someone; a tag is never refused.
+[[nodiscard]] std::string share_chain_operator(std::string_view coinbase_tag);
 
 // The chain line of the first share-chain tag in the coinbase scriptSig of a
 // pool's job (NewExtendedMiningJob), or nothing when the job carries none.
@@ -58,7 +69,7 @@ inline constexpr size_t max_share_chain_line = max_share_chain_tag
 // The tag a job declared to a share-chain pool carries: the marker,
 // `operator_line`, `node_line` and the pool's `chain_line`, every line
 // written, empty or not, so each keeps its position. A line that breaks the
-// name rules is written empty: the pool would refuse the whole tag for it.
+// name rules is written empty, so the pool reads the rest of the tag.
 // `chain_line` is one share_chain_line returned, so the tag fits
 // max_share_chain_tag.
 [[nodiscard]] data_chunk share_chain_tag(std::string_view operator_line,
