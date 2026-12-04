@@ -1322,6 +1322,16 @@ TEST_CASE("sv2 session abandons an unfinished push and sends the next one full",
         REQUIRE(session.next_data_frame().empty());
         REQUIRE_FALSE(session.sending_data());
     }
+    SECTION("the template is dropped by a tip not one block above its own") {
+        take(request_transaction_data_kept::message_type);
+        hash_digest tip{};
+        tip[0] = 1;
+        // Two blocks seen in one step: the replaced tip's work is not kept,
+        // so its push ends before the next frame.
+        session.set_tip(tip, 2);
+        REQUIRE(session.next_data_frame().empty());
+        REQUIRE_FALSE(session.sending_data());
+    }
     // Nothing more is sent for the first template, and the next push is full
     // although a base was pushed before it.
     auto value = numbered_template(numbers(1, 2501), null_hash, 1024);
