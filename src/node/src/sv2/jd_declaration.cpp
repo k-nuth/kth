@@ -15,6 +15,7 @@
 #include <kth/domain/chain/output.hpp>
 #include <kth/domain/chain/transaction.hpp>
 #include <kth/node/sv2/primitives.hpp>
+#include <kth/node/user_agent.hpp>
 
 namespace kth::node::sv2 {
 
@@ -282,7 +283,7 @@ jd_declaration::result jd_declaration::send_allocation() {
     ++request_id_;
     restart_ = false;
     token_.clear();
-    script_prefix_.clear();
+    script_head_.clear();
     reservation_ = 0;
     work_.reset();
     state_ = state::allocating;
@@ -345,15 +346,11 @@ jd_declaration::result jd_declaration::declare_work(data_chunk token) {
 }
 
 jd_declaration::result jd_declaration::request_payout(data_chunk token, size_t reservation) {
-    if (template_.height > std::numeric_limits<uint32_t>::max()) {
-        return fail("template height does not fit the payout request");
-    }
-    auto prefix = mining::payout_coinbase_prefix(template_.height, request_id_,
-        channel_.extranonce_prefix.size(), channel_.extranonce_size, coinbase_tag_);
-    if ( ! prefix) return fail("coinbase prefix does not fit the payout request");
+    auto head = mining::payout_coinbase_script_head(template_.height, request_id_);
+    if ( ! head) return fail("template height does not fit the payout request");
     token_ = std::move(token);
     reservation_ = reservation;
-    script_prefix_ = std::move(*prefix);
+    script_head_ = std::move(*head);
     token_epoch_ = notice_epoch_;
     request_payout_outputs message;
     message.request_id = request_id_;
@@ -362,7 +359,12 @@ jd_declaration::result jd_declaration::request_payout(data_chunk token, size_t r
     message.height = static_cast<uint32_t>(template_.height);
     message.prev_hash = template_.previous_block_hash;
     message.nbits = template_.bits;
-    message.coinbase_prefix = script_prefix_;
+    // The pool writes the coinbase tag after this head, under its own rules:
+    // sv2.coinbase_tag is the operator name, and the node line comes from the
+    // user agent its peers and getnetworkinfo see. The head carries no tag.
+    message.coinbase_script_head = script_head_;
+    message.operator_name.assign(coinbase_tag_.begin(), coinbase_tag_.end());
+    message.node_subversion = get_user_agent({});
     if (message.serialized_size() > jd_message_max_payload) {
         return fail("payout request exceeds the local frame limit");
     }
@@ -449,9 +451,16 @@ jd_declaration::result jd_declaration::accept_payout(request_payout_outputs_succ
     }
     auto const outputs = payout_outputs(success.coinbase_tx_outputs, template_.coinbase_value);
     if ( ! outputs) return fail("invalid payout outputs");
+    // The pool wrote its coinbase tag after the head this node sent. The job
+    // declares that prefix exactly: the pool's outputs are built over it.
+    auto const& prefix = success.coinbase_prefix;
+    if (prefix.size() < script_head_.size()
+        || ! std::equal(script_head_.begin(), script_head_.end(), prefix.begin())) {
+        return fail("payout coinbase_prefix does not start with the coinbase script head");
+    }
     work_ = mining::make_payout_work(template_, *outputs, request_id_,
-        channel_.extranonce_prefix, channel_.extranonce_size, script_prefix_,
-        version, sequence, locktime, coinbase_tag_);
+        channel_.extranonce_prefix, channel_.extranonce_size, prefix,
+        version, sequence, locktime);
     if ( ! work_) return fail("payout coinbase or template exceeds mining limits");
     work_->upstream_channel_id = channel_.channel_id;
     work_->upstream_target = channel_.target;

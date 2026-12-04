@@ -386,7 +386,8 @@ expect<request_extensions_error> request_extensions_error::from_data(byte_reader
 }
 
 size_t request_payout_outputs::serialized_size() const {
-    return 4 + 1 + mining_job_token.size() + 8 + 4 + hash_size + 4 + 1 + coinbase_prefix.size();
+    return 4 + 1 + mining_job_token.size() + 8 + 4 + hash_size + 4 + 1 + coinbase_script_head.size()
+        + 1 + operator_name.size() + 1 + node_subversion.size();
 }
 
 expect<void> request_payout_outputs::to_data(byte_writer& sink) const {
@@ -396,7 +397,9 @@ expect<void> request_payout_outputs::to_data(byte_writer& sink) const {
     if (auto r = sink.write_little_endian<uint32_t>(height); ! r) return r;
     if (auto r = sink.write_bytes(byte_span{prev_hash}); ! r) return r;
     if (auto r = sink.write_little_endian<uint32_t>(nbits); ! r) return r;
-    return write_bytes_u8(sink, coinbase_prefix);
+    if (auto r = write_bytes_u8(sink, coinbase_script_head); ! r) return r;
+    if (auto r = write_string_u8(sink, operator_name); ! r) return r;
+    return write_string_u8(sink, node_subversion);
 }
 
 expect<request_payout_outputs> request_payout_outputs::from_data(byte_reader& source) {
@@ -412,15 +415,20 @@ expect<request_payout_outputs> request_payout_outputs::from_data(byte_reader& so
     if ( ! prev_hash) return std::unexpected(prev_hash.error());
     auto const nbits = source.read_little_endian<uint32_t>();
     if ( ! nbits) return std::unexpected(nbits.error());
-    auto const prefix = read_bytes_u8(source);
-    if ( ! prefix) return std::unexpected(prefix.error());
+    auto const head = read_bytes_u8(source);
+    if ( ! head) return std::unexpected(head.error());
+    auto operator_name = read_string_u8(source);
+    if ( ! operator_name) return std::unexpected(operator_name.error());
+    auto node_subversion = read_string_u8(source);
+    if ( ! node_subversion) return std::unexpected(node_subversion.error());
     return complete(source, request_payout_outputs{*request_id,
         data_chunk(token->begin(), token->end()), *value, *height, *prev_hash, *nbits,
-        data_chunk(prefix->begin(), prefix->end())});
+        data_chunk(head->begin(), head->end()), std::move(*operator_name),
+        std::move(*node_subversion)});
 }
 
 size_t request_payout_outputs_success::serialized_size() const {
-    return 4 * 5 + 2 + coinbase_tx_outputs.size();
+    return 4 * 5 + 2 + coinbase_tx_outputs.size() + 1 + coinbase_prefix.size();
 }
 
 expect<void> request_payout_outputs_success::to_data(byte_writer& sink) const {
@@ -429,7 +437,8 @@ expect<void> request_payout_outputs_success::to_data(byte_writer& sink) const {
     if (auto r = sink.write_little_endian<uint32_t>(coinbase_tx_version); ! r) return r;
     if (auto r = sink.write_little_endian<uint32_t>(coinbase_tx_input_sequence); ! r) return r;
     if (auto r = sink.write_little_endian<uint32_t>(coinbase_tx_locktime); ! r) return r;
-    return write_bytes_u16(sink, coinbase_tx_outputs);
+    if (auto r = write_bytes_u16(sink, coinbase_tx_outputs); ! r) return r;
+    return write_bytes_u8(sink, coinbase_prefix);
 }
 
 expect<request_payout_outputs_success> request_payout_outputs_success::from_data(byte_reader& source) {
@@ -445,8 +454,11 @@ expect<request_payout_outputs_success> request_payout_outputs_success::from_data
     if ( ! locktime) return std::unexpected(locktime.error());
     auto const outputs = read_bytes_u16(source);
     if ( ! outputs) return std::unexpected(outputs.error());
+    auto const prefix = read_bytes_u8(source);
+    if ( ! prefix) return std::unexpected(prefix.error());
     return complete(source, request_payout_outputs_success{*request_id, *flags, *version,
-        *sequence, *locktime, data_chunk(outputs->begin(), outputs->end())});
+        *sequence, *locktime, data_chunk(outputs->begin(), outputs->end()),
+        data_chunk(prefix->begin(), prefix->end())});
 }
 
 expect<void> request_payout_outputs_error::to_data(byte_writer& sink) const {

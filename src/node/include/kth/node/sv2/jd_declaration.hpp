@@ -104,7 +104,8 @@ private:
     open_extended_mining_channel_success channel_;
     std::optional<mining::declared_work> work_;
     data_chunk token_;
-    data_chunk script_prefix_;
+    // The coinbase_script_head of the payout request in flight.
+    data_chunk script_head_;
     std::vector<data_chunk> transactions_;
 };
 

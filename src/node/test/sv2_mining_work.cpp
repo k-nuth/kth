@@ -296,30 +296,24 @@ TEST_CASE("Mining coinbase carries the configured tag right after the height", "
     REQUIRE(std::equal(channel.extranonce_prefix.begin(), channel.extranonce_prefix.end(),
         raw.begin() + static_cast<std::ptrdiff_t>(prefix.size())));
 
-    // The bytes a payout request commits to carry the same tag at the same place.
-    auto const payout_prefix = payout_coinbase_prefix(1, 7, 12, 8, tag);
-    REQUIRE(payout_prefix);
-    REQUIRE(payout_prefix->size() >= 6 + tag.size());
-    REQUIRE(payout_prefix->front() == 0x51);
-    // One data push after the height: its length, then the tag.
-    REQUIRE((*payout_prefix)[1] == tag.size());
-    REQUIRE(std::equal(tag.begin(), tag.end(), payout_prefix->begin() + 2));
-    REQUIRE(payout_coinbase_prefix(1, 7, 12, 8) != payout_prefix);
+    // A payout request (Requested Payout Outputs) carries no tag of its own:
+    // the pool writes it, with sv2.coinbase_tag as the operator name
+    // (sv2_jd_declaration.cpp).
 
     // A tag one byte past the limit builds no work. sv2.coinbase_tag never
     // gets there: the node cuts it to the longest tag, and starts.
     data_chunk const long_tag(max_coinbase_tag_size + 1, 'x');
-    REQUIRE_FALSE(payout_coinbase_prefix(1, 7, 12, 8, long_tag));
     work_engine refused(0x1234, {}, long_tag);
     (void)refused.open(request(1, channel_kind::extended));
     REQUIRE(refused.on_template(tmpl, outputs(tmpl.coinbase_value)).empty());
     data_chunk const longest(max_coinbase_tag_size, 'x');
-    REQUIRE(payout_coinbase_prefix(1, 7, 12, 8, longest));
+    work_engine fitted(0x1234, {}, longest);
+    (void)fitted.open(request(1, channel_kind::extended));
+    REQUIRE(fitted.on_template(tmpl, outputs(tmpl.coinbase_value)).size() == 1);
     node::sv2_settings settings;
     settings.coinbase_tag = std::string(max_coinbase_tag_size + 1, 'x');
     REQUIRE(mining_startup_reason(settings, domain::config::network::regtest).empty());
     REQUIRE(coinbase_tag_bytes(settings.coinbase_tag) == longest);
-    REQUIRE(payout_coinbase_prefix(1, 7, 12, 8, coinbase_tag_bytes(settings.coinbase_tag)));
 }
 
 TEST_CASE("Mining cuts sv2.coinbase_tag to fit and never refuses it", "[sv2 mining]") {

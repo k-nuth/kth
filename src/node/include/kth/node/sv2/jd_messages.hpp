@@ -259,7 +259,11 @@ struct request_payout_outputs {
     uint32_t height = 0;
     hash_digest prev_hash{};
     uint32_t nbits = 0;
-    data_chunk coinbase_prefix;
+    // The coinbase scriptSig before the coinbase tag the pool writes.
+    data_chunk coinbase_script_head;
+    // The names the pool writes into that tag. Empty when there is none.
+    std::string operator_name;
+    std::string node_subversion;
 
     [[nodiscard]] size_t serialized_size() const;
     [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
@@ -277,6 +281,9 @@ struct request_payout_outputs_success {
     uint32_t coinbase_tx_input_sequence = 0;
     uint32_t coinbase_tx_locktime = 0;
     data_chunk coinbase_tx_outputs;
+    // The coinbase scriptSig before the extranonce: the request's
+    // coinbase_script_head, then the coinbase tag the pool wrote.
+    data_chunk coinbase_prefix;
 
     [[nodiscard]] size_t serialized_size() const;
     [[nodiscard]] expect<void> to_data(byte_writer& sink) const;

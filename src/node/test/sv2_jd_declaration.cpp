@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -19,8 +20,10 @@
 #include <kth/domain/message/transaction.hpp>
 #include <kth/domain/machine/operation.hpp>
 #include <kth/infrastructure/machine/number.hpp>
+#include <kth/infrastructure/utility/endian.hpp>
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/jd_declaration.hpp>
+#include <kth/node/user_agent.hpp>
 
 using namespace kth;
 using namespace kth::node::sv2;
@@ -205,6 +208,23 @@ domain::chain::output::list paid_outputs(bool larger_first = false) {
     return {std::move(low), std::move(high)};
 }
 
+// The coinbase_script_head the declaration sends for request `id` on
+// mining_template().
+data_chunk script_head(uint32_t id) {
+    auto const head = node::mining::payout_coinbase_script_head(mining_template().height, id);
+    REQUIRE(head);
+    return *head;
+}
+
+// The pool's answer: that head, then one push of a share-chain coinbase tag.
+data_chunk answered_prefix(uint32_t id) {
+    std::string_view const tag = "P2Poolv2\x0f" "Unknown\x0f" "Knuth 1.5.2\x0f" "q7x2k8";
+    auto prefix = script_head(id);
+    prefix.push_back(uint8_t(tag.size()));
+    prefix.insert(prefix.end(), tag.begin(), tag.end());
+    return prefix;
+}
+
 request_payout_outputs_success payout_success(uint32_t id,
     domain::chain::output::list const& paid, bool exact) {
     request_payout_outputs_success success;
@@ -214,6 +234,7 @@ request_payout_outputs_success payout_success(uint32_t id,
     success.coinbase_tx_input_sequence = exact ? 0xfffffffeu : 0u;
     success.coinbase_tx_locktime = exact ? 100u : 0u;
     success.coinbase_tx_outputs = output_bytes(paid);
+    success.coinbase_prefix = answered_prefix(id);
     return success;
 }
 
@@ -694,7 +715,7 @@ TEST_CASE("sv2 JD superseded declaration ignores a late reply and PushSolution f
     REQUIRE_FALSE(refused.can_push_solution());
 }
 
-TEST_CASE("sv2 JD payout request carries the token, template and coinbase prefix", "[sv2 jd]") {
+TEST_CASE("sv2 JD payout request carries the token, template, script head and tag names", "[sv2 jd]") {
     auto const tmpl = mining_template();
     auto const upstream = channel();
     jd_declaration state("account.worker", true);
@@ -712,18 +733,70 @@ TEST_CASE("sv2 JD payout request carries the token, template and coinbase prefix
     REQUIRE(request.height == 101);
     REQUIRE(request.prev_hash == tmpl.previous_block_hash);
     REQUIRE(request.nbits == tmpl.bits);
-    auto const prefix = node::mining::payout_coinbase_prefix(tmpl.height, request.request_id,
-        upstream.extranonce_prefix.size(), upstream.extranonce_size);
-    REQUIRE(prefix);
-    REQUIRE(request.coinbase_prefix == *prefix);
+    // The height push, then the generation (the request id) as one push.
+    auto const height = infrastructure::machine::number::from_int(int64_t(tmpl.height));
+    REQUIRE(height);
+    auto expected_head = domain::machine::operation(height->data()).to_data();
+    expected_head.insert(expected_head.end(), {0x04, 0x01, 0x00, 0x00, 0x00});
+    REQUIRE(request.coinbase_script_head == expected_head);
+    REQUIRE(request.coinbase_script_head == script_head(1));
+    REQUIRE(request.coinbase_script_head.size() <= node::mining::max_coinbase_script_head);
+    // No padding: the pool's tag and the extranonce follow the head.
+    REQUIRE(request.operator_name.empty());
+    REQUIRE(request.node_subversion == node::get_user_agent({}));
     REQUIRE(allocation().coinbase_tx_outputs.size() >= output_bytes(paid_outputs()).size());
+}
+
+TEST_CASE("sv2 JD payout request names sv2.coinbase_tag as the operator, not in the head", "[sv2 jd]") {
+    auto const tmpl = mining_template();
+    auto const upstream = channel();
+    std::string const name = "My Pool";
+    auto const tag = node::mining::coinbase_tag_bytes("  " + name + "  ");
+    REQUIRE(tag == data_chunk(name.begin(), name.end()));
+    jd_declaration state("account.worker", true, tag);
+    state.use_payout_outputs(true);
+    REQUIRE(state.start(tmpl, upstream).error.empty());
+    auto const allocated = process(state, jd_peer::declaration, allocation());
+    REQUIRE(allocated.error.empty());
+    auto const request = decode<request_payout_outputs>(allocated.declaration);
+    // The pool fits the name into its tag; the node sends it as configured
+    // and keeps it out of the bytes before the pool's tag.
+    REQUIRE(request.operator_name == name);
+    REQUIRE(request.node_subversion == node::get_user_agent({}));
+    REQUIRE(request.coinbase_script_head == script_head(1));
+    REQUIRE(std::search(request.coinbase_script_head.begin(), request.coinbase_script_head.end(),
+        tag.begin(), tag.end()) == request.coinbase_script_head.end());
+}
+
+TEST_CASE("sv2 JD payout script head stays within the extension's 23 bytes", "[sv2 jd]") {
+    // The largest height the request's U32 field holds needs a five-byte script
+    // number, so the head is at most 11 bytes whatever the generation.
+    for (size_t const height : {size_t{0}, size_t{16}, size_t{17}, size_t{0x7fffffff},
+            size_t{0x80000000}, size_t{0xffffffff}}) {
+        for (uint32_t const generation : {0u, 0xffffffffu}) {
+            CAPTURE(height, generation);
+            auto const head = node::mining::payout_coinbase_script_head(height, generation);
+            REQUIRE(head);
+            REQUIRE(head->size() <= 11);
+            REQUIRE(head->size() <= node::mining::max_coinbase_script_head);
+            auto const job = to_little_endian(generation);
+            REQUIRE(data_chunk(head->end() - 5, head->end())
+                == data_chunk{0x04, job[0], job[1], job[2], job[3]});
+        }
+    }
+    auto const largest = node::mining::payout_coinbase_script_head(0xffffffff, 0);
+    REQUIRE(largest);
+    REQUIRE(largest->size() == 11);
+    // A height the request cannot carry builds no head, so no request is sent
+    // (the payout refusals test sees "height" in that failure).
+    REQUIRE_FALSE(node::mining::payout_coinbase_script_head(size_t{0xffffffff} + 1, 0));
 }
 
 TEST_CASE("sv2 JD exact payout outputs are the declared coinbase, in order", "[sv2 jd]") {
     auto const paid = paid_outputs();
-    auto const prefix = node::mining::payout_coinbase_prefix(101, 1, 2,
-        jd_session::min_extranonce_size);
-    REQUIRE(prefix);
+    // The pool's answer, head and tag, not the head alone.
+    auto const prefix = answered_prefix(1);
+    REQUIRE(prefix.size() > script_head(1).size());
     for (bool const full : {false, true}) {
         CAPTURE(full);
         auto state = requesting(full);
@@ -736,7 +809,7 @@ TEST_CASE("sv2 JD exact payout outputs are the declared coinbase, in order", "[s
         REQUIRE(state.work()->coinbase_version == 2);
         REQUIRE(state.work()->coinbase_input_sequence == 0xfffffffeu);
         REQUIRE(state.work()->coinbase_locktime == 100);
-        REQUIRE(state.work()->coinbase_prefix == *prefix);
+        REQUIRE(state.work()->coinbase_prefix == prefix);
         REQUIRE(state.work()->outputs == paid);
         declare_mining_job declaration{};
         if (full) {
@@ -753,11 +826,11 @@ TEST_CASE("sv2 JD exact payout outputs are the declared coinbase, in order", "[s
             REQUIRE(tx.outputs() == paid);
             auto const script = tx.inputs().front().script().bytes();
             auto const upstream = channel();
-            REQUIRE(script.size() == prefix->size() + upstream.extranonce_prefix.size()
+            REQUIRE(script.size() == prefix.size() + upstream.extranonce_prefix.size()
                 + upstream.extranonce_size);
-            REQUIRE(std::equal(prefix->begin(), prefix->end(), script.begin()));
+            REQUIRE(std::equal(prefix.begin(), prefix.end(), script.begin()));
             REQUIRE(std::equal(upstream.extranonce_prefix.begin(), upstream.extranonce_prefix.end(),
-                script.begin() + static_cast<std::ptrdiff_t>(prefix->size())));
+                script.begin() + std::ptrdiff_t(prefix.size())));
             auto const installed = process(state, jd_peer::declaration,
                 declare_mining_job_success{1, {9, 8}});
             REQUIRE(installed.error.empty());
@@ -766,7 +839,7 @@ TEST_CASE("sv2 JD exact payout outputs are the declared coinbase, in order", "[s
             REQUIRE(custom.coinbase_tx_version == 2);
             REQUIRE(custom.coinbase_tx_input_sequence == 0xfffffffeu);
             REQUIRE(custom.coinbase_tx_locktime == 100);
-            REQUIRE(custom.coinbase_prefix == *prefix);
+            REQUIRE(custom.coinbase_prefix == prefix);
             REQUIRE(read_outputs(custom.coinbase_tx_outputs) == paid);
         } else {
             REQUIRE(result.declaration.empty());
@@ -776,7 +849,7 @@ TEST_CASE("sv2 JD exact payout outputs are the declared coinbase, in order", "[s
             REQUIRE(custom.coinbase_tx_version == 2);
             REQUIRE(custom.coinbase_tx_input_sequence == 0xfffffffeu);
             REQUIRE(custom.coinbase_tx_locktime == 100);
-            REQUIRE(custom.coinbase_prefix == *prefix);
+            REQUIRE(custom.coinbase_prefix == prefix);
             REQUIRE(read_outputs(custom.coinbase_tx_outputs) == paid);
             auto const tx = declared_coinbase(state.work()->coinbase_tx_prefix,
                 state.work()->coinbase_tx_suffix);
@@ -1436,6 +1509,70 @@ TEST_CASE("sv2 JD payout coinbase that does not fit the template size limit is r
     require_failure(state, result);
     REQUIRE(result.error.find("payout coinbase or template exceeds mining limits") != std::string::npos);
     REQUIRE(state.has_template());
+}
+
+TEST_CASE("sv2 JD payout coinbase prefix that does not start with the sent head is refused", "[sv2 jd]") {
+    // The prefix is declared exactly, so the head this node sent must lead it:
+    // the BIP34 height and the generation of this declaration.
+    auto const head = script_head(1);
+    std::vector<std::pair<char const*, data_chunk>> cases{
+        {"empty", {}},
+        {"head cut short", data_chunk(head.begin(), head.end() - 1)},
+        {"another generation", answered_prefix(2)},
+        {"tag before the head", [&] {
+            auto prefix = answered_prefix(1);
+            std::rotate(prefix.begin(), prefix.begin() + std::ptrdiff_t(head.size()), prefix.end());
+            return prefix;
+        }()},
+    };
+    auto other_height = answered_prefix(1);
+    other_height[1] = 0x66;
+    cases.emplace_back("another height", std::move(other_height));
+    for (auto const& entry : cases) {
+        CAPTURE(entry.first);
+        auto state = requesting();
+        auto success = payout_success(1, paid_outputs(), true);
+        success.coinbase_prefix = entry.second;
+        auto const result = process(state, jd_peer::declaration, success);
+        require_failure(state, result);
+        REQUIRE(result.error.find("does not start with the coinbase script head") != std::string::npos);
+        REQUIRE(state.has_template());
+    }
+
+    // The head alone starts with itself and passes this check; what the pool
+    // writes after it is the pool's.
+    auto state = requesting();
+    auto bare = payout_success(1, paid_outputs(), true);
+    bare.coinbase_prefix = head;
+    auto const accepted = process(state, jd_peer::declaration, bare);
+    REQUIRE(accepted.error.empty());
+    REQUIRE(state.work());
+    REQUIRE(state.work()->coinbase_prefix == head);
+}
+
+TEST_CASE("sv2 JD payout coinbase with a scriptSig past 100 bytes is refused", "[sv2 jd]") {
+    // A prefix that fills the scriptSig to exactly 100 bytes with the
+    // channel's extranonce is declared; one byte more does not fit.
+    auto const upstream = channel();
+    auto const extranonce = upstream.extranonce_prefix.size() + size_t{upstream.extranonce_size};
+    for (size_t const extra : {size_t{0}, size_t{1}}) {
+        CAPTURE(extra);
+        auto prefix = script_head(1);
+        auto const rest = node::mining::coinbase_script_limit - extranonce - prefix.size() + extra;
+        prefix.insert(prefix.end(), rest, uint8_t{'t'});
+        auto state = requesting();
+        auto success = payout_success(1, paid_outputs(), true);
+        success.coinbase_prefix = prefix;
+        auto const result = process(state, jd_peer::declaration, success);
+        if (extra == 0) {
+            REQUIRE(result.error.empty());
+            REQUIRE(state.work());
+            REQUIRE(state.work()->coinbase_prefix.size() + extranonce == node::mining::coinbase_script_limit);
+        } else {
+            require_failure(state, result);
+            REQUIRE(result.error.find("payout coinbase or template exceeds mining limits") != std::string::npos);
+        }
+    }
 }
 
 TEST_CASE("sv2 JD payout success while not requesting is an unexpected response", "[sv2 jd]") {
