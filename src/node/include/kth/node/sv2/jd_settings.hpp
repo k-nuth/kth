@@ -5,6 +5,8 @@
 #ifndef KTH_NODE_SV2_JD_SETTINGS_HPP
 #define KTH_NODE_SV2_JD_SETTINGS_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
 #include <cstdint>
 #include <optional>
 #include <string>

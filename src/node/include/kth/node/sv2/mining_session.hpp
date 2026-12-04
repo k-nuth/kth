@@ -5,6 +5,8 @@
 #ifndef KTH_NODE_SV2_MINING_SESSION_HPP
 #define KTH_NODE_SV2_MINING_SESSION_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -56,6 +58,12 @@ struct mining_session {
     // A channel is open and its job was staled or never built.
     [[nodiscard]]
     bool needs_template() const;
+
+    // Whether the jobs sent were built on `tip`. The listener wakes this
+    // connection only when they were not: jobs follow the tip, not the
+    // mempool, whose changes ring the same doorbell.
+    [[nodiscard]]
+    bool has_work_for(hash_digest const& tip) const;
 
     // Set up, but no channel has been opened yet. Closing every channel later
     // does not return to this state.

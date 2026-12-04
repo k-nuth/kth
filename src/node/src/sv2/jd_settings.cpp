@@ -208,9 +208,8 @@ bool validate_jd_settings(sv2_settings const& settings, std::string& error) {
         auto const values = jd_upstreams(jd);
         if ( ! validate_upstream(values.front(), "sv2.jd.", error)) return false;
     }
-    if (settings.handshake_timeout_seconds == 0 || settings.handshake_timeout_seconds > 600
-        || jd.response_timeout_seconds == 0 || jd.response_timeout_seconds > 600) {
-        error = "Job Declaration handshake and response deadlines must be between 1 and 600 seconds";
+    if (jd.response_timeout_seconds == 0 || jd.response_timeout_seconds > 600) {
+        error = "sv2.jd.response_timeout_seconds must be between 1 and 600 seconds";
         return false;
     }
     auto bounded = [&](uint32_t value, uint32_t minimum, uint32_t maximum, char const* name) {
