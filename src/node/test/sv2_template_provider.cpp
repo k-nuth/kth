@@ -11,28 +11,46 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <exception>
+#include <expected>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
+#include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
+#include <asio/cancellation_type.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/address_v4.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
+#include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <kth/domain/message/transaction.hpp>
+#include <kth/infrastructure/formats/base_16.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_messages.hpp>
+#include <kth/node/sv2/noise.hpp>
+#include <kth/node/sv2/noise_credentials.hpp>
 #include <kth/node/sv2/template_provider.hpp>
 
 using namespace kth;
@@ -50,23 +68,23 @@ setup_connection setup() {
 }
 
 template <typename Message>
-data_chunk frame(Message const& message, uint16_t extension_type = 0) {
+data_chunk frame(Message const& message, uint16_t extension_type = framed_extension_type<Message>()) {
     auto const payload = to_data_chunk(message);
     auto bytes = to_data_chunk(message_header{extension_type, Message::message_type,
-        static_cast<uint32_t>(payload.size())});
+        uint32_t(payload.size())});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
 }
 
 template_provider_session::result process(template_provider_session& session,
     uint16_t extension_type, uint8_t message_type, data_chunk const& payload) {
-    return session.process({extension_type, message_type, static_cast<uint32_t>(payload.size())},
+    return session.process({extension_type, message_type, uint32_t(payload.size())},
         payload);
 }
 
 template <typename Message>
 template_provider_session::result process(template_provider_session& session, Message const& message) {
-    return process(session, 0, Message::message_type, to_data_chunk(message));
+    return process(session, framed_extension_type<Message>(), Message::message_type, to_data_chunk(message));
 }
 
 template <typename Message>
@@ -74,7 +92,7 @@ Message response(data_chunk const& bytes) {
     byte_reader source(bytes);
     auto const header = message_header::from_data(source);
     REQUIRE(header.has_value());
-    REQUIRE(header->extension_type == 0);
+    REQUIRE(header->extension_type == framed_extension_type<Message>());
     REQUIRE(header->msg_type == Message::message_type);
     REQUIRE(header->msg_length == source.remaining_size());
     auto const message = Message::from_data(source);
@@ -148,6 +166,10 @@ struct listener_fixture {
     std::shared_ptr<completion> completed = std::make_shared<completion>();
     std::vector<std::shared_ptr<::asio::ip::tcp::socket>> clients;
     bool running = false;
+    // Another context the waits run too, when a case gives the provider one
+    // of its own: one that computes Noise handshakes, and that the case can
+    // hold by clearing this.
+    ::asio::io_context* computing = nullptr;
 
     explicit listener_fixture(node::sv2_settings const& settings, bool local_admission = false)
         : submissions(local_admission ? std::make_shared<blockchain::block_submission_channel>(4, 1) : nullptr)
@@ -176,8 +198,19 @@ struct listener_fixture {
         while ( ! predicate() && std::chrono::steady_clock::now() < deadline) {
             io.restart();
             io.run_for(5ms);
+            if (computing != nullptr) {
+                computing->restart();
+                (void)computing->poll();
+            }
         }
         return predicate();
+    }
+
+    // Every handler that is ready, until none is: what the provider does with
+    // what it has already been sent, waiting for nothing more.
+    void drain() {
+        io.restart();
+        while (io.poll() != 0) {}
     }
 
     template <typename T>
@@ -241,6 +274,13 @@ struct listener_fixture {
     }
 
     std::shared_ptr<operation> read(::asio::ip::tcp::socket& client, size_t size) {
+        auto state = start_read(client, size);
+        REQUIRE(wait_until([&] { return state->done; }));
+        return state;
+    }
+
+    // A read left running, for a case that checks it has not completed yet.
+    std::shared_ptr<operation> start_read(::asio::ip::tcp::socket& client, size_t size) {
         auto state = std::make_shared<operation>();
         state->bytes.resize(size);
         ::asio::async_read(client, ::asio::buffer(state->bytes),
@@ -249,7 +289,6 @@ struct listener_fixture {
                 state->size = count;
                 state->done = true;
             });
-        REQUIRE(wait_until([&] { return state->done; }));
         return state;
     }
 
@@ -460,6 +499,153 @@ submit_solution solution_message(template_pair const& job, domain::chain::block 
         block.header().nonce(), std::move(bytes)};
 }
 
+// A session that negotiated BCH large templates, then sent its constraints.
+template_provider_session large_session() {
+    auto session = ready_session(false);
+    auto const granted = process(session, request_extensions{1, {large_templates_extension}});
+    REQUIRE_FALSE(granted.close);
+    REQUIRE(response<request_extensions_success>(granted.response).supported_extensions
+        == std::vector<uint16_t>{large_templates_extension});
+    require_silent(process(session, coinbase_output_constraints{100, 2}));
+    return session;
+}
+
+std::vector<uint32_t> numbers(uint32_t first, uint32_t last) {
+    std::vector<uint32_t> values;
+    for (auto value = first; value <= last; ++value) values.push_back(value);
+    return values;
+}
+
+bool ctor_less(hash_digest const& left, hash_digest const& right) {
+    return std::lexicographical_compare(left.rbegin(), left.rend(), right.rbegin(), right.rend());
+}
+
+// Distinct transactions in CTOR order, as the chain selects them. Each number
+// is a lock time; `script_size` pads the output.
+blockchain::mining_template numbered_template(std::vector<uint32_t> const& locktimes,
+    hash_digest const& previous = null_hash, size_t script_size = 0) {
+    std::vector<std::pair<hash_digest, transaction_const_ptr>> sorted;
+    for (auto const locktime : locktimes) {
+        domain::chain::output::list outputs;
+        outputs.emplace_back(1000, domain::chain::script(data_chunk(script_size, 0), false),
+            domain::chain::token_data_opt{});
+        auto tx = std::make_shared<domain::message::transaction const>(
+            domain::chain::transaction(1, locktime, {}, std::move(outputs)));
+        auto const id = tx->hash();
+        sorted.emplace_back(id, std::move(tx));
+    }
+    std::sort(sorted.begin(), sorted.end(), [](auto const& left, auto const& right) {
+        return ctor_less(left.first, right.first);
+    });
+    auto value = empty_template();
+    value.previous_block_hash = previous;
+    for (auto& item : sorted) value.selection.txs.push_back(std::move(item.second));
+    return value;
+}
+
+std::vector<data_chunk> raw_transactions(blockchain::mining_template const& value) {
+    std::vector<data_chunk> raw;
+    for (auto const& tx : value.selection.txs) {
+        domain::chain::transaction const& transaction = *tx;
+        raw.push_back(to_data_chunk(transaction, true));
+    }
+    return raw;
+}
+
+message_header header_of(data_chunk const& bytes) {
+    REQUIRE(bytes.size() >= message_header::size);
+    auto const header = from_data_chunk<message_header>(byte_span(bytes).first(message_header::size));
+    REQUIRE(header.has_value());
+    REQUIRE(header->msg_length == bytes.size() - message_header::size);
+    return *header;
+}
+
+// Every data frame the session has, taken one at a time as the listener does
+// while the socket drains. Bounded, so data that never ends fails the test.
+std::vector<data_chunk> drain(template_provider_session& session) {
+    std::vector<data_chunk> frames;
+    for (size_t count = 0; session.sending_data(); ++count) {
+        REQUIRE(count < 100000);
+        auto bytes = session.next_data_frame();
+        if ( ! bytes.empty()) frames.push_back(std::move(bytes));
+    }
+    return frames;
+}
+
+// One template's data as a client reads it: Kept first for a delta, then
+// pages, then the core Success, every frame naming the template.
+struct template_data {
+    std::optional<request_transaction_data_kept> kept;
+    std::vector<data_chunk> transactions;
+    size_t pages = 0;
+};
+
+template_data collect(std::vector<data_chunk> const& frames, uint64_t id) {
+    REQUIRE_FALSE(frames.empty());
+    template_data data;
+    for (size_t index = 0; index < frames.size(); ++index) {
+        auto const& bytes = frames[index];
+        auto const header = header_of(bytes);
+        REQUIRE(header.msg_length <= template_provider_session::data_page_size);
+        if (index + 1 == frames.size()) {
+            auto const success = response<request_transaction_data_success>(bytes);
+            REQUIRE(success.template_id == id);
+            REQUIRE(success.excess_data.empty());
+            data.transactions.insert(data.transactions.end(),
+                success.transaction_list.begin(), success.transaction_list.end());
+        } else if (index == 0 && header.msg_type == request_transaction_data_kept::message_type) {
+            data.kept = response<request_transaction_data_kept>(bytes);
+            REQUIRE(data.kept->template_id == id);
+        } else {
+            auto const page = response<request_transaction_data_transactions>(bytes);
+            REQUIRE(page.template_id == id);
+            REQUIRE_FALSE(page.transaction_list.empty());
+            ++data.pages;
+            data.transactions.insert(data.transactions.end(),
+                page.transaction_list.begin(), page.transaction_list.end());
+        }
+    }
+    return data;
+}
+
+// The client's list: as sent for a full push, or for a delta the base's kept
+// transactions and the added ones, sorted by transaction id.
+std::vector<data_chunk> rebuild(template_data const& data, std::vector<data_chunk> const& base) {
+    if ( ! data.kept) return data.transactions;
+    auto const& kept = data.kept->kept;
+    REQUIRE(kept.size() == (base.size() + 7) / 8);
+    if (base.size() % 8 != 0) REQUIRE((kept.back() >> (base.size() % 8)) == 0);
+    std::vector<std::pair<hash_digest, data_chunk>> list;
+    for (size_t index = 0; index < base.size(); ++index) {
+        if (((kept[index / 8] >> (index % 8)) & 1) != 0) list.emplace_back(bitcoin_hash(base[index]), base[index]);
+    }
+    for (auto const& tx : data.transactions) list.emplace_back(bitcoin_hash(tx), tx);
+    std::sort(list.begin(), list.end(), [](auto const& left, auto const& right) {
+        return ctor_less(left.first, right.first);
+    });
+    std::vector<data_chunk> rebuilt;
+    for (auto& item : list) rebuilt.push_back(std::move(item.second));
+    return rebuilt;
+}
+
+// The check a client makes before it uses a list: the coinbase merkle path of
+// a placeholder coinbase followed by the list must be the template's.
+std::vector<hash_digest> client_merkle_path(std::vector<data_chunk> const& list) {
+    std::vector<hash_digest> hashes{null_hash};
+    for (auto const& tx : list) hashes.push_back(bitcoin_hash(tx));
+    std::vector<hash_digest> path;
+    while (hashes.size() > 1) {
+        if (hashes.size() % 2 != 0) hashes.push_back(hashes.back());
+        path.push_back(hashes[1]);
+        std::vector<hash_digest> parents;
+        for (size_t index = 0; index < hashes.size(); index += 2) {
+            parents.push_back(bitcoin_hash(build_chunk({hashes[index], hashes[index + 1]})));
+        }
+        hashes = std::move(parents);
+    }
+    return path;
+}
+
 } // namespace
 
 // Session rules, without sockets.
@@ -575,6 +761,43 @@ TEST_CASE("sv2 session discards messages of unknown extensions", "[sv2 template_
         coinbase_output_constraints::message_type, to_data_chunk(coinbase_output_constraints{100, 2})));
 }
 
+TEST_CASE("sv2 session answers extension negotiation only before constraints", "[sv2 template_provider]") {
+    auto session = ready_session(false);
+    // None of these is implemented on Template Distribution and nothing is
+    // required, so the answer lists each as unsupported (extension 0x0001,
+    // section 4.1), and the connection stays standard.
+    auto const refused = process(session, request_extensions{3, {0x0002, requested_payout_outputs_extension}});
+    REQUIRE_FALSE(refused.close);
+    auto const error = response<request_extensions_error>(refused.response);
+    REQUIRE(error.request_id == 3);
+    REQUIRE(error.unsupported_extensions == std::vector<uint16_t>{0x0002, requested_payout_outputs_extension});
+    REQUIRE(error.required_extensions.empty());
+    auto const empty = response<request_extensions_error>(process(session, request_extensions{4, {}}).response);
+    REQUIRE(empty.request_id == 4);
+    REQUIRE(empty.unsupported_extensions.empty());
+    REQUIRE(empty.required_extensions.empty());
+    require_silent(process(session, coinbase_output_constraints{100, 2}));
+    REQUIRE(response<request_transaction_data_error>(process(session,
+        request_transaction_data{7}).response).error_code == "template-id-not-found");
+
+    // Once Template Distribution has begun, negotiation is out of order.
+    require_closed(process(session, request_extensions{5, {0x0002}}));
+
+    auto malformed = ready_session(false);
+    auto bytes = to_data_chunk(request_extensions{1, {0x0002}});
+    bytes.pop_back();
+    require_closed(process(malformed, extensions_negotiation_type, request_extensions::message_type, bytes));
+
+    // The extension's server-only messages, and any with the channel bit,
+    // are discarded like an unknown extension's and do not count as messages.
+    auto discarded = ready_session(false);
+    require_silent(process(discarded, request_extensions_success{1, {}}));
+    require_silent(process(discarded, request_extensions_error{1, {}, {}}));
+    require_silent(process(discarded, static_cast<uint16_t>(extensions_negotiation_type | message_header::channel_msg_flag),
+        request_extensions::message_type, to_data_chunk(request_extensions{1, {}})));
+    require_silent(process(discarded, coinbase_output_constraints{100, 2}));
+}
+
 TEST_CASE("sv2 session closes on malformed, server-only and undefined messages", "[sv2 template_provider]") {
     auto rejects = [](uint8_t type, data_chunk const& payload, bool with_constraints) {
         auto session = ready_session(with_constraints);
@@ -614,7 +837,7 @@ TEST_CASE("sv2 session closes on malformed, server-only and undefined messages",
     auto session = ready_session();
     auto const bytes = to_data_chunk(request_transaction_data{7});
     require_closed(session.process({0, request_transaction_data::message_type,
-        static_cast<uint32_t>(bytes.size() + 1)}, bytes));
+        uint32_t(bytes.size() + 1)}, bytes));
     template_provider_session oversized;
     require_closed(oversized.process({0, 0, template_provider_session::max_payload_size + 1}, {}));
 }
@@ -793,7 +1016,7 @@ TEST_CASE("sv2 does not advertise templates outside coinbase or TDP limits", "[s
     SECTION("coinbase SigChecks cannot fit") { value.sigchecks_limit = 1; }
     SECTION("target overflows") { value.bits = 0x23010000; }
     SECTION("height prefix exceeds eight bytes") {
-        value.height = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+        value.height = size_t(std::numeric_limits<int64_t>::max());
     }
     auto session = ready_session();
     require_closed(session.set_template(std::move(value)));
@@ -851,6 +1074,359 @@ TEST_CASE("sv2 sends a template too large for its transaction data and refuses o
     REQUIRE(data.transaction_list == std::vector<data_chunk>{bytes});
     REQUIRE(response<request_transaction_data_error>(process(session,
         request_transaction_data{large.work.template_id}).response).error_code == "template-too-large");
+}
+
+// BCH large templates (0x4C54) on Template Distribution.
+
+TEST_CASE("sv2 session grants BCH large templates and only that extension", "[sv2 template_provider]") {
+    auto session = ready_session(false);
+    auto const granted = process(session, request_extensions{2,
+        {0x0002, large_templates_extension, requested_payout_outputs_extension}});
+    REQUIRE_FALSE(granted.close);
+    auto const success = response<request_extensions_success>(granted.response);
+    REQUIRE(success.request_id == 2);
+    REQUIRE(success.supported_extensions == std::vector<uint16_t>{large_templates_extension});
+    require_silent(process(session, coinbase_output_constraints{100, 2}));
+    REQUIRE_FALSE(session.sending_data());
+    (void)template_messages(session.set_template(empty_template()));
+    REQUIRE(session.sending_data());
+
+    // Once it is on, its messages come only from the server.
+    for (uint16_t const extension : {large_templates_extension,
+            static_cast<uint16_t>(large_templates_extension | message_header::channel_msg_flag)}) {
+        for (uint8_t const type : {request_transaction_data_transactions::message_type,
+                request_transaction_data_kept::message_type, uint8_t{0x01}}) {
+            CAPTURE(extension, type);
+            auto large = large_session();
+            require_closed(process(large, extension, type, data_chunk{1, 2, 3}));
+        }
+    }
+
+    // Without it they are an unknown extension's, discarded as before.
+    auto standard = ready_session();
+    require_silent(process(standard, large_templates_extension,
+        request_transaction_data_kept::message_type, data_chunk{1, 2, 3}));
+
+    // The latest answer decides: one without the extension leaves it off.
+    auto changed = ready_session(false);
+    (void)response<request_extensions_success>(process(changed,
+        request_extensions{1, {large_templates_extension}}).response);
+    auto const refused = response<request_extensions_error>(process(changed,
+        request_extensions{2, {0x0002}}).response);
+    REQUIRE(refused.unsupported_extensions == std::vector<uint16_t>{0x0002});
+    require_silent(process(changed, coinbase_output_constraints{100, 2}));
+    (void)template_messages(changed.set_template(empty_template()));
+    REQUIRE_FALSE(changed.sending_data());
+}
+
+TEST_CASE("sv2 session without BCH large templates sends no data it was not asked for", "[sv2 template_provider]") {
+    // A refused or absent negotiation leaves standard SV2 exactly as it was:
+    // nothing follows SetNewPrevHash, the answer is one Success, and a list
+    // that does not fit one is refused.
+    for (bool const negotiated : {false, true}) {
+        CAPTURE(negotiated);
+        auto session = ready_session(false);
+        if (negotiated) {
+            (void)response<request_extensions_error>(process(session, request_extensions{1, {0x0002}}).response);
+        }
+        require_silent(process(session, coinbase_output_constraints{100, 2}));
+        auto value = numbered_template(numbers(1, 3));
+        auto const expected = raw_transactions(value);
+        auto const job = template_messages(session.set_template(std::move(value)));
+        REQUIRE_FALSE(session.sending_data());
+        REQUIRE(session.next_data_frame().empty());
+        auto const served = process(session, request_transaction_data{job.work.template_id});
+        REQUIRE_FALSE(served.close);
+        REQUIRE(response<request_transaction_data_success>(served.response).transaction_list == expected);
+        REQUIRE_FALSE(session.sending_data());
+
+        auto large = empty_template();
+        auto tx = std::make_shared<domain::message::transaction const>(domain::chain::transaction{});
+        large.selection.txs.assign(0x10000, tx);
+        auto const refused = template_messages(session.set_template(std::move(large)));
+        REQUIRE_FALSE(session.sending_data());
+        REQUIRE(response<request_transaction_data_error>(process(session,
+            request_transaction_data{refused.work.template_id}).response).error_code == "template-too-large");
+    }
+}
+
+TEST_CASE("sv2 session pushes a template too large for one Success in pages a client rebuilds", "[sv2 template_provider]") {
+    // The same templates the core Success cannot carry.
+    auto value = empty_template();
+    SECTION("transaction count exceeds U16") {
+        auto tx = std::make_shared<domain::message::transaction const>(domain::chain::transaction{});
+        value.selection.txs.assign(0x10000, tx);
+    }
+    SECTION("transaction data exceeds one U24 frame") {
+        domain::chain::output::list outputs;
+        outputs.emplace_back(0, domain::chain::script(data_chunk(1024, 0), false), domain::chain::token_data_opt{});
+        auto tx = std::make_shared<domain::message::transaction const>(
+            domain::chain::transaction(1, 0, {}, std::move(outputs)));
+        value.selection.txs.assign(20000, tx);
+    }
+    auto const expected = raw_transactions(value);
+    auto session = large_session();
+    // The template's own frames are NewTemplate and SetNewPrevHash only. Its
+    // data is built a frame at a time, as the socket drains.
+    auto const job = template_messages(session.set_template(std::move(value)));
+    REQUIRE(session.sending_data());
+    REQUIRE_FALSE(session.answering());
+    auto const data = collect(drain(session), job.work.template_id);
+    REQUIRE_FALSE(data.kept);
+    REQUIRE(data.pages > 0);
+    REQUIRE(data.transactions == expected);
+    REQUIRE(client_merkle_path(data.transactions) == job.work.merkle_path);
+    REQUIRE(session.next_data_frame().empty());
+}
+
+TEST_CASE("sv2 session sizes the Kept bitmap to its base", "[sv2 template_provider]") {
+    for (uint32_t const count : {0u, 1u, 7u, 8u, 9u, 17u}) {
+        CAPTURE(count);
+        auto session = large_session();
+        auto base_value = numbered_template(numbers(1, count));
+        auto const base = raw_transactions(base_value);
+        auto const first = template_messages(session.set_template(std::move(base_value)));
+        REQUIRE(collect(drain(session), first.work.template_id).transactions == base);
+
+        // Everything is kept and one transaction is added.
+        auto locktimes = numbers(1, count);
+        locktimes.push_back(1000);
+        auto value = numbered_template(locktimes);
+        auto const expected = raw_transactions(value);
+        auto const next = template_messages(session.set_template(std::move(value)));
+        auto const delta = collect(drain(session), next.work.template_id);
+        REQUIRE(delta.kept);
+        REQUIRE(delta.kept->base_template_id == first.work.template_id);
+        // Exactly ceil(count / 8) bytes, every base bit set, unused high bits clear.
+        REQUIRE(delta.kept->kept.size() == (count + 7) / 8);
+        for (size_t index = 0; index < delta.kept->kept.size(); ++index) {
+            auto const bits = std::min<size_t>(8, count - index * 8);
+            REQUIRE(delta.kept->kept[index] == static_cast<uint8_t>((1u << bits) - 1));
+        }
+        REQUIRE(delta.transactions.size() == 1);
+        REQUIRE(rebuild(delta, base) == expected);
+        REQUIRE(client_merkle_path(rebuild(delta, base)) == next.work.merkle_path);
+    }
+}
+
+TEST_CASE("sv2 session pushes only what a refresh on the same tip adds", "[sv2 template_provider]") {
+    auto session = large_session();
+    // Twenty-one transactions, so the last bitmap byte has unused high bits.
+    auto first_value = numbered_template(numbers(1, 21));
+    auto const base = raw_transactions(first_value);
+    auto const first = template_messages(session.set_template(std::move(first_value)));
+    auto const full = collect(drain(session), first.work.template_id);
+    REQUIRE_FALSE(full.kept);
+    REQUIRE(full.transactions == base);
+    REQUIRE(client_merkle_path(full.transactions) == first.work.merkle_path);
+
+    // The refresh loses two transactions and gains three.
+    auto locktimes = numbers(1, 21);
+    std::erase(locktimes, 5u);
+    std::erase(locktimes, 17u);
+    locktimes.insert(locktimes.end(), {100, 101, 102});
+    auto second_value = numbered_template(locktimes);
+    auto const expected = raw_transactions(second_value);
+    auto const second = template_messages(session.set_template(std::move(second_value)));
+    REQUIRE(second.prev.prev_hash == first.prev.prev_hash);
+    auto const delta = collect(drain(session), second.work.template_id);
+    REQUIRE(delta.kept);
+    REQUIRE(delta.kept->base_template_id == first.work.template_id);
+    REQUIRE(delta.kept->kept.size() == 3);
+    for (size_t index = 0; index < base.size(); ++index) {
+        CAPTURE(index);
+        bool const kept = std::find(expected.begin(), expected.end(), base[index]) != expected.end();
+        REQUIRE(((delta.kept->kept[index / 8] >> (index % 8)) & 1) == (kept ? 1 : 0));
+    }
+    REQUIRE((delta.kept->kept.back() >> (base.size() % 8)) == 0);
+    REQUIRE(delta.transactions.size() == 3);
+    for (auto const& tx : delta.transactions) {
+        REQUIRE(std::find(base.begin(), base.end(), tx) == base.end());
+    }
+    auto const rebuilt = rebuild(delta, base);
+    REQUIRE(rebuilt == expected);
+    REQUIRE(client_merkle_path(rebuilt) == second.work.merkle_path);
+}
+
+TEST_CASE("sv2 session pushes a delta after a new tip, against a base it keeps itself", "[sv2 template_provider]") {
+    auto session = large_session();
+    auto tip = [](uint8_t mark) {
+        hash_digest hash{};
+        hash[0] = mark;
+        return hash;
+    };
+    auto first_value = numbered_template(numbers(1, 10), tip(1));
+    auto const first_raw = raw_transactions(first_value);
+    auto const first = template_messages(session.set_template(std::move(first_value)));
+    (void)collect(drain(session), first.work.template_id);
+
+    // The block on the first tip took 1 to 6; 7 to 10 stay and 11 and 12 join.
+    auto second_value = numbered_template(numbers(7, 12), tip(2));
+    auto const second_raw = raw_transactions(second_value);
+    auto const second = template_messages(session.set_template(std::move(second_value)));
+    auto const after_tip = collect(drain(session), second.work.template_id);
+    REQUIRE(after_tip.kept);
+    REQUIRE(after_tip.kept->base_template_id == first.work.template_id);
+    REQUIRE(after_tip.transactions.size() == 2);
+    REQUIRE(rebuild(after_tip, first_raw) == second_raw);
+    REQUIRE(client_merkle_path(rebuild(after_tip, first_raw)) == second.work.merkle_path);
+
+    // Two more tips drop the second template itself. The base is the
+    // session's copy of its ids, so the next push is still a delta against it.
+    session.set_tip(tip(3), 1);
+    session.set_tip(tip(4), 2);
+    REQUIRE(response<request_transaction_data_error>(process(session,
+        request_transaction_data{second.work.template_id}).response).error_code == "stale-template-id");
+    auto third_value = numbered_template(numbers(11, 13), tip(4));
+    auto const third_raw = raw_transactions(third_value);
+    auto const third = template_messages(session.set_template(std::move(third_value)));
+    auto const later = collect(drain(session), third.work.template_id);
+    REQUIRE(later.kept);
+    REQUIRE(later.kept->base_template_id == second.work.template_id);
+    REQUIRE(rebuild(later, second_raw) == third_raw);
+    REQUIRE(client_merkle_path(rebuild(later, second_raw)) == third.work.merkle_path);
+}
+
+TEST_CASE("sv2 session abandons an unfinished push and sends the next one full", "[sv2 template_provider]") {
+    auto session = large_session();
+    // A finished push, so the one abandoned below has a base.
+    auto const base = template_messages(session.set_template(numbered_template(numbers(1, 10))));
+    (void)collect(drain(session), base.work.template_id);
+    // About 2.5 MiB of transactions: Kept, two pages, then the Success.
+    auto const first = template_messages(session.set_template(numbered_template(numbers(1, 2500), null_hash, 1024)));
+    auto const take = [&](uint8_t type) {
+        auto const bytes = session.next_data_frame();
+        REQUIRE(header_of(bytes).extension_type == large_templates_extension);
+        REQUIRE(header_of(bytes).msg_type == type);
+        REQUIRE(session.sending_data());
+    };
+    SECTION("the next template arrives after a page") {
+        take(request_transaction_data_kept::message_type);
+        take(request_transaction_data_transactions::message_type);
+    }
+    SECTION("the next template arrives before the first frame") {
+        REQUIRE(session.sending_data());
+    }
+    SECTION("the template is dropped two tips later") {
+        take(request_transaction_data_kept::message_type);
+        take(request_transaction_data_transactions::message_type);
+        hash_digest tip{};
+        tip[0] = 1;
+        // The tip just replaced, one block below the new one, still continues
+        // its push...
+        session.set_tip(tip, 1);
+        take(request_transaction_data_transactions::message_type);
+        // ...but not once its template is gone.
+        tip[0] = 2;
+        session.set_tip(tip, 2);
+        REQUIRE(session.next_data_frame().empty());
+        REQUIRE_FALSE(session.sending_data());
+    }
+    SECTION("the template is dropped by a tip not one block above its own") {
+        take(request_transaction_data_kept::message_type);
+        hash_digest tip{};
+        tip[0] = 1;
+        // Two blocks seen in one step: the replaced tip's work is not kept,
+        // so its push ends before the next frame.
+        session.set_tip(tip, 2);
+        REQUIRE(session.next_data_frame().empty());
+        REQUIRE_FALSE(session.sending_data());
+    }
+    // Nothing more is sent for the first template, and the next push is full
+    // although a base was pushed before it.
+    auto value = numbered_template(numbers(1, 2501), null_hash, 1024);
+    auto const expected = raw_transactions(value);
+    auto const next = template_messages(session.set_template(std::move(value)));
+    REQUIRE(next.work.template_id > first.work.template_id);
+    auto const data = collect(drain(session), next.work.template_id);
+    REQUIRE_FALSE(data.kept);
+    REQUIRE(data.pages > 0);
+    REQUIRE(data.transactions == expected);
+    REQUIRE(client_merkle_path(data.transactions) == next.work.merkle_path);
+
+    // That push finished, so the one after it is a delta again.
+    auto const after = template_messages(session.set_template(numbered_template(numbers(1, 2502), null_hash, 1024)));
+    auto const delta = collect(drain(session), after.work.template_id);
+    REQUIRE(delta.kept);
+    REQUIRE(delta.kept->base_template_id == next.work.template_id);
+    REQUIRE(delta.transactions.size() == 1);
+}
+
+TEST_CASE("sv2 session answers RequestTransactionData in pages after any push and keeps the base", "[sv2 template_provider]") {
+    auto session = large_session();
+    auto first_value = numbered_template(numbers(1, 2000), null_hash, 1024);
+    auto const first_raw = raw_transactions(first_value);
+    auto const first = template_messages(session.set_template(std::move(first_value)));
+    (void)drain(session);
+    auto second_value = numbered_template(numbers(1, 2001), null_hash, 1024);
+    auto const second_raw = raw_transactions(second_value);
+    auto const second = template_messages(session.set_template(std::move(second_value)));
+
+    // Asked for while the second push is under way: that push ends first and
+    // the answer follows, so the two never interleave.
+    auto frames = std::vector<data_chunk>{session.next_data_frame()};
+    require_silent(process(session, request_transaction_data{first.work.template_id}));
+    REQUIRE(session.answering());
+    auto const rest = drain(session);
+    REQUIRE_FALSE(session.answering());
+    auto const end = std::find_if(rest.begin(), rest.end(), [](data_chunk const& bytes) {
+        return header_of(bytes).extension_type == 0;
+    });
+    REQUIRE(end != rest.end());
+    frames.insert(frames.end(), rest.begin(), end + 1);
+    auto const pushed = collect(frames, second.work.template_id);
+    REQUIRE(pushed.kept);
+    REQUIRE(rebuild(pushed, first_raw) == second_raw);
+    auto const answer = collect(std::vector<data_chunk>(end + 1, rest.end()), first.work.template_id);
+    REQUIRE_FALSE(answer.kept);
+    REQUIRE(answer.pages > 0);
+    REQUIRE(answer.transactions == first_raw);
+
+    // The answer leaves the base alone: the next push is a delta against the
+    // second template, the last one pushed.
+    auto third_value = numbered_template(numbers(1, 2002), null_hash, 1024);
+    auto const third_raw = raw_transactions(third_value);
+    auto const third = template_messages(session.set_template(std::move(third_value)));
+    auto const delta = collect(drain(session), third.work.template_id);
+    REQUIRE(delta.kept);
+    REQUIRE(delta.kept->base_template_id == second.work.template_id);
+    REQUIRE(rebuild(delta, second_raw) == third_raw);
+
+    // With nothing under way the answer starts at once, even for a template
+    // whose list exceeds one Success.
+    auto const started = process(session, request_transaction_data{third.work.template_id});
+    REQUIRE_FALSE(started.close);
+    REQUIRE(header_of(started.response).msg_type == request_transaction_data_transactions::message_type);
+    REQUIRE(session.answering());
+    auto replay = std::vector<data_chunk>{started.response};
+    auto const remaining = drain(session);
+    replay.insert(replay.end(), remaining.begin(), remaining.end());
+    REQUIRE(collect(replay, third.work.template_id).transactions == third_raw);
+
+    // Unknown ids get the usual error, also behind a push.
+    REQUIRE(response<request_transaction_data_error>(process(session,
+        request_transaction_data{999}).response).error_code == "template-id-not-found");
+    auto const fourth = template_messages(session.set_template(numbered_template(numbers(1, 2003), null_hash, 1024)));
+    (void)session.next_data_frame();
+    require_silent(process(session, request_transaction_data{999}));
+    auto const behind = drain(session);
+    REQUIRE(response<request_transaction_data_error>(behind.back()).error_code == "template-id-not-found");
+    REQUIRE(header_of(behind[behind.size() - 2]).msg_type == request_transaction_data_success::message_type);
+    REQUIRE(response<request_transaction_data_success>(behind[behind.size() - 2]).template_id
+        == fourth.work.template_id);
+
+    // Templates of an earlier tip are stale.
+    hash_digest tip{};
+    tip[0] = 1;
+    session.set_tip(tip, 1);
+    REQUIRE(response<request_transaction_data_error>(process(session,
+        request_transaction_data{fourth.work.template_id}).response).error_code == "stale-template-id");
+
+    // One answer waits at a time: the listener reads nothing more until it is
+    // sent, so a second request then breaks the protocol.
+    auto const fifth = template_messages(session.set_template(numbered_template(numbers(1, 2), tip)));
+    require_silent(process(session, request_transaction_data{fifth.work.template_id}));
+    require_closed(process(session, request_transaction_data{fifth.work.template_id}));
 }
 
 TEST_CASE("sv2 listener reports its port and serves a client whose frames arrive in pieces", "[sv2 template_provider]") {
@@ -1273,3 +1849,664 @@ TEST_CASE("sv2 keeps a client through a moment without a template and sends one 
     fixture.stop();
     fixture.require_closed(*client);
 }
+
+TEST_CASE("sv2 listener pushes chain templates to a client that negotiated BCH large templates", "[sv2 template_provider]") {
+    listener_fixture fixture(loopback_settings());
+    auto const trunk = seed_chain(fixture, 101);
+    auto const view = fixture.chain.chain().chain_view();
+    REQUIRE(view);
+    auto const& first_coinbase = trunk.front().transactions().front();
+    auto const parent = test::spend_p2pkh(first_coinbase, 0,
+        first_coinbase.outputs().front().value() - 1000, view->state->enabled_flags());
+    auto const child = test::spend_p2pkh(parent, 0,
+        parent.outputs().front().value() - 1000, view->state->enabled_flags());
+    REQUIRE(fixture.execute(fixture.chain.chain().submit_transaction(
+        std::make_shared<domain::message::transaction const>(parent))) == error::success);
+    REQUIRE(fixture.execute(fixture.chain.chain().submit_transaction(
+        std::make_shared<domain::message::transaction const>(child))) == error::success);
+    auto const expected = fixture.execute(fixture.chain.chain().fetch_mining_template(blockchain::coinbase_reserve{248 + 120, 3}));
+    REQUIRE(expected.has_value());
+    REQUIRE(expected->selection.txs.size() == 2);
+    auto const raw = raw_transactions(*expected);
+
+    auto client = fixture.connect(fixture.start());
+    fixture.write(*client, frame(setup()));
+    (void)fixture.receive<setup_connection_success>(*client);
+    fixture.write(*client, frame(request_extensions{1, {large_templates_extension}}));
+    auto const granted = fixture.receive<request_extensions_success>(*client);
+    REQUIRE(granted.request_id == 1);
+    REQUIRE(granted.supported_extensions == std::vector<uint16_t>{large_templates_extension});
+
+    // The first push is full, without a request. Two transactions fit the
+    // core Success alone.
+    auto const job = request_template(fixture, *client);
+    auto const data = fixture.receive<request_transaction_data_success>(*client);
+    REQUIRE(data.template_id == job.work.template_id);
+    REQUIRE(data.transaction_list == raw);
+    REQUIRE(client_merkle_path(data.transaction_list) == job.work.merkle_path);
+    (void)solution_block(job, data.transaction_list);
+
+    // A refresh on the same tip keeps both, and adds nothing.
+    auto const refreshed = request_template(fixture, *client, {200, 4});
+    REQUIRE(refreshed.prev.prev_hash == job.prev.prev_hash);
+    auto const kept = fixture.receive<request_transaction_data_kept>(*client);
+    REQUIRE(kept.template_id == refreshed.work.template_id);
+    REQUIRE(kept.base_template_id == job.work.template_id);
+    REQUIRE(kept.kept == data_chunk{0x03});
+    auto const added = fixture.receive<request_transaction_data_success>(*client);
+    REQUIRE(added.template_id == refreshed.work.template_id);
+    REQUIRE(added.transaction_list.empty());
+    REQUIRE(client_merkle_path(raw) == refreshed.work.merkle_path);
+
+    // The core request is answered with the whole list and leaves the base.
+    fixture.write(*client, frame(request_transaction_data{job.work.template_id}));
+    REQUIRE(fixture.receive<request_transaction_data_success>(*client).transaction_list == raw);
+    auto const third = request_template(fixture, *client, {300, 5});
+    REQUIRE(fixture.receive<request_transaction_data_kept>(*client).base_template_id
+        == refreshed.work.template_id);
+    fixture.finish_writing(*client);
+    REQUIRE(fixture.receive<request_transaction_data_success>(*client).template_id == third.work.template_id);
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+#if ! defined(_WIN32)
+
+// The listener over Noise: the same flow through the encrypted transport, with
+// a client built from this tree's initiator.
+
+namespace {
+
+// The provider's clocks in these cases: certificates read `unix_now`, and a
+// wait ends once `steady_now` has been moved past its deadline. Neither moves
+// unless the case moves it, so no case depends on how fast it runs.
+struct test_clock {
+    explicit test_clock(::asio::io_context& io)
+        : wake(io, ::asio::steady_timer::time_point::max())
+    {}
+
+    uint32_t unix_now = 0;
+    size_t unix_reads = 0;
+    std::chrono::steady_clock::duration steady_now{};
+    // Waits begun: a connection's setup deadline starts one when it is
+    // accepted.
+    size_t waits = 0;
+    ::asio::steady_timer wake;
+
+    void advance(std::chrono::steady_clock::duration by) {
+        steady_now += by;
+        wake.cancel();
+    }
+};
+
+// Parameters, not lambda captures: they live in the coroutine frame.
+::asio::awaitable<void> wait_until_reached(std::shared_ptr<test_clock> clock,
+    std::chrono::steady_clock::duration deadline) {
+    while (clock->steady_now < deadline) {
+        (void)co_await clock->wake.async_wait(::asio::as_tuple(::asio::use_awaitable));
+        // Cancelled by the operation that awaits it, not woken by the case.
+        auto const state = co_await ::asio::this_coro::cancellation_state;
+        if (state.cancelled() != ::asio::cancellation_type::none) co_return;
+    }
+}
+
+// What the provider logs, kept for the case to read.
+struct captured_log {
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink
+        = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+    std::shared_ptr<spdlog::logger> previous = spdlog::default_logger();
+
+    captured_log() {
+        auto installed = std::make_shared<spdlog::logger>("captured", sink);
+        installed->set_level(spdlog::level::trace);
+        spdlog::set_default_logger(installed);
+    }
+    ~captured_log() { spdlog::set_default_logger(previous); }
+    captured_log(captured_log const&) = delete;
+    captured_log& operator=(captured_log const&) = delete;
+
+    [[nodiscard]] size_t count(std::string_view text) const {
+        auto const lines = sink->last_formatted();
+        return size_t(std::count_if(lines.begin(), lines.end(), [text](std::string const& line) {
+            return line.find(text) != std::string::npos;
+        }));
+    }
+};
+
+template_provider_clock provider_clock(std::shared_ptr<test_clock> clock) {
+    return {
+        [clock]() -> std::expected<uint32_t, noise_error> {
+            ++clock->unix_reads;
+            return clock->unix_now;
+        },
+        [clock](std::chrono::steady_clock::duration duration) {
+            ++clock->waits;
+            return wait_until_reached(clock, clock->steady_now + duration);
+        }};
+}
+
+struct noise_listener_fixture : listener_fixture {
+    node::sv2_settings noise_settings;
+    hash_digest authority{};
+    std::shared_ptr<test_clock> clock = std::make_shared<test_clock>(io);
+    // Frames opened by a read that held more than the one asked for.
+    std::map<noise_transport const*, std::deque<data_chunk>> opened;
+
+    explicit noise_listener_fixture(::asio::any_io_executor handshakes = {})
+        : listener_fixture(loopback_settings())
+        , noise_settings(loopback_settings())
+    {
+        auto const now = noise_clock();
+        REQUIRE(now.has_value());
+        clock->unix_now = *now;
+        noise_settings.noise = true;
+        noise_settings.static_key_file = (chain.dir() / "noise-static").string();
+        noise_settings.authority_key_file = (chain.dir() / "noise-authority").string();
+        auto loaded = credentials();
+        authority = loaded.authority_public_key;
+        configure(std::move(loaded), std::move(handshakes));
+    }
+
+    noise_credentials credentials() {
+        auto loaded = load_noise_credentials(noise_settings, clock->unix_now);
+        INFO(loaded.error_or(""));
+        REQUIRE(loaded.has_value());
+        return std::move(*loaded);
+    }
+
+    void configure(noise_credentials value, ::asio::any_io_executor handshakes = {}) {
+        provider = std::make_shared<template_provider>(noise_settings, io.get_executor(),
+            chain.chain(), work_changes.subscribe(), std::move(value), provider_clock(clock),
+            std::move(handshakes));
+    }
+
+    data_chunk first_flight(noise_initiator& initiator) {
+        auto const first = initiator.start();
+        REQUIRE(first.has_value());
+        return *first;
+    }
+
+    noise_transport handshake(::asio::ip::tcp::socket& client) {
+        noise_initiator initiator(noise_keypair::generate(), authority, clock->unix_now);
+        auto const first = first_flight(initiator);
+        write(client, byte_span(first).first(13));
+        write(client, byte_span(first).subspan(13));
+        auto const second = read(client, noise_responder::flight_size);
+        REQUIRE_FALSE(second->error);
+        auto const keys = initiator.finish(second->bytes);
+        REQUIRE(keys.has_value());
+        return noise_transport(*keys, true, u24_max);
+    }
+
+    template <typename Message>
+    data_chunk sealed(noise_transport& transport, Message const& message) {
+        auto bytes = transport.encrypt_frame(frame(message));
+        REQUIRE(bytes.has_value());
+        return std::move(*bytes);
+    }
+
+    template <typename Message>
+    void send(::asio::ip::tcp::socket& client, noise_transport& transport, Message const& message) {
+        auto const bytes = sealed(transport, message);
+        write(client, byte_span(bytes).first(7));
+        write(client, byte_span(bytes).subspan(7));
+    }
+
+    std::shared_ptr<operation> read_some(::asio::ip::tcp::socket& client, size_t limit) {
+        auto state = std::make_shared<operation>();
+        state->bytes.resize(limit);
+        client.async_read_some(::asio::buffer(state->bytes),
+            [state](std::error_code error, size_t count) {
+                state->error = error;
+                state->size = count;
+                state->done = true;
+            });
+        REQUIRE(wait_until([&] { return state->done; }));
+        state->bytes.resize(state->size);
+        return state;
+    }
+
+    // The next frame from the provider. A byte at a time, `bytewise` also
+    // proves that the decryptor keeps an incomplete header or tag without
+    // taking it for a frame; otherwise whatever has arrived is read at once.
+    template <typename Message>
+    Message receive(::asio::ip::tcp::socket& client, noise_transport& transport,
+        bool bytewise = false) {
+        auto& queued = opened[&transport];
+        auto const deadline = std::chrono::steady_clock::now() + 5s;
+        for (size_t count = 0; queued.empty() && count < 65536; ++count) {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            auto const next = bytewise ? read(client, 1) : read_some(client, 4096);
+            REQUIRE_FALSE(next->error);
+            auto received = transport.feed(next->bytes);
+            REQUIRE(received.status.has_value());
+            if (bytewise) REQUIRE(received.frames.size() <= 1);
+            for (auto& frame : received.frames) queued.push_back(std::move(frame));
+        }
+        REQUIRE_FALSE(queued.empty());
+        auto const frame = std::move(queued.front());
+        queued.pop_front();
+        return response<Message>(frame);
+    }
+};
+
+} // namespace
+
+TEST_CASE("sv2 Noise listener serves setup and chain templates over encrypted frames", "[sv2 noise]") {
+    noise_listener_fixture fixture;
+    auto const trunk = seed_chain(fixture, 5);
+    auto const expected = fixture.execute(fixture.chain.chain().fetch_mining_template(
+        blockchain::coinbase_reserve{248 + 120, 3}));
+    REQUIRE(expected.has_value());
+    auto client = fixture.connect(fixture.start());
+    auto transport = fixture.handshake(*client);
+    fixture.send(*client, transport, setup());
+    auto const success = fixture.receive<setup_connection_success>(*client, transport, true);
+    REQUIRE(success.used_version == 2);
+    REQUIRE(success.flags == 0);
+
+    fixture.send(*client, transport, coinbase_output_constraints{120, 3});
+    auto const work = fixture.receive<new_template>(*client, transport, true);
+    auto const previous = fixture.receive<set_new_prev_hash>(*client, transport, true);
+    REQUIRE(work.template_id == previous.template_id);
+    REQUIRE(work.future_template);
+    REQUIRE(work.version == expected->version);
+    REQUIRE(work.coinbase_tx_value_remaining == expected->coinbase_value);
+    REQUIRE(previous.prev_hash == trunk.back().hash());
+    REQUIRE(previous.n_bits == expected->bits);
+
+    fixture.send(*client, transport, request_transaction_data{work.template_id});
+    fixture.finish_writing(*client);
+    REQUIRE(fixture.receive<request_transaction_data_success>(*client, transport).template_id
+        == work.template_id);
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener never downgrades and ends handshakes at the setup timeout", "[sv2 noise]") {
+    noise_listener_fixture fixture;
+    auto const port = fixture.start();
+    SECTION("a plaintext setup shorter than a first flight gets nothing and is closed") {
+        auto client = fixture.connect(port);
+        auto const bytes = frame(setup());
+        REQUIRE(bytes.size() < noise_initiator::flight_size);
+        fixture.write(*client, byte_span(bytes).first(3));
+        fixture.write(*client, byte_span(bytes).subspan(3));
+        fixture.finish_writing(*client);
+        fixture.require_closed(*client);
+    }
+    SECTION("a plaintext setup of a first flight or more gets the handshake flight, never a setup answer") {
+        // Any 64 bytes are a first flight: the provider answers with its
+        // 234-byte flight. The bytes after them are read as an encrypted
+        // frame, which fails, and the connection is closed without the client
+        // having to stop writing.
+        auto message = setup();
+        message.endpoint_host = "a plaintext client of the Template Distribution Protocol";
+        auto const bytes = frame(message);
+        REQUIRE(bytes.size() >= noise_initiator::flight_size);
+        auto twice = bytes;
+        twice.insert(twice.end(), bytes.begin(), bytes.end());
+        REQUIRE(twice.size() >= noise_initiator::flight_size + noise_transport::encrypted_header_size);
+        auto client = fixture.connect(port);
+        fixture.write(*client, twice);
+        auto const answer = fixture.read(*client, noise_responder::flight_size);
+        REQUIRE_FALSE(answer->error);
+        CHECK(answer->size == noise_responder::flight_size);
+        fixture.require_closed(*client);
+    }
+    SECTION("idle and incomplete first flights end at the setup timeout") {
+        auto idle = fixture.connect(port);
+        auto partial = fixture.connect(port);
+        fixture.write(*partial, data_chunk(63, 1));
+        auto const idle_end = fixture.start_read(*idle, 1);
+        auto const partial_end = fixture.start_read(*partial, 1);
+        // Both accepted, each with its setup deadline running.
+        REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 2; }));
+        fixture.drain();
+        CHECK_FALSE(idle_end->done);
+        CHECK_FALSE(partial_end->done);
+        fixture.clock->advance(fixture.provider->setup_timeout);
+        REQUIRE(fixture.wait_until([&] { return idle_end->done && partial_end->done; }));
+        CHECK(idle_end->error == ::asio::error::eof);
+        CHECK(partial_end->error == ::asio::error::eof);
+    }
+    SECTION("stop joins an incomplete handshake") {
+        auto client = fixture.connect(port);
+        fixture.write(*client, data_chunk(13, 1));
+        fixture.stop();
+        fixture.require_closed(*client);
+    }
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener closes a client that completes the handshake and stays silent", "[sv2 noise]") {
+    // Noise NX does not authenticate the client, so anyone can complete a
+    // handshake. The setup timeout covers the whole setup, the handshake
+    // included: one that then sends nothing, or sets up and never sends its
+    // constraints, is closed and gives its place back. The test's clock says
+    // when the timeout has passed.
+    noise_listener_fixture fixture;
+    (void)seed_chain(fixture, 101);
+    auto const port = fixture.start();
+    auto const timeout = fixture.provider->setup_timeout;
+
+    SECTION("one that sends nothing after the handshake") {
+        auto client = fixture.connect(port);
+        (void)fixture.handshake(*client);
+        auto const end = fixture.start_read(*client, 1);
+        // A moment before the timeout it is still open.
+        fixture.clock->advance(timeout - 1s);
+        fixture.drain();
+        CHECK_FALSE(end->done);
+        fixture.clock->advance(1s);
+        REQUIRE(fixture.wait_until([&] { return end->done; }));
+        CHECK(end->error == ::asio::error::eof);
+    }
+    SECTION("one that sets up and never sends its constraints") {
+        auto client = fixture.connect(port);
+        auto transport = fixture.handshake(*client);
+        fixture.send(*client, transport, setup());
+        (void)fixture.receive<setup_connection_success>(*client, transport);
+        fixture.clock->advance(timeout);
+        fixture.require_closed(*client);
+    }
+    SECTION("a listener full of them serves the next client once they are closed") {
+        // 64 is the listener's limit of connections: all held by clients that
+        // completed the handshake and went silent. No time passes, so none
+        // of them is closed before the next client connects.
+        std::vector<std::shared_ptr<::asio::ip::tcp::socket>> silent;
+        for (int i = 0; i < 64; ++i) {
+            silent.push_back(fixture.connect(port));
+            (void)fixture.handshake(*silent.back());
+        }
+        REQUIRE(fixture.clock->waits == 64);
+
+        // The next one connects and sends its first flight, and is not
+        // served: the listener does not accept it while it is full.
+        auto next = fixture.connect(port);
+        noise_initiator initiator(noise_keypair::generate(), fixture.authority,
+            fixture.clock->unix_now);
+        fixture.write(*next, fixture.first_flight(initiator));
+        auto const answer = fixture.start_read(*next, noise_responder::flight_size);
+        fixture.drain();
+        CHECK(fixture.clock->waits == 64);
+        CHECK_FALSE(answer->done);
+
+        // At the setup timeout all 64 are closed, and the next one is served.
+        fixture.clock->advance(timeout);
+        for (auto const& socket : silent) fixture.require_closed(*socket);
+        REQUIRE(fixture.wait_until([&] { return answer->done; }));
+        REQUIRE_FALSE(answer->error);
+        auto const keys = initiator.finish(answer->bytes);
+        REQUIRE(keys.has_value());
+        noise_transport transport(*keys, true, u24_max);
+        fixture.send(*next, transport, setup());
+        REQUIRE(fixture.receive<setup_connection_success>(*next, transport).used_version == 2);
+    }
+    SECTION("one that has its work is kept past it") {
+        auto client = fixture.connect(port);
+        auto transport = fixture.handshake(*client);
+        fixture.send(*client, transport, setup());
+        (void)fixture.receive<setup_connection_success>(*client, transport);
+        fixture.send(*client, transport, coinbase_output_constraints{120, 3});
+        auto const work = fixture.receive<new_template>(*client, transport);
+        (void)fixture.receive<set_new_prev_hash>(*client, transport);
+        fixture.clock->advance(2 * timeout);
+        fixture.send(*client, transport, request_transaction_data{work.template_id});
+        REQUIRE(fixture.receive<request_transaction_data_success>(*client, transport).template_id
+            == work.template_id);
+    }
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener serves a client while another handshake is computed", "[sv2 noise]") {
+    // The key generation and the two ECDH of each handshake run on an
+    // executor of their own, which this case runs itself. While it holds one
+    // handshake there, a client already set up is served: the strand that
+    // serves every connection does not wait for the cryptography. A provider
+    // that computed it on that strand would answer the held handshake without
+    // this executor, and the case would see the answer before it lets it go.
+    ::asio::io_context handshakes;
+    noise_listener_fixture fixture(handshakes.get_executor());
+    fixture.computing = &handshakes;
+    (void)seed_chain(fixture, 101);
+    auto const port = fixture.start();
+
+    auto served = fixture.connect(port);
+    auto transport = fixture.handshake(*served);
+    fixture.send(*served, transport, setup());
+    (void)fixture.receive<setup_connection_success>(*served, transport);
+    fixture.send(*served, transport, coinbase_output_constraints{120, 3});
+    auto const work = fixture.receive<new_template>(*served, transport);
+    (void)fixture.receive<set_new_prev_hash>(*served, transport);
+
+    // Hold the handshakes. The provider reads the clock once it has the first
+    // flight, and in the same turn posts its cryptography.
+    fixture.computing = nullptr;
+    auto const reads = fixture.clock->unix_reads;
+    auto held = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*held, fixture.first_flight(initiator));
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->unix_reads == reads + 1; }));
+    auto const answer = fixture.start_read(*held, noise_responder::flight_size);
+
+    fixture.send(*served, transport, request_transaction_data{work.template_id});
+    REQUIRE(fixture.receive<request_transaction_data_success>(*served, transport).template_id
+        == work.template_id);
+    fixture.drain();
+    CHECK_FALSE(answer->done);
+
+    // Let go, the held handshake completes.
+    fixture.computing = &handshakes;
+    REQUIRE(fixture.wait_until([&] { return answer->done; }));
+    REQUIRE_FALSE(answer->error);
+    auto const keys = initiator.finish(answer->bytes);
+    REQUIRE(keys.has_value());
+    noise_transport held_transport(*keys, true, u24_max);
+    fixture.send(*held, held_transport, setup());
+    REQUIRE(fixture.receive<setup_connection_success>(*held, held_transport).used_version == 2);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener answers a valid frame that arrives with a bad one", "[sv2 noise]") {
+    // SetupConnection and a tampered frame in the same write: the setup is
+    // answered, then the connection is closed. The answer does not depend on
+    // whether both frames were read at once.
+    for (bool const together : {true, false}) {
+        CAPTURE(together);
+        noise_listener_fixture fixture;
+        auto client = fixture.connect(fixture.start());
+        auto transport = fixture.handshake(*client);
+        auto bytes = fixture.sealed(transport, setup());
+        auto bad = fixture.sealed(transport, coinbase_output_constraints{120, 3});
+        bad.back() ^= 1;
+        if (together) {
+            bytes.insert(bytes.end(), bad.begin(), bad.end());
+            fixture.write(*client, bytes);
+        } else {
+            fixture.write(*client, bytes);
+            fixture.write(*client, bad);
+        }
+        REQUIRE(fixture.receive<setup_connection_success>(*client, transport).used_version == 2);
+        fixture.require_closed(*client);
+        fixture.stop();
+    }
+}
+
+TEST_CASE("sv2 Noise listener closes on split encrypted tag failures", "[sv2 noise]") {
+    for (bool const payload_tag : {false, true}) {
+        CAPTURE(payload_tag);
+        noise_listener_fixture fixture;
+        auto client = fixture.connect(fixture.start());
+        auto transport = fixture.handshake(*client);
+        auto bytes = fixture.sealed(transport, setup());
+        bytes[payload_tag ? bytes.size() - 1 : noise_transport::encrypted_header_size - 1] ^= 1;
+        if ( ! payload_tag) bytes.resize(noise_transport::encrypted_header_size);
+        auto const split = payload_tag ? bytes.size() - 1 : noise_transport::encrypted_header_size - 1;
+        fixture.write(*client, byte_span(bytes).first(split));
+        fixture.write(*client, byte_span(bytes).subspan(split));
+        fixture.finish_writing(*client);
+        fixture.require_closed(*client);
+        fixture.stop();
+    }
+}
+
+TEST_CASE("sv2 Noise listener refuses handshakes once an offline certificate expires", "[sv2 noise]") {
+    // The certificate's window is read against the provider's clock, which
+    // this case moves past its end.
+    noise_listener_fixture fixture;
+    auto const now = fixture.clock->unix_now;
+    auto const online = fixture.credentials();
+    REQUIRE(online.authority.has_value());
+    auto const certificate = noise_certificate::sign(online.authority->secret(),
+        online.static_key.public_key(), now - 10, now + 3);
+    REQUIRE(certificate.has_value());
+    fixture.noise_settings.certificate_file = (fixture.chain.dir() / "offline-certificate").string();
+    {
+        auto const bytes = certificate->bytes();
+        std::ofstream output(fixture.noise_settings.certificate_file, std::ios::binary);
+        std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
+        REQUIRE(output.good());
+    }
+    fixture.noise_settings.authority_public_key = noise_authority_key(fixture.authority);
+    auto offline = fixture.credentials();
+    REQUIRE_FALSE(offline.authority.has_value());
+    fixture.configure(std::move(offline));
+    auto const port = fixture.start();
+
+    // Inside its window, to its last second, handshakes complete.
+    auto served = fixture.connect(port);
+    (void)fixture.handshake(*served);
+    fixture.clock->unix_now = now + 3;
+    auto last = fixture.connect(port);
+    (void)fixture.handshake(*last);
+
+    fixture.clock->unix_now = now + 4;
+    auto client = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*client, fixture.first_flight(initiator));
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener warns before an offline certificate ends and says when it has", "[sv2 noise]") {
+    // A certificate valid from 10 seconds before the start to 90 after: less
+    // than half of its window is left 40 seconds in. The provider waits for
+    // each moment on its clock, which this case moves.
+    captured_log log;
+    noise_listener_fixture fixture;
+    auto const now = fixture.clock->unix_now;
+    auto const online = fixture.credentials();
+    REQUIRE(online.authority.has_value());
+    auto const certificate = noise_certificate::sign(online.authority->secret(),
+        online.static_key.public_key(), now - 10, now + 90);
+    REQUIRE(certificate.has_value());
+    fixture.noise_settings.certificate_file = (fixture.chain.dir() / "offline-certificate").string();
+    {
+        auto const bytes = certificate->bytes();
+        std::ofstream output(fixture.noise_settings.certificate_file, std::ios::binary);
+        std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
+        REQUIRE(output.good());
+    }
+    fixture.noise_settings.authority_public_key = noise_authority_key(fixture.authority);
+    fixture.configure(fixture.credentials());
+    auto const port = fixture.start();
+    auto const warning = "sign a new one for the static public key";
+    auto const ended = "every Noise handshake is refused";
+
+    // The watch waits for the middle of the window; nothing is said before.
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 1; }));
+    fixture.drain();
+    CHECK(log.count(warning) == 0);
+    fixture.clock->unix_now = now + 40;
+    fixture.clock->advance(40s);
+    REQUIRE(fixture.wait_until([&] { return log.count(warning) == 1; }));
+    CHECK(log.count(encode_base16(online.static_key.public_key())) >= 1);
+
+    // Handshakes complete until the end of the window.
+    fixture.clock->unix_now = now + 90;
+    auto served = fixture.connect(port);
+    (void)fixture.handshake(*served);
+    CHECK(log.count(ended) == 0);
+
+    fixture.clock->unix_now = now + 91;
+    fixture.clock->advance(51s);
+    REQUIRE(fixture.wait_until([&] { return log.count(ended) == 1; }));
+    // Refused from then on, and said once.
+    auto refused = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*refused, fixture.first_flight(initiator));
+    fixture.require_closed(*refused);
+    CHECK(log.count(ended) == 1);
+    CHECK(log.count("Refusing every Noise handshake") == 0);
+    CHECK(log.count(warning) == 1);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise stop joins partial encrypted headers and payloads", "[sv2 noise]") {
+    noise_listener_fixture fixture;
+    auto const port = fixture.start();
+    auto in_header = fixture.connect(port);
+    auto header_transport = fixture.handshake(*in_header);
+    auto const header_bytes = fixture.sealed(header_transport, setup());
+    fixture.write(*in_header, byte_span(header_bytes).first(3));
+
+    auto in_payload = fixture.connect(port);
+    auto payload_transport = fixture.handshake(*in_payload);
+    auto const payload_bytes = fixture.sealed(payload_transport, setup());
+    fixture.write(*in_payload,
+        byte_span(payload_bytes).first(noise_transport::encrypted_header_size + 1));
+
+    auto ready = fixture.connect(port);
+    auto ready_transport = fixture.handshake(*ready);
+    fixture.send(*ready, ready_transport, setup());
+    REQUIRE(fixture.receive<setup_connection_success>(*ready, ready_transport).used_version == 2);
+    fixture.stop();
+    fixture.require_closed(*in_header);
+    fixture.require_closed(*in_payload);
+    fixture.require_closed(*ready);
+}
+
+TEST_CASE("sv2 Noise preserves setup and frame refusal across reads", "[sv2 noise]") {
+    noise_listener_fixture fixture;
+    auto client = fixture.connect(fixture.start());
+    auto transport = fixture.handshake(*client);
+    SECTION("unsupported setup receives an encrypted error") {
+        auto message = setup();
+        message.protocol = setup_connection::protocol_mining;
+        fixture.send(*client, transport, message);
+        fixture.finish_writing(*client);
+        REQUIRE(fixture.receive<setup_connection_error>(*client, transport).error_code
+            == "unsupported-protocol");
+    }
+    SECTION("channel messages remain invalid") {
+        fixture.send(*client, transport, setup());
+        (void)fixture.receive<setup_connection_success>(*client, transport);
+        auto const bytes = transport.encrypt_frame(frame(coinbase_output_constraints{120, 3},
+            message_header::channel_msg_flag));
+        REQUIRE(bytes.has_value());
+        fixture.write(*client, byte_span(*bytes).first(21));
+        fixture.write(*client, byte_span(*bytes).subspan(21));
+        fixture.finish_writing(*client);
+    }
+    SECTION("an oversized authenticated header is refused before its payload") {
+        auto plain = to_data_chunk(message_header{0, 0,
+            template_provider_session::max_payload_size + 1});
+        plain.resize(message_header::size + template_provider_session::max_payload_size + 1);
+        auto const bytes = transport.encrypt_frame(plain);
+        REQUIRE(bytes.has_value());
+        fixture.write(*client, byte_span(*bytes).first(21));
+        fixture.write(*client, byte_span(*bytes).subspan(21, 1));
+        fixture.finish_writing(*client);
+    }
+    SECTION("an incomplete encrypted payload is refused at EOF") {
+        auto const bytes = fixture.sealed(transport, setup());
+        fixture.write(*client, byte_span(bytes).first(21));
+        fixture.write(*client, byte_span(bytes).subspan(21, bytes.size() - 22));
+        fixture.finish_writing(*client);
+    }
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+#endif
