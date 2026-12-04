@@ -324,6 +324,66 @@ create_tx_template(
 KD_API
 std::vector<double> make_change_ratios(size_t change_count);
 
+// ---------------------------------------------------------------------------
+// 6. create_token_tx_template — send fungible tokens of one category
+// ---------------------------------------------------------------------------
+//
+// Creates an unsigned transaction template that sends `token_amount` units
+// of the fungible token `token_category` to `destination_address`.
+// Selects the UTXOs with select_utxos_both and builds:
+//   - output 0: the destination, carrying the tokens and
+//     `destination_satoshis` of BCH (token_dust_limit at least; more to send
+//     BCH and tokens together in one output)
+//   - token change: the selected units of the category that are not sent
+//   - one output per NFT and per other category that a selected UTXO also
+//     carried: the NFT of a both_kinds UTXO of the category, and in mixed
+//     mode any token (the collateral of coin_selection_result)
+//   - BCH change, when it is not below bch_dust_limit
+//
+// Every change output goes to `change_address`. Token change and collateral
+// outputs carry token_dust_limit of BCH each, and the fee counts the size of
+// each token-carrying output, so both come out of the BCH change.
+//
+// Returns: (transaction, selected_utxo_indices, output_addresses, output_amounts),
+// as create_tx_template. The indices refer to `available_utxos`.
+//
+KD_API
+std::expected<tx_template_result, std::error_code>
+create_token_tx_template(
+    std::vector<chain::utxo> const& available_utxos,
+    hash_digest const& token_category,
+    uint64_t token_amount,
+    payment_address const& destination_address,
+    payment_address const& change_address,
+    uint64_t destination_satoshis = token_dust_limit,
+    coin_selection_strategy strategy = coin_selection_strategy::clean
+);
+
+// ---------------------------------------------------------------------------
+// 7. create_nft_tx_template — send one NFT
+// ---------------------------------------------------------------------------
+//
+// Creates an unsigned transaction template that sends the NFT held by the
+// UTXO at `nft_outpoint` to `destination_address`, with its capability and
+// commitment, and `destination_satoshis` of BCH. The fungible amount of a
+// both_kinds UTXO goes back to `change_address` in its own output. The NFT
+// UTXO pays what it can of the outputs and the fee; BCH-only UTXOs pay the
+// rest (clean selection), and BCH change goes to `change_address`.
+//
+// Returns: (transaction, selected_utxo_indices, output_addresses, output_amounts),
+// as create_tx_template. The indices refer to `available_utxos`; the NFT UTXO
+// is the first input.
+//
+KD_API
+std::expected<tx_template_result, std::error_code>
+create_nft_tx_template(
+    std::vector<chain::utxo> const& available_utxos,
+    chain::output_point const& nft_outpoint,
+    payment_address const& destination_address,
+    payment_address const& change_address,
+    uint64_t destination_satoshis = token_dust_limit
+);
+
 } // namespace kth::domain::wallet
 
 #endif // KTH_DOMAIN_WALLET_COIN_SELECTION_HPP
