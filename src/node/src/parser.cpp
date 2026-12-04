@@ -33,6 +33,9 @@
 
 #include <kth/node/full_node.hpp>
 #include <kth/node/settings.hpp>
+#if defined(KTH_WITH_SV2)
+#include <kth/node/sv2/noise_credentials.hpp>
+#endif
 
 namespace kth::node {
 
@@ -146,6 +149,13 @@ void add_command_options(CLI::App& app, configuration& cfg) {
 
     app.add_flag("--" KTH_SETTINGS_VARIABLE ",-s", cfg.settings,
         "Display all configuration settings.");
+
+#if defined(KTH_WITH_SV2)
+    app.add_option("--sv2-sign-certificate", cfg.sv2_sign_certificate,
+        "Sign a Noise certificate for this Template Provider static public key (64 hex digits, as "
+        "the node logs it) with the authority secret key in sv2.authority_key_file, write it to "
+        "sv2.certificate_file and exit. Run it where the authority key is kept.");
+#endif
 
     app.add_flag("--" KTH_VERSION_VARIABLE ",-v", cfg.version,
         "Display version information.");
@@ -362,11 +372,51 @@ void add_settings(CLI::App& app, configuration& cfg) {
 
     // [sv2]
     app.add_option("--sv2.enabled", cfg.sv2.enabled,
-        "Enable the plaintext Stratum V2 Template Provider. Needs a build with the option sv2.");
+        "Enable the Stratum V2 Template Provider, in plaintext unless sv2.noise. Needs a build with the option sv2.");
     app.add_option("--sv2.bind", cfg.sv2.bind,
         "Address the Template Provider binds to (default 127.0.0.1).");
     app.add_option("--sv2.port", cfg.sv2.port,
         "TCP port for the Template Provider (default 8442).");
+    // Known to every build: a build without the feature refuses it (see
+    // check_sv2) rather than ignore it in a configuration file.
+    app.add_option("--sv2.noise", cfg.sv2.noise,
+        "Require the Noise handshake and encrypted frames on every connection (default false). "
+        "Needs a build with the option sv2.");
+#if defined(KTH_WITH_SV2)
+    app.add_option("--sv2.static_key_file", cfg.sv2.static_key_file,
+        "The provider's 32-byte static secret key, owner-only (default sv2_static_key in the data "
+        "directory). Created when absent on a start with sv2.noise; with sv2.certificate_file, only "
+        "while there is no certificate that can be read. A relative path is taken from the data "
+        "directory.");
+    app.add_option("--sv2.authority_key_file", cfg.sv2.authority_key_file,
+        "The authority's 32-byte secret key, which signs the provider's certificates (default "
+        "sv2_authority_key in the data directory). Created when absent on a start with sv2.noise, "
+        "unless sv2.authority_public_key is set: then it must already hold that key. Not read with "
+        "sv2.certificate_file. A relative path is taken from the data directory.");
+    app.add_option("--sv2.certificate_file", cfg.sv2.certificate_file,
+        "A 74-byte certificate for the static key, signed offline with --sv2-sign-certificate; the "
+        "authority's secret key then stays off the node (default empty: the node signs its own). "
+        "Must be a regular file, not a symbolic link. A relative path is taken from the data "
+        "directory.");
+    app.add_option("--sv2.authority_public_key", cfg.sv2.authority_public_key,
+        "The authority public key (sv2-spec 4.7 encoding): required with sv2.certificate_file; "
+        "otherwise sv2.authority_key_file must already hold its secret key.");
+    app.add_option("--sv2.certificate_validity_seconds", cfg.sv2.certificate_validity_seconds,
+        "Lifetime of the certificates the node signs, and of those --sv2-sign-certificate signs "
+        "(default 2592000, 30 days); each also starts an hour before the clock. The node signs one "
+        "at start-up and another at the first handshake once less than half of this lifetime is "
+        "left.");
+    app.add_option("--sv2.template_refresh_seconds", cfg.sv2.template_refresh_seconds,
+        "Fewest seconds between looks for a higher-fee template on the same tip (default 10).");
+    app.add_option("--sv2.minimum_fee_gain_satoshis", cfg.sv2.minimum_fee_gain_satoshis,
+        "Coinbase value gain in satoshis that sends a new template on the same tip (default 1000).");
+    app.add_option("--sv2.mining.enabled", cfg.sv2.mining.enabled,
+        "Accept Mining Protocol clients on the Stratum V2 listener.");
+    app.add_option("--sv2.mining.address", cfg.sv2.mining.address,
+        "cashaddr that solo Mining Protocol coinbases pay (required when mining is enabled).");
+    app.add_option("--sv2.mining.open_channel_timeout_seconds", cfg.sv2.mining.open_channel_timeout_seconds,
+        "Deadline in seconds for a Mining Protocol connection to open its first channel (default 60).");
+#endif
 }
 
 // Read KTH_* env vars once and, for the subset of names that map to CLI11
@@ -419,12 +469,27 @@ bool check_compact_filters(configuration const& cfg, std::ostream& error) {
 }
 
 // A build without the feature has no Template Provider, so it does not start
-// as if it listened.
+// as if it listened, nor take sv2.noise as if it encrypted anything. With
+// the feature, the Noise settings that need no file are refused here, before
+// the node starts anything; the keys and the certificate are read before the
+// chain starts (full_node::start).
 bool check_sv2([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
 #if ! defined(KTH_WITH_SV2)
     if (cfg.sv2.enabled) {
         error << "Error: sv2.enabled needs a build with the option sv2." << std::endl;
         return false;
+    }
+    if (cfg.sv2.noise) {
+        error << "Error: sv2.noise needs a build with the option sv2." << std::endl;
+        return false;
+    }
+#else
+    if (cfg.sv2.enabled && cfg.sv2.noise) {
+        auto const checked = sv2::check_noise_settings(cfg.sv2);
+        if ( ! checked) {
+            error << "Error: " << checked.error() << "." << std::endl;
+            return false;
+        }
     }
 #endif
     return true;
@@ -534,6 +599,7 @@ bool parser::parse(int argc, char const* argv[], std::ostream& error) {
             merged.help = configured.help;
             merged.settings = configured.settings;
             merged.version = configured.version;
+            merged.sv2_sign_certificate = configured.sv2_sign_certificate;
 #if ! defined(KTH_DB_READONLY)
             merged.initchain = configured.initchain;
             merged.init_and_run = configured.init_and_run;

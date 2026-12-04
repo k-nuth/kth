@@ -17,6 +17,15 @@ TEST_CASE("sv2 settings default to disabled localhost listener", "[settings test
     REQUIRE_FALSE(configuration.enabled);
     REQUIRE(configuration.bind == "127.0.0.1");
     REQUIRE(configuration.port == 8442u);
+    REQUIRE(configuration.template_refresh_seconds == 10u);
+    REQUIRE(configuration.minimum_fee_gain_satoshis == 1000u);
+}
+
+TEST_CASE("sv2 mining defaults to disabled without a payout address", "[settings tests][sv2 mining]") {
+    node::sv2_settings const configuration;
+    CHECK_FALSE(configuration.mining.enabled);
+    CHECK(configuration.mining.address.empty());
+    CHECK(configuration.mining.open_channel_timeout_seconds == 60u);
 }
 
 TEST_CASE("settings construct default context expected", "[settings tests]") {

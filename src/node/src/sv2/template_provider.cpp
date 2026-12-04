@@ -12,10 +12,12 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <utility>
 
 #include <asio/as_tuple.hpp>
+#include <asio/async_result.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/deferred.hpp>
@@ -23,6 +25,7 @@
 #include <asio/experimental/channel.hpp>
 #include <asio/experimental/channel_select.hpp>
 #include <asio/ip/address.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
@@ -33,12 +36,16 @@
 
 #include <kth/blockchain/interface/block_chain.hpp>
 #include <kth/domain/chain/compact.hpp>
+#include <kth/domain/chain/output.hpp>
 #include <kth/domain/machine/operation.hpp>
+#include <kth/infrastructure/formats/base_16.hpp>
 #include <kth/infrastructure/machine/number.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/node/detail/scope_action.hpp>
 #include <kth/node/mining/block_submit.hpp>
+#include <kth/node/mining/work.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/mining_session.hpp>
 
 namespace kth::node::sv2 {
 
@@ -51,7 +58,7 @@ template <typename Message>
 data_chunk frame(Message const& message) {
     auto const payload = to_data_chunk(message);
     auto bytes = to_data_chunk(message_header{0, Message::message_type,
-        static_cast<uint32_t>(payload.size())});
+        uint32_t(payload.size())});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
 }
@@ -69,6 +76,17 @@ std::optional<Message> parse(byte_span payload) {
 
 hash_digest merkle_parent(hash_digest const& left, hash_digest const& right) {
     return bitcoin_hash(build_chunk({left, right}));
+}
+
+bool mining_setup(message_header const& header, byte_span payload) {
+    if (header.extension_type != 0 || header.msg_type != setup_connection::message_type
+        || header.msg_length != payload.size()) {
+        return false;
+    }
+    byte_reader source(payload);
+    auto const message = setup_connection::from_data(source);
+    return message && source.is_exhausted()
+        && message->protocol == setup_connection::protocol_mining;
 }
 
 std::vector<hash_digest> coinbase_merkle_path(std::vector<transaction_const_ptr> const& txs) {
@@ -94,6 +112,25 @@ auto find_entry(Entries& entries, uint64_t id) {
     auto const it = std::find_if(entries.begin(), entries.end(),
         [id](auto const& item) { return item.id == id; });
     return it == entries.end() ? nullptr : &*it;
+}
+
+// Each frame of a response is sealed on its own (sv2-spec 4.5.3): one
+// response may hold NewTemplate and SetNewPrevHash together.
+std::expected<data_chunk, noise_error> seal(noise_transport& transport, byte_span frames) {
+    data_chunk sealed;
+    while ( ! frames.empty()) {
+        auto const header = from_data_chunk<message_header>(
+            frames.first(std::min(frames.size(), message_header::size)));
+        if ( ! header || frames.size() - message_header::size < header->msg_length) {
+            return std::unexpected(noise_error::malformed_frame);
+        }
+        auto const size = message_header::size + header->msg_length;
+        auto bytes = transport.encrypt_frame(frames.first(size));
+        if ( ! bytes) return std::unexpected(bytes.error());
+        sealed.insert(sealed.end(), bytes->begin(), bytes->end());
+        frames = frames.subspan(size);
+    }
+    return sealed;
 }
 
 } // namespace
@@ -136,13 +173,33 @@ bool template_provider_session::stale(uint64_t id) const {
 
 template_provider_session::result
 template_provider_session::set_template(blockchain::mining_template value) {
+    return publish(std::move(value), true);
+}
+
+template_provider_session::result
+template_provider_session::refresh_template(blockchain::mining_template value) {
+    // The client completes a non-future template's header from the latest
+    // SetNewPrevHash. Where nBits depend on the block time, as under a test
+    // network's minimum-difficulty rule, a later template can need other ones.
+    bool const described = activation_ && activation_->prev_hash == value.previous_block_hash
+        && activation_->n_bits == value.bits;
+    return publish(std::move(value), ! described);
+}
+
+std::optional<uint64_t> template_provider_session::coinbase_value() const {
+    if (state_ != state::ready || ! work_current_ || templates_.empty()) return std::nullopt;
+    return templates_.back().value.coinbase_value;
+}
+
+template_provider_session::result
+template_provider_session::publish(blockchain::mining_template value, bool activate) {
     if (state_ != state::ready || ! constraints_) return close();
 
     auto const size_reserve = coinbase_fixed_reserve
         + uint64_t{constraints_->coinbase_output_max_additional_size};
     auto const target = domain::chain::compact::from_compact(value.bits);
     auto const height = infrastructure::machine::number::from_int(
-        static_cast<int64_t>(value.height));
+        int64_t(value.height));
     if (size_reserve > value.size_limit
         || constraints_->coinbase_output_max_additional_sigops > value.sigchecks_limit
         || ! target || ! height) {
@@ -152,7 +209,7 @@ template_provider_session::set_template(blockchain::mining_template value) {
 
     new_template message;
     message.template_id = next_id_;
-    message.future_template = true;
+    message.future_template = activate;
     message.version = value.version;
     message.coinbase_tx_version = 1;
     message.coinbase_prefix = domain::machine::operation(height->data()).to_data();
@@ -180,13 +237,17 @@ template_provider_session::set_template(blockchain::mining_template value) {
     hash_digest target_bytes{};
     auto big = target->big();
     for (auto& byte : target_bytes) {
-        byte = static_cast<uint8_t>(big & 0xffu);
+        byte = uint8_t(big & 0xffu);
         big >>= 8;
     }
     auto bytes = frame(message);
-    auto const activation = frame(set_new_prev_hash{message.template_id,
-        value.previous_block_hash, value.current_time, value.bits, target_bytes});
-    bytes.insert(bytes.end(), activation.begin(), activation.end());
+    if (activate) {
+        set_new_prev_hash activation{message.template_id, value.previous_block_hash,
+            value.current_time, value.bits, target_bytes};
+        auto const framed = frame(activation);
+        bytes.insert(bytes.end(), framed.begin(), framed.end());
+        activation_ = std::move(activation);
+    }
 
     set_tip(value.previous_block_hash, value.height == 0 ? 0 : size_t(value.height) - 1);
     templates_.push_back({next_id_++, std::move(value), std::move(message.merkle_path), too_large, false});
@@ -331,32 +392,119 @@ template_provider_session::result template_provider_session::process(
     }
 }
 
+::asio::awaitable<void> steady_wait(std::chrono::steady_clock::duration duration) {
+    ::asio::steady_timer timer(co_await ::asio::this_coro::executor, duration);
+    (void)co_await timer.async_wait(::asio::as_tuple(::asio::use_awaitable));
+}
+
 template_provider::template_provider(sv2_settings const& settings,
     ::asio::any_io_executor executor, blockchain::block_chain& chain,
-    mining::doorbell& work_changes)
+    mining::doorbell& work_changes, std::optional<noise_credentials> credentials,
+    template_provider_clock clock, ::asio::any_io_executor handshakes,
+    domain::config::network network)
     : settings_(settings)
+    , network_(network)
     , chain_(chain)
+    , clock_(std::move(clock))
+    , handshakes_(handshakes ? std::move(handshakes) : executor)
     , owner_(::asio::make_strand(executor))
     , stop_requests_(owner_, 1)
     , listening_(owner_, 1)
     , work_changes_(work_changes)
+    , credentials_(std::move(credentials))
 {}
+
+::asio::awaitable<std::expected<noise_keys, std::string>> template_provider::noise_handshake(
+    ::asio::ip::tcp::socket& socket) {
+    byte_array<noise_initiator::flight_size> first{};
+    auto [read_error, count] = co_await ::asio::async_read(socket, ::asio::buffer(first),
+        ::asio::as_tuple(::asio::use_awaitable));
+    if (read_error) {
+        co_return std::unexpected("its first flight did not arrive: " + read_error.message());
+    }
+    auto const now = clock_.now();
+    if ( ! now) co_return std::unexpected(std::string(to_string(now.error())));
+    auto const certificate = credentials_->certificate_at(*now);
+    if ( ! certificate) {
+        // Only a certificate signed offline is refused here, and every later
+        // handshake for the same reason until it is renewed: said once.
+        if ( ! certificate_refusal_logged_) {
+            certificate_refusal_logged_ = true;
+            spdlog::error("[sv2] Refusing every Noise handshake: the certificate in {} is {}; "
+                "sign a new one and restart", settings_.certificate_file,
+                to_string(certificate.error()));
+        }
+        co_return std::unexpected("the certificate of this provider is "
+            + std::string(to_string(certificate.error())));
+    }
+
+    // A new ephemeral key and two ECDH for every handshake. They are posted to
+    // handshakes_, and the flight they make is posted back to owner_: owner_,
+    // which serves every connection, is free while they run. (co_spawn on the
+    // pool would run them inline here: it dispatches, and owner_ is already
+    // on a thread of that pool.) This frame waits for the answer, so `first`
+    // outlives them, and the static key does not change once loaded.
+    using computed = std::expected<noise_response, noise_error>;
+    auto const& static_key = credentials_->static_key;
+    auto response = co_await ::asio::async_initiate<decltype(::asio::use_awaitable),
+        void(std::exception_ptr, computed)>(
+        [this, &static_key, &first, shown = *certificate](auto handler) {
+            ::asio::post(handshakes_, [this, &static_key, &first, shown,
+                    handler = std::move(handler)]() mutable {
+                std::exception_ptr thrown;
+                // Not read when something is thrown: the handshake rethrows.
+                computed answer = std::unexpected(noise_error::closed);
+                try {
+                    noise_responder responder(noise_keypair::generate(), static_key, shown);
+                    answer = responder.respond(first);
+                } catch (...) {
+                    // Delivered, not left to end the pool's thread: the
+                    // handshake rethrows it on owner_.
+                    thrown = std::current_exception();
+                }
+                ::asio::post(owner_, [handler = std::move(handler), thrown,
+                        answer = std::move(answer)]() mutable {
+                    std::move(handler)(thrown, std::move(answer));
+                });
+            });
+        }, ::asio::use_awaitable);
+    if ( ! response) co_return std::unexpected(std::string(to_string(response.error())));
+
+    auto [write_error, written] = co_await ::asio::async_write(socket,
+        ::asio::buffer(response->flight), ::asio::as_tuple(::asio::use_awaitable));
+    if (write_error) {
+        co_return std::unexpected("its answer could not be sent: " + write_error.message());
+    }
+    co_return response->keys;
+}
 
 ::asio::awaitable<void> template_provider::serve_connection(::asio::ip::tcp::socket& socket,
     mining::doorbell& closed) {
     using namespace ::asio::experimental::awaitable_operators;
 
+    // Taken before the first await so two connections cannot share a salt.
+    auto const connection_salt = next_salt_++;
     template_provider_session session;
+    // Set by dispatch when the first frame is a Mining Protocol
+    // SetupConnection and mining is on; the connection then never uses
+    // `session`. Only dispatch changes either.
+    std::optional<mining_session> miner;
+    bool decided = false;
+    // With Noise, set by read_frames once the handshake completes and before
+    // it queues a frame. dispatch writes only in answer to a frame, so it
+    // never writes before the handshake is done.
+    std::optional<noise_transport> transport;
 
-    enum class event_kind { frame, tip, end };
+    enum class event_kind { frame, tip, refresh, end };
     struct event {
         event_kind kind = event_kind::end;
         message_header header;
         data_chunk payload;
     };
     // Only dispatch touches session state or writes to the socket. Producers
-    // queue complete frames and tip wake-ups, so a tip cannot cancel a partial
-    // read or interleave its messages with a transaction-data response.
+    // queue complete frames and tip and fee refresh wake-ups, so a tip cannot
+    // cancel a partial read or interleave its messages with a transaction-data
+    // response.
     ::asio::experimental::channel<void(std::error_code, event)> inbox(owner_, 8);
     // Closing a channel does not wake an operation already waiting on it in
     // the pinned Asio; cancelling first does.
@@ -371,25 +519,106 @@ template_provider::template_provider(sv2_settings const& settings,
 
     // Rung by dispatch once the client has sent its coinbase constraints:
     // from then on it is a client waiting for work, for as long as it likes.
+    // A Mining client is set up once its SetupConnection succeeded.
     mining::doorbell set_up{1};
+    // Rung by dispatch once a Mining client has opened its first channel.
+    mining::doorbell channel_opened{1};
     auto await_setup = [&]() -> ::asio::awaitable<void> {
         using namespace ::asio::experimental;
         auto const executor = co_await ::asio::this_coro::executor;
-        auto completion = co_await make_select(
-            receive(closed),
-            receive(set_up),
-            after(std::chrono::steady_clock::now() + setup_timeout)
-        ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-        auto const& [ec, selected] = completion;
-        if (selected.index == 2) {
+        auto setup_ends = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(
+                receive(closed),
+                receive(set_up)
+            ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        // The deadline is the provider's clock, so that a test says when it
+        // has passed. Whichever ends first cancels the other.
+        auto const ended = co_await (setup_ends() || clock_.wait(setup_timeout));
+        if (ended.index() == 1) {
             spdlog::debug("[sv2] Closing a connection that did not complete its setup in time");
+            end_inputs();
+            co_return;
+        }
+        // Until its first channel, a Mining connection only holds one of the
+        // listener's slots (sv2-spec 5.3.2). Template Distribution has no
+        // channels. Only that first wait is limited: a connection whose
+        // channels all close later stays open.
+        if ( ! miner || ! miner->awaiting_channel()) co_return;
+        auto channel_ends = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(
+                receive(closed),
+                receive(channel_opened)
+            ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        auto const opened = co_await (channel_ends()
+            || clock_.wait(std::chrono::seconds(settings_.mining.open_channel_timeout_seconds)));
+        if (opened.index() == 1) {
+            spdlog::info("[sv2] Closing a Mining connection that opened no channel within {} seconds",
+                settings_.mining.open_channel_timeout_seconds);
             end_inputs();
         }
     };
 
+    // A fee refresh (sv2-spec 7) looks for a better template only once the
+    // mempool has changed since this connection's latest fetch, and no sooner
+    // than sv2.template_refresh_seconds after it. Every fetch counts, whether
+    // for a tip, new constraints, a channel or a refresh.
+    auto const refresh_interval = std::chrono::seconds(settings_.template_refresh_seconds);
+    std::optional<uint64_t> looked_generation;
+    std::optional<std::chrono::steady_clock::time_point> next_look;
+    bool refresh_queued = false;
+
     auto read_frames = [&]() -> ::asio::awaitable<void> {
         std::array<uint8_t, message_header::size> header_bytes{};
-        for (;;) {
+        std::array<uint8_t, 8192> encrypted{};
+        // Within the setup timeout, like the rest of the setup: a client that
+        // never completes the handshake is closed by await_setup.
+        if (credentials_) {
+            auto keys = co_await noise_handshake(socket);
+            if (keys) {
+                transport.emplace(*keys, false, template_provider_session::max_payload_size);
+            } else {
+                spdlog::debug("[sv2] Closing a connection whose Noise handshake failed: {}",
+                    keys.error());
+            }
+        }
+        // After a failed handshake nothing is read: the end is its only input.
+        while ( ! credentials_ || transport) {
+            if (transport) {
+                auto [read_error, size] = co_await socket.async_read_some(
+                    ::asio::buffer(encrypted), ::asio::as_tuple(::asio::use_awaitable));
+                if (read_error) break;
+                auto received = transport->feed(byte_span(encrypted).first(size));
+                // The frames that authenticated go to dispatch before a
+                // failure after them is acted on. One whose header does not
+                // parse closes the connection, as in plaintext: what follows
+                // it is not read.
+                bool unparsed = false;
+                for (auto& bytes : received.frames) {
+                    auto const header = from_data_chunk<message_header>(
+                        byte_span(bytes).first(message_header::size));
+                    if ( ! header) {
+                        unparsed = true;
+                        break;
+                    }
+                    data_chunk payload(bytes.begin() + message_header::size, bytes.end());
+                    auto [error] = co_await inbox.async_send(std::error_code{},
+                        event{event_kind::frame, *header, std::move(payload)},
+                        ::asio::as_tuple(::asio::use_awaitable));
+                    if (error) co_return;
+                }
+                if (unparsed) {
+                    spdlog::debug("[sv2] Closing a Noise connection: a frame header that does not parse");
+                    break;
+                }
+                if ( ! received.status) {
+                    spdlog::debug("[sv2] Closing a Noise connection: {}",
+                        to_string(received.status.error()));
+                    break;
+                }
+                continue;
+            }
             auto [header_error, header_size] = co_await ::asio::async_read(socket,
                 ::asio::buffer(header_bytes), ::asio::as_tuple(::asio::use_awaitable));
             if (header_error) break;
@@ -422,9 +651,12 @@ template_provider::template_provider(sv2_settings const& settings,
             // finds it.
             auto const watched = work_.watch();
             auto const view = chain_.chain_view();
-            if ( ! view || ! session.has_work_for(view->tip_hash)) {
+            auto const current = view && (miner ? miner->has_work_for(view->tip_hash)
+                : session.has_work_for(view->tip_hash));
+            if ( ! current) {
                 // The mining work changes with the mempool too; only another
-                // tip, or a tip this client has no template for, is passed on.
+                // tip, or a tip this client has no template for, is passed on
+                // here, and a mempool change by pace_refreshes below.
                 // Read from the session, which dispatch alone changes: a tip
                 // the chain left and came back to is one it has no work for.
                 auto [send_error] = co_await inbox.async_send(std::error_code{},
@@ -439,12 +671,83 @@ template_provider::template_provider(sv2_settings const& settings,
             if (selected.index == 0) co_return;
         }
     };
-    auto next_template = [&]() -> ::asio::awaitable<template_provider_session::result> {
+    // Wakes dispatch once a look for higher fees is due. A ring only says
+    // that the work moved. Dispatch reads the pool's own generation, so a
+    // wake-up dropped for a full inbox loses nothing. However busy the pool,
+    // this connection wakes for a refresh once per interval. The interval is
+    // waited for on the provider's clock, so that a test says when it passed.
+    auto pace_refreshes = [&]() -> ::asio::awaitable<void> {
+        using namespace ::asio::experimental;
+        auto const executor = co_await ::asio::this_coro::executor;
+        // In this order: a connection that is gone ends the wait even when
+        // the work changed too.
+        channel_select_options options;
+        options.biased = true;
+        auto ends = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(
+                receive(closed)
+            ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        for (;;) {
+            // Taken before the pool is read, so a change after that read
+            // finds it.
+            auto const watched = work_.watch();
+            // Nothing is looked for before the first fetch, which counts every
+            // transaction admitted before it.
+            if (looked_generation && next_look
+                    && chain_.mempool_ref().generation() != *looked_generation) {
+                auto const now = clock_.steady_now();
+                if (now < *next_look) {
+                    // A fetch meanwhile moves the look on: the pool and the
+                    // time are read again once this wait ends.
+                    auto const waited = co_await (ends() || clock_.wait(*next_look - now));
+                    if (waited.index() == 0) co_return;
+                    continue;
+                }
+                if ( ! refresh_queued) {
+                    refresh_queued = inbox.try_send(std::error_code{},
+                        event{event_kind::refresh, {}, {}});
+                }
+            }
+            auto completion = co_await make_select(
+                receive(closed),
+                receive(*watched)
+            ).async_wait(executor, options, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+            auto const& [ec, selected] = completion;
+            if (selected.index == 0) co_return;
+        }
+    };
+    // The coinbase room this connection's templates leave: the client's
+    // constraints, or the payout output of a Mining connection.
+    auto const reserve = [&] {
+        if (miner) {
+            // Outputs are outside the fixed coinbase reserve. One payout output is
+            // what this connection will actually place in the coinbase.
+            domain::chain::output const payout_output(0, *payout_, std::nullopt);
+            return blockchain::coinbase_reserve{template_provider_session::coinbase_fixed_reserve
+                + uint64_t{payout_output.serialized_size(true)}, 0};
+        }
         auto const& constraints = *session.constraints();
-        auto value = co_await chain_.fetch_mining_template(blockchain::coinbase_reserve{
-            template_provider_session::coinbase_fixed_reserve
+        return blockchain::coinbase_reserve{template_provider_session::coinbase_fixed_reserve
                 + uint64_t{constraints.coinbase_output_max_additional_size},
-            constraints.coinbase_output_max_additional_sigops});
+            constraints.coinbase_output_max_additional_sigops};
+    };
+    auto fetch_template = [&]() -> awaitable_expected<blockchain::mining_template> {
+        // Read before the fetch: a transaction admitted during it may be
+        // missing from the template, and must still count as a change.
+        looked_generation = chain_.mempool_ref().generation();
+        next_look = clock_.steady_now() + refresh_interval;
+        co_return co_await chain_.fetch_mining_template(reserve());
+    };
+    auto const mined = [](mining_session::result produced) {
+        template_provider_session::result out;
+        out.response = std::move(produced.response);
+        out.close = produced.close;
+        out.solution = std::move(produced.solution);
+        return out;
+    };
+    auto next_template = [&]() -> ::asio::awaitable<template_provider_session::result> {
+        auto value = co_await fetch_template();
         if ( ! value) {
             // A node that has a new header but not yet its block, or is in a
             // chain transition, has no template for a moment; the tip wake-up
@@ -456,48 +759,139 @@ template_provider::template_provider(sv2_settings const& settings,
         }
         co_return session.set_template(std::move(*value));
     };
+    auto refresh_mining = [&]() -> ::asio::awaitable<template_provider_session::result> {
+        auto value = co_await fetch_template();
+        if ( ! value) {
+            spdlog::info("[sv2] No template yet ({}); waiting for the next tip",
+                value.error().message());
+            co_return template_provider_session::result{};
+        }
+        co_return mined(miner->apply(std::move(*value)));
+    };
+    // The current template's coinbase value, once a look for a better one is due.
+    auto const refresh_due = [&]() -> std::optional<uint64_t> {
+        if ( ! looked_generation || ! next_look
+            || chain_.mempool_ref().generation() == *looked_generation
+            || clock_.steady_now() < *next_look) {
+            return std::nullopt;
+        }
+        return miner ? miner->coinbase_value() : session.coinbase_value();
+    };
+    // A template on the tip being mined that pays at least
+    // sv2.minimum_fee_gain_satoshis more, through the same session paths as any
+    // other, so constraints and channel rules apply. A tip that moved meanwhile
+    // has its own wake-up, which sends its template at once; nothing more is
+    // sent for the tip it replaced.
+    auto refresh_fees = [&](hash_digest const& tip, uint64_t current)
+        -> ::asio::awaitable<template_provider_session::result> {
+        auto value = co_await fetch_template();
+        auto const view = chain_.chain_view();
+        if ( ! value || ! view || view->tip_hash != tip || value->previous_block_hash != tip
+            || value->coinbase_value < current
+            || value->coinbase_value - current < settings_.minimum_fee_gain_satoshis) {
+            co_return template_provider_session::result{};
+        }
+        if (miner) co_return mined(miner->apply(std::move(*value)));
+        co_return session.refresh_template(std::move(*value));
+    };
+    // Submit a found block, then write the response. False once the connection
+    // is to end.
+    auto deliver = [&](template_provider_session::result& result) -> ::asio::awaitable<bool> {
+        if (result.solution) {
+            // A miner that stops reading must not delay connecting a block
+            // while its share acknowledgement waits for socket space. A
+            // local block, admitted through the sync pipeline as a
+            // submitblock is: the answer comes once it is refused or
+            // connected.
+            auto const submitted = co_await chain_.submit_block(result.solution);
+            spdlog::info("[sv2] Submitted block {}: {}{}", encode_hash(result.solution->hash()),
+                submitted.error ? submitted.error.message() : "accepted",
+                submitted.duplicate ? " (a duplicate)" : "");
+        }
+        if ( ! result.response.empty()) {
+            if (transport) {
+                auto sealed = seal(*transport, result.response);
+                if ( ! sealed) {
+                    spdlog::debug("[sv2] Closing a Noise connection: {}",
+                        to_string(sealed.error()));
+                    co_return false;
+                }
+                result.response = std::move(*sealed);
+            }
+            auto [write_error, written] = co_await ::asio::async_write(socket,
+                ::asio::buffer(result.response), ::asio::as_tuple(::asio::use_awaitable));
+            if (write_error) co_return false;
+        }
+        co_return ! result.close;
+    };
     auto dispatch = [&]() -> ::asio::awaitable<void> {
-        // Close both producers even when parsing, allocation or a chain call
+        // Close every producer even when parsing, allocation or a chain call
         // throws. The group below joins them before any captured locals go.
         detail::scope_action finish(end_inputs, true);
         for (;;) {
             auto [error, input] = co_await inbox.async_receive(
                 ::asio::as_tuple(::asio::use_awaitable));
             if (error || input.kind == event_kind::end) co_return;
+            if (input.kind == event_kind::refresh) refresh_queued = false;
             auto const view = chain_.chain_view();
-            if (view) session.set_tip(view->tip_hash, view->connected_tip_height);
+            if (view) {
+                if (miner) miner->note_tip(view->tip_hash);
+                else session.set_tip(view->tip_hash, view->connected_tip_height);
+            }
 
             template_provider_session::result result;
             if (input.kind == event_kind::tip) {
-                if ( ! session.constraints() || (view && session.has_work_for(view->tip_hash))) continue;
-                result = co_await next_template();
-            } else {
-                result = session.process(input.header, input.payload);
-                // Before anything is awaited for this client: the time a
-                // template or its write takes is not the client's.
-                if (session.constraints()) (void)set_up.try_send(std::monostate{});
-                // The session counts the tip as one this client has no work
-                // for until work for the new constraints is sent.
-                if (result.constraints_changed) result = co_await next_template();
+                if (miner) {
+                    if (miner->needs_template()) result = co_await refresh_mining();
+                } else if (session.constraints() && ! (view && session.has_work_for(view->tip_hash))) {
+                    result = co_await next_template();
+                }
+            } else if (input.kind == event_kind::frame) {
+                if ( ! decided && payout_ && mining_setup(input.header, input.payload)) {
+                    miner.emplace(connection_salt, *payout_);
+                }
+                decided = true;
+                if (miner) {
+                    auto produced = miner->process(input.header, input.payload);
+                    // Before anything is awaited for this client, as below.
+                    // The answer to its setup starts the wait for a first
+                    // channel.
+                    if (miner->ready()) {
+                        (void)set_up.try_send(std::monostate{});
+                        if ( ! miner->awaiting_channel()) {
+                            (void)channel_opened.try_send(std::monostate{});
+                        }
+                    }
+                    result.response = std::move(produced.response);
+                    result.close = produced.close;
+                    result.solution = produced.solution;
+                    if (produced.wants_template) {
+                        auto const jobs = co_await refresh_mining();
+                        result.response.insert(result.response.end(),
+                            jobs.response.begin(), jobs.response.end());
+                        result.close = result.close || jobs.close;
+                        if (jobs.solution) result.solution = jobs.solution;
+                    }
+                } else {
+                    result = session.process(input.header, input.payload);
+                    // Before anything is awaited for this client: the time a
+                    // template or its write takes is not the client's.
+                    if (session.constraints()) (void)set_up.try_send(std::monostate{});
+                    // The session counts the tip as one this client has no work
+                    // for until work for the new constraints is sent.
+                    if (result.constraints_changed) result = co_await next_template();
+                }
             }
-            if ( ! result.response.empty()) {
-                auto [write_error, written] = co_await ::asio::async_write(socket,
-                    ::asio::buffer(result.response), ::asio::as_tuple(::asio::use_awaitable));
-                if (write_error) co_return;
-            }
-            if (result.close) co_return;
-            if (result.solution) {
-                // A local block, admitted through the sync pipeline as a
-                // submitblock is: the answer comes once it is refused or
-                // connected.
-                auto const submitted = co_await chain_.submit_block(result.solution);
-                spdlog::info("[sv2] Submitted block {}: {}{}", encode_hash(result.solution->hash()),
-                    submitted.error ? submitted.error.message() : "accepted",
-                    submitted.duplicate ? " (a duplicate)" : "");
+            if ( ! co_await deliver(result)) co_return;
+            // After every event, not only a refresh wake-up: one may have been
+            // dropped, and the pool itself says whether a look is due.
+            if (auto const current = refresh_due(); view && current) {
+                auto better = co_await refresh_fees(view->tip_hash, *current);
+                if ( ! co_await deliver(better)) co_return;
             }
         }
     };
-    co_await (read_frames() && receive_tips() && dispatch() && await_setup());
+    co_await (read_frames() && receive_tips() && pace_refreshes() && dispatch() && await_setup());
 }
 
 void template_provider::stop() {
@@ -529,6 +923,25 @@ void template_provider::stop() {
         co_return;
     }
 
+    // Zero would look again on every pool change, or send templates that gain nothing.
+    if (settings_.template_refresh_seconds == 0 || settings_.minimum_fee_gain_satoshis == 0) {
+        spdlog::error("[sv2] sv2.template_refresh_seconds and sv2.minimum_fee_gain_satoshis "
+            "must be positive");
+        (void)listening_.try_send(std::make_error_code(std::errc::invalid_argument), uint16_t{});
+        co_return;
+    }
+
+    if (settings_.mining.enabled) {
+        std::string error;
+        auto const payout = mining::payout_from_address(settings_.mining.address, network_, error);
+        if ( ! payout) {
+            spdlog::error("[sv2] {}", error);
+            (void)listening_.try_send(std::make_error_code(std::errc::invalid_argument), uint16_t{});
+            co_return;
+        }
+        payout_ = payout->script;
+    }
+
     tcp::endpoint const endpoint(address, settings_.port);
     tcp::acceptor acceptor(owner_);
     acceptor.open(endpoint.protocol(), ec);
@@ -558,8 +971,21 @@ void template_provider::stop() {
         co_return;
     }
     (void)listening_.try_send(std::error_code{}, bound.port());
-    spdlog::info("[sv2] Template Provider listening on {}:{} (plaintext)", settings_.bind,
-        bound.port());
+    spdlog::info("[sv2] {} listening on {}:{} ({})",
+        settings_.mining.enabled ? "Template Provider and Mining Protocol" : "Template Provider",
+        settings_.bind, bound.port(), credentials_ ? "Noise" : "plaintext");
+    if (credentials_) {
+        // What pool and Job Declarator configurations take (sv2-spec 4.7).
+        spdlog::info("[sv2] Noise authority public key: {}",
+            noise_authority_key(credentials_->authority_public_key));
+        // An offline authority signs for this key; the operator renews the
+        // certificate before it ends.
+        if ( ! credentials_->authority) {
+            spdlog::info("[sv2] Noise static public key {}, with a certificate valid until {}",
+                encode_base16(credentials_->static_key.public_key()),
+                credentials_->certificate.not_valid_after);
+        }
+    }
 
     // All mutable listener/connection state has one owner. At most 64 children
     // are admitted, and every completion is consumed before this scope exits.
@@ -574,6 +1000,8 @@ void template_provider::stop() {
     boost::unordered_flat_set<std::shared_ptr<connection>> connections;
     // Closed to end the task that rings work_.
     mining::doorbell work_watch_ends{1};
+    // Closed to end the task that watches an offline certificate.
+    mining::doorbell certificate_watch_ends{1};
     size_t pending = 0;
     bool stopping = false;
     ::asio::steady_timer accept_retry(owner_);
@@ -581,6 +1009,7 @@ void template_provider::stop() {
     auto close_owned = [&] {
         stopping = true;
         work_watch_ends.close();
+        certificate_watch_ends.close();
         std::error_code ignored;
         acceptor.close(ignored);
         try {
@@ -662,10 +1091,55 @@ void template_provider::stop() {
         spdlog::info("[sv2] Stop received; closing listener and {} connections", connections.size());
         close_owned();
     };
+    // An offline certificate is renewed by its operator, who has to sign a
+    // new one and restart: warned once less than half of its window is left,
+    // and told when it has ended. Online, the node signs its own. Each moment
+    // is waited for on the provider's clock, then the time is read again.
+    auto watch_certificate = [&]() -> ::asio::awaitable<void> {
+        using namespace ::asio::experimental;
+        if ( ! credentials_ || credentials_->authority) co_return;
+        auto const certificate = credentials_->certificate;
+        auto const static_key = encode_base16(credentials_->static_key.public_key());
+        auto const half = certificate.valid_from + (certificate.not_valid_after - certificate.valid_from) / 2;
+        auto const executor = co_await ::asio::this_coro::executor;
+        auto stopped = [&]() -> ::asio::awaitable<void> {
+            (void)co_await make_select(receive(certificate_watch_ends))
+                .async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        };
+        // False once the listener stops, or when the clock cannot be read.
+        auto reached = [&](uint64_t moment) -> ::asio::awaitable<bool> {
+            for (;;) {
+                auto const now = clock_.now();
+                if ( ! now) {
+                    spdlog::error("[sv2] Cannot watch the Noise certificate in {}: {}",
+                        settings_.certificate_file, to_string(now.error()));
+                    co_return false;
+                }
+                if (*now >= moment) co_return true;
+                auto const waited = co_await (stopped()
+                    || clock_.wait(std::chrono::seconds(moment - *now)));
+                if (waited.index() == 0) co_return false;
+            }
+        };
+        if ( ! co_await reached(half)) co_return;
+        if (auto const now = clock_.now(); now && *now <= certificate.not_valid_after) {
+            spdlog::warn("[sv2] The Noise certificate in {} ends at {}, in {} seconds; sign a new "
+                "one for the static public key {} and restart before then", settings_.certificate_file,
+                certificate.not_valid_after, certificate.not_valid_after - *now, static_key);
+        }
+        if ( ! co_await reached(uint64_t{certificate.not_valid_after} + 1)) co_return;
+        if ( ! certificate_refusal_logged_) {
+            certificate_refusal_logged_ = true;
+            spdlog::error("[sv2] The Noise certificate in {} ended at {}: every Noise handshake is "
+                "refused until a new one, signed for the static public key {}, is in place and the "
+                "node restarted", settings_.certificate_file, certificate.not_valid_after, static_key);
+        }
+    };
     // Turns each ring of the node's work changes into a wake for every
     // connection; each reads the chain again.
     co_await (accept_connections() && receive_stop()
-        && mining::ring_on_work_changes(work_changes_, work_, work_watch_ends));
+        && mining::ring_on_work_changes(work_changes_, work_, work_watch_ends)
+        && watch_certificate());
     spdlog::info("[sv2] Listener stopped; all connections joined");
     if (failure) std::rethrow_exception(failure);
 }
