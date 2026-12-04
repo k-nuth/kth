@@ -5,6 +5,8 @@
 #ifndef KTH_NODE_SV2_JD_DECLARATION_HPP
 #define KTH_NODE_SV2_JD_DECLARATION_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -106,7 +108,8 @@ private:
     open_extended_mining_channel_success channel_;
     std::optional<mining::declared_work> work_;
     data_chunk token_;
-    data_chunk script_prefix_;
+    // The coinbase_script_head of the payout request in flight.
+    data_chunk script_head_;
     std::vector<data_chunk> transactions_;
 };
 

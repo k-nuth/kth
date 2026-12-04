@@ -5,9 +5,15 @@
 #ifndef KTH_INFRASTRUCTURE_MATH_CHACHA20_POLY1305_HPP
 #define KTH_INFRASTRUCTURE_MATH_CHACHA20_POLY1305_HPP
 
+// A part of Stratum V2, an optional feature: without it this header cannot be
+// included (docs/optional-features.md).
+#if ! defined(KTH_WITH_SV2)
+#error "Stratum V2 is an optional feature: build with the Conan option sv2=True."
+#endif
+
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <expected>
 
 #include <kth/infrastructure/define.hpp>
 #include <kth/infrastructure/utility/data.hpp>
@@ -44,12 +50,18 @@ KI_API poly1305_tag poly1305(poly1305_key const& key, byte_span message);
 KI_API data_chunk chacha20_poly1305_encrypt(chacha20_key const& key, chacha20_nonce const& nonce,
     byte_span aad, byte_span plaintext);
 
-/// The plaintext, or nullopt when the tag does not authenticate `aad` and the
-/// ciphertext (or the input is shorter than a tag). The tag is checked in
-/// constant time before anything is decrypted.
+/// Why chacha20_poly1305_decrypt refused its input.
+enum class chacha20_poly1305_error {
+    truncated,          // shorter than a tag
+    authentication,     // a tag that does not authenticate the AAD and the ciphertext
+};
+
+/// The plaintext, or why it was refused. The tag is checked in constant time
+/// before anything is decrypted.
 [[nodiscard]]
-KI_API std::optional<data_chunk> chacha20_poly1305_decrypt(chacha20_key const& key,
-    chacha20_nonce const& nonce, byte_span aad, byte_span ciphertext_and_tag);
+KI_API std::expected<data_chunk, chacha20_poly1305_error> chacha20_poly1305_decrypt(
+    chacha20_key const& key, chacha20_nonce const& nonce, byte_span aad,
+    byte_span ciphertext_and_tag);
 
 } // namespace kth
 

@@ -4,13 +4,17 @@
 
 #include <test_helpers.hpp>
 
+#include <algorithm>
 #include <array>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <asio/cancel_after.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/read.hpp>
 #include <asio/use_future.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <kth/domain/message/addrv2.hpp>
 #include <kth/network/protocols_coro.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/detail/p2p_node_test_seam.hpp>
@@ -152,6 +156,171 @@ TEST_CASE("configured peer child: reconnect after a completed session",
 
 TEST_CASE("configured peers reconnect after completed sessions", "[node][configured_peers]") {
     require_clean_child(run_child("configured peer child: reconnect after a completed session"));
+}
+
+namespace {
+
+// The next `addr` or `addrv2` a peer sends, or none when the read ends first.
+struct received_addresses {
+    bool addrv2;
+    infrastructure::message::network_address::list addresses;
+};
+
+::asio::awaitable<std::optional<received_addresses>> next_addresses(
+        network::peer_session& peer, std::chrono::seconds limit) {
+    auto const deadline = std::chrono::steady_clock::now() + limit;
+    while (auto message = co_await peer.read_message_direct(deadline)) {
+        auto const& command = message->heading.command();
+        byte_reader reader(message->payload);
+        if (command == domain::message::addrv2::command) {
+            auto parsed = domain::message::addrv2::from_data(reader, peer.negotiated_version());
+            if ( ! parsed) co_return std::nullopt;
+            co_return received_addresses{true, parsed->to_network_addresses()};
+        }
+        if (command == domain::message::address::command) {
+            auto parsed = domain::message::address::from_data(reader, peer.negotiated_version());
+            if ( ! parsed) co_return std::nullopt;
+            co_return received_addresses{false, std::move(parsed->addresses())};
+        }
+    }
+    co_return std::nullopt;
+}
+
+// A node that listens, with a public address of its own configured.
+network::settings announcing_settings(::asio::io_context& context, std::filesystem::path const& dir,
+        uint16_t peer_port, infrastructure::config::authority const& self) {
+    auto settings = configured_settings(dir, peer_port);
+    {
+        tcp::acceptor reserved(context, {::asio::ip::address_v6::any(), 0});
+        settings.inbound_port = reserved.local_endpoint().port();
+    }
+    settings.self = self;
+    settings.services = domain::message::version::service::node_network_limited;
+    return settings;
+}
+
+void check_own_address(infrastructure::message::network_address const& address,
+        network::settings const& settings, uint32_t began) {
+    CHECK(address.ip() == settings.self.ip());
+    CHECK(address.port() == settings.self.port());
+    CHECK(address.services() == settings.services);
+    CHECK(address.timestamp() >= began);
+    CHECK(address.timestamp() <= uint32_t(zulu_time()));
+}
+
+} // namespace
+
+TEST_CASE("configured peer child: announce the configured public address", "[.configured-peer-child]") {
+    bool const use_addrv2 = GENERATE(false, true);
+    CAPTURE(use_addrv2);
+    watchdog guard(60s, "configured public address announcement");
+    auto const dir = claimed_dir("kth_configured_public_address");
+    directory_cleanup cleanup{dir};
+    ::asio::io_context context;
+    tcp::acceptor remote(context, {::asio::ip::address_v4::loopback(), 0});
+    auto const self = infrastructure::config::authority::parse_from("8.8.8.8", 8333);
+    REQUIRE(self);
+    auto const settings = announcing_settings(context, dir, remote.local_endpoint().port(), *self);
+    auto remote_settings = settings;
+    remote_settings.services = domain::message::version::service::node_network;
+    if ( ! use_addrv2) {
+        remote_settings.protocol_maximum = domain::message::version::level::feature_negotiation - 1;
+    }
+
+    node::p2p_node node(settings);
+    auto const began = uint32_t(zulu_time());
+    bool connected = false;
+    std::optional<received_addresses> announced;
+    auto scenario = ::asio::co_spawn(context, [&]() -> ::asio::awaitable<void> {
+        if (co_await node.start()) co_return;
+        task_group tasks("public_address_test", context.get_executor());
+        tasks.spawn("node", node.run());
+        if (auto peer = co_await accept_handshake(remote, remote_settings, 111)) {
+            connected = true;
+            announced = co_await next_addresses(*peer, 4s);
+            peer->stop();
+        }
+        node.stop();
+        co_await tasks.join();
+    }, ::asio::use_future);
+    context.run();
+    scenario.get();
+    node.join();
+
+    CHECK(connected);
+    REQUIRE(announced);
+    CHECK(announced->addrv2 == use_addrv2);
+    REQUIRE(announced->addresses.size() == 1);
+    check_own_address(announced->addresses.front(), settings, began);
+    announce_completion();
+}
+
+TEST_CASE("configured peers receive the public address without requesting it", "[node][configured_peers]") {
+    require_clean_child(run_child("configured peer child: announce the configured public address"));
+}
+
+TEST_CASE("configured peer child: lead the reply to getaddr with the public address", "[.configured-peer-child]") {
+    watchdog guard(60s, "public address in the getaddr reply");
+    auto const dir = claimed_dir("kth_public_address_getaddr");
+    directory_cleanup cleanup{dir};
+    ::asio::io_context context;
+    tcp::acceptor listener(context, {::asio::ip::address_v4::loopback(), 0});
+    auto const self = infrastructure::config::authority::parse_from("8.8.8.8", 8333);
+    REQUIRE(self);
+    auto settings = announcing_settings(context, dir, listener.local_endpoint().port(), *self);
+    // The only session is the inbound one this case hands the node.
+    settings.peers.clear();
+    auto remote_settings = settings;
+    remote_settings.services = domain::message::version::service::node_network;
+
+    node::p2p_node node(settings);
+    auto const began = uint32_t(zulu_time());
+    bool connected = false;
+    std::optional<received_addresses> announced;
+    std::optional<received_addresses> replied;
+    auto scenario = ::asio::co_spawn(context, [&]() -> ::asio::awaitable<void> {
+        if (co_await node.start()) co_return;
+        task_group tasks("getaddr_reply_test", context.get_executor());
+        tasks.spawn("node", node.run());
+        tcp::socket client_socket(context);
+        co_await client_socket.async_connect(listener.local_endpoint(), ::asio::use_awaitable);
+        auto accepted = co_await listener.async_accept(::asio::use_awaitable);
+        co_await node::detail::p2p_node_test_seam::admit_peer(node,
+            std::make_shared<network::peer_session>(std::move(accepted), settings, true),
+            node::peer_direction::inbound);
+        if (auto client = co_await complete_handshake(std::move(client_socket), remote_settings, 112)) {
+            connected = true;
+            // What the node sends unasked comes first, so the next one is the reply.
+            announced = co_await next_addresses(*client, 4s);
+            if (announced && ! co_await client->send_direct(domain::message::get_address{})) {
+                replied = co_await next_addresses(*client, 4s);
+            }
+            client->stop();
+        }
+        node.stop();
+        co_await tasks.join();
+    }, ::asio::use_future);
+    context.run();
+    scenario.get();
+    node.join();
+
+    CHECK(connected);
+    // An inbound peer is told as well, unasked,
+    REQUIRE(announced);
+    REQUIRE(announced->addresses.size() == 1);
+    check_own_address(announced->addresses.front(), settings, began);
+    // and finds the address in the reply it asked for: first, and once.
+    REQUIRE(replied);
+    REQUIRE( ! replied->addresses.empty());
+    check_own_address(replied->addresses.front(), settings, began);
+    CHECK(std::ranges::count_if(replied->addresses, [&](auto const& address) {
+        return address.ip() == settings.self.ip();
+    }) == 1);
+    announce_completion();
+}
+
+TEST_CASE("inbound peers find the public address in the reply to getaddr", "[node][configured_peers]") {
+    require_clean_child(run_child("configured peer child: lead the reply to getaddr with the public address"));
 }
 
 TEST_CASE("configured peer child: retry a failed handshake", "[.configured-peer-child]") {
@@ -778,4 +947,94 @@ TEST_CASE("configured peer child: draining a handler does not extend transport l
 
 TEST_CASE("configured peer health excludes handler drain time", "[node][configured_peers]") {
     require_clean_child(run_child("configured peer child: draining a handler does not extend transport lifetime"));
+}
+
+namespace {
+// A seed: completes the handshake and, when asked for addresses, sends
+// `addresses` of them (none: it never answers). Reads until the node closes
+// the session, and records how long that took from the request.
+::asio::awaitable<void> serve_seed(tcp::acceptor& acceptor, network::settings const& settings,
+        uint64_t nonce, uint8_t addresses, bool* asked, std::chrono::steady_clock::duration* open_for) {
+    auto [ec, socket] = co_await acceptor.async_accept(
+        ::asio::cancel_after(8s, ::asio::as_tuple(::asio::use_awaitable)));
+    if (ec) co_return;
+    auto peer = std::make_shared<network::peer_session>(std::move(socket), settings, true);
+    auto config = network::make_handshake_config(settings, 100, nonce);
+    config.ws_discovery = false;
+    if ( ! co_await network::perform_handshake_direct(*peer, config)) {
+        peer->stop();
+        co_return;
+    }
+    auto const deadline = std::chrono::steady_clock::now() + 60s;
+    std::chrono::steady_clock::time_point asked_at{};
+    while (true) {
+        auto message = co_await peer->read_message_direct(deadline);
+        if ( ! message) break;
+        if (message->heading.command() != domain::message::get_address::command) continue;
+        *asked = true;
+        asked_at = std::chrono::steady_clock::now();
+        if (addresses == 0) continue;
+        infrastructure::message::network_address::list list;
+        for (uint8_t i = 0; i < addresses; ++i) {
+            infrastructure::message::ip_address const ip{
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, uint8_t(i + 1)};
+            list.emplace_back(uint32_t(std::time(nullptr)), uint64_t(1), ip, uint16_t(8333));
+        }
+        auto reply = domain::message::address::create(std::move(list));
+        if (reply) (void)co_await peer->send_direct(*reply);
+    }
+    if (*asked) *open_for = std::chrono::steady_clock::now() - asked_at;
+    peer->stop();
+}
+} // namespace
+
+TEST_CASE("seeding child: ends when it has enough addresses", "[.configured-peer-child]") {
+    watchdog guard(90s, "seeding with a seed that never answers");
+    auto const dir = claimed_dir("kth_seeding_enough");
+    directory_cleanup cleanup{dir};
+    ::asio::io_context context;
+    tcp::acceptor answering(context, {::asio::ip::address_v4::loopback(), 0});
+    tcp::acceptor silent(context, {::asio::ip::address_v4::loopback(), 0});
+    auto settings = configured_settings(dir, 0);
+    settings.peers.clear();
+    // Two addresses are enough for a pool of eight.
+    settings.host_pool_capacity = 8;
+    settings.seeds.emplace_back("127.0.0.1", answering.local_endpoint().port());
+    settings.seeds.emplace_back("127.0.0.1", silent.local_endpoint().port());
+    node::p2p_node node(settings);
+    bool started = false;
+    bool answering_asked = false;
+    bool silent_asked = false;
+    std::chrono::steady_clock::duration answering_open{};
+    std::chrono::steady_clock::duration silent_open{};
+    std::chrono::steady_clock::duration seeding{};
+    size_t available = 0;
+    auto scenario = ::asio::co_spawn(context, [&]() -> ::asio::awaitable<void> {
+        task_group seeds("seeding_test", context.get_executor());
+        seeds.spawn("answering", serve_seed(answering, settings, 901, 4, &answering_asked, &answering_open));
+        seeds.spawn("silent", serve_seed(silent, settings, 902, 0, &silent_asked, &silent_open));
+        auto const began = std::chrono::steady_clock::now();
+        started = ! co_await node.start();
+        seeding = std::chrono::steady_clock::now() - began;
+        available = node.peer_db().count_by_status().first;
+        node.stop();
+        co_await seeds.join();
+    }, ::asio::use_future);
+    context.run();
+    scenario.get();
+    node.join();
+    CHECK(started);
+    CHECK(answering_asked);
+    CHECK(silent_asked);
+    CHECK(available >= 2);
+    // A seed session waits 30 s for addresses. With enough of them already
+    // stored, neither the silent seed nor the one that answered is waited for.
+    CHECK(seeding < 15s);
+    CHECK(silent_open < 15s);
+    CHECK(answering_open < 15s);
+    announce_completion();
+}
+
+TEST_CASE("seeding ends when it has enough addresses", "[node][configured_peers]") {
+    require_clean_child(run_child("seeding child: ends when it has enough addresses"));
 }

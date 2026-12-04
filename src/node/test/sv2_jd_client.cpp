@@ -22,11 +22,14 @@
 #include <utility>
 #include <vector>
 
+#include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/address_v4.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
@@ -44,6 +47,7 @@
 #include <kth/infrastructure/utility/data.hpp>
 #include <kth/node/full_node.hpp>
 #include <kth/node/mining/work.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/jd_client.hpp>
@@ -51,6 +55,7 @@
 #include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/noise.hpp>
 #include <kth/node/sv2/template_provider.hpp>
+#include <kth/node/user_agent.hpp>
 
 using namespace kth;
 using namespace kth::node::sv2;
@@ -104,7 +109,23 @@ struct operation {
 // There are no worker threads. Each pending operation is driven only until a
 // fixed deadline, including when an assertion unwinds and cleanup cancels it.
 struct io_driver {
+    // As in the node: the one consumer of the chain's doorbells, whose rings
+    // reach the provider, or a client started on its own, through a
+    // subscription each.
+    node::mining::work_changes work_changes;
+    std::future<void> work_changes_done;
+    // What the listener gives its client: a bell rung on each change of the
+    // mining work. One thread runs io, so it is used from one strand.
+    node::mining::work_bell work;
+    node::mining::doorbell work_ends{1};
+    std::future<void> rings;
+    // After what its coroutines wait on, so it is destroyed first.
     ::asio::io_context io;
+
+    // Every subscription is made before this.
+    void run_work_changes(blockchain::block_chain& chain) {
+        work_changes_done = ::asio::co_spawn(io, work_changes.run(chain), ::asio::use_future);
+    }
 
     template <typename Predicate>
     bool wait_until(Predicate predicate, std::chrono::milliseconds limit = 5s) {
@@ -218,9 +239,8 @@ struct fake_upstream {
         noise_responder responder(keypair(2), static_key, *certificate);
         auto const second = responder.respond(first);
         REQUIRE(second);
-        driver.write(socket, *second);
-        REQUIRE(responder.keys());
-        transport.emplace(*responder.keys(), false);
+        driver.write(socket, second->flight);
+        transport.emplace(second->keys, false, u24_max);
     }
 
     template <typename Message>
@@ -228,9 +248,9 @@ struct fake_upstream {
         auto const end = std::chrono::steady_clock::now() + 5s;
         while (frames.empty() && std::chrono::steady_clock::now() < end) {
             auto const bytes = driver.read(socket, 8192, false);
-            auto parsed = transport->feed(bytes);
-            REQUIRE(parsed);
-            for (auto& message : *parsed) frames.push_back(std::move(message));
+            auto fed = transport->feed(bytes);
+            REQUIRE(fed.status);
+            for (auto& message : fed.frames) frames.push_back(std::move(message));
         }
         REQUIRE_FALSE(frames.empty());
         auto bytes = std::move(frames.front());
@@ -283,7 +303,6 @@ node::sv2_settings settings(fake_upstream const& pool, fake_upstream const& jds)
     value.port = 0;
     value.mining.enabled = true;
     value.mining.address = payout_address();
-    value.handshake_timeout_seconds = 3;
     value.jd.enabled = true;
     value.jd.mining_address = "127.0.0.1:" + std::to_string(pool.port);
     value.jd.jds_address = "127.0.0.1:" + std::to_string(jds.port);
@@ -316,16 +335,26 @@ struct client_fixture : io_driver {
 
     ~client_fixture() {
         if (client) client->stop();
+        work_ends.close();
+        work_changes.stop();
         std::error_code ignored;
         pool.socket.close(ignored);
         jds.socket.close(ignored);
-        if (result.valid()) {
-            (void)wait_until([&] { return result.wait_for(0s) == std::future_status::ready; }, 1s);
+        for (auto* running : {&result, &rings, &work_changes_done}) {
+            if (running->valid()) {
+                (void)wait_until([&] { return running->wait_for(0s) == std::future_status::ready; }, 1s);
+            }
         }
     }
 
     void start(node::sv2_settings const& configuration, blockchain::block_chain* chain = nullptr) {
-        client = std::make_shared<jd_client>(configuration, io.get_executor(), chain);
+        if (chain) {
+            rings = ::asio::co_spawn(io, node::mining::ring_on_work_changes(
+                work_changes.subscribe(), work, work_ends), ::asio::use_future);
+            run_work_changes(*chain);
+        }
+        client = std::make_shared<jd_client>(configuration, io.get_executor(), chain,
+            chain ? &work : nullptr);
         ready = ::asio::co_spawn(io, await_client_ready(client), ::asio::use_future);
         result = ::asio::co_spawn(io, run_client(client), ::asio::use_future);
     }
@@ -432,6 +461,20 @@ void solo_job(io_driver& driver, uint16_t port, domain::chain::script const& pay
     REQUIRE(transaction->outputs().front().script() == payout);
     REQUIRE(transaction->outputs().front().value() == 50 * uint64_t{100000000});
     driver.eof(miner);
+}
+
+// The provider's setup and first-channel deadlines never pass in these cases,
+// so none depends on how fast it runs: a wait ends only when the operation
+// that awaits it is cancelled. The deadlines these cases test are the JD
+// client's own.
+template_provider_clock provider_clock() {
+    template_provider_clock clock;
+    clock.wait = [](std::chrono::steady_clock::duration) -> ::asio::awaitable<void> {
+        ::asio::steady_timer never(co_await ::asio::this_coro::executor,
+            ::asio::steady_timer::time_point::max());
+        (void)co_await never.async_wait(::asio::as_tuple(::asio::use_awaitable));
+    };
+    return clock;
 }
 
 ::asio::awaitable<void> run_provider(std::shared_ptr<template_provider> provider,
@@ -620,7 +663,9 @@ struct provider_run {
         std::shared_ptr<test::chain_fixture> chain)
         : driver(driver) {
         provider = std::make_shared<template_provider>(configuration, driver.io.get_executor(),
-            chain->chain(), domain::config::network::regtest);
+            chain->chain(), driver.work_changes.subscribe(), std::nullopt, provider_clock(),
+            ::asio::any_io_executor{}, domain::config::network::regtest);
+        driver.run_work_changes(chain->chain());
         result = ::asio::co_spawn(driver.io, run_provider(provider, std::move(chain)), ::asio::use_future);
         auto listening = ::asio::co_spawn(driver.io, provider->wait_until_listening(), ::asio::use_future);
         REQUIRE(driver.wait_until([&] {
@@ -710,9 +755,8 @@ noise_transport handshake_responder(io_driver& driver, ::asio::ip::tcp::socket& 
     noise_responder responder(keypair(2), static_key, *certificate);
     auto const second = responder.respond(first);
     REQUIRE(second);
-    driver.write(socket, *second);
-    REQUIRE(responder.keys());
-    return noise_transport(*responder.keys(), false);
+    driver.write(socket, second->flight);
+    return noise_transport(second->keys, false, u24_max);
 }
 
 template <typename Message>
@@ -722,9 +766,9 @@ Message receive_encrypted(io_driver& driver, ::asio::ip::tcp::socket& socket,
     auto const end = std::chrono::steady_clock::now() + 5s;
     while (frames.empty() && std::chrono::steady_clock::now() < end) {
         auto const bytes = driver.read(socket, 8192, false);
-        auto parsed = transport.feed(bytes);
-        REQUIRE(parsed);
-        for (auto& message : *parsed) frames.push_back(std::move(message));
+        auto fed = transport.feed(bytes);
+        REQUIRE(fed.status);
+        for (auto& message : fed.frames) frames.push_back(std::move(message));
     }
     REQUIRE_FALSE(frames.empty());
     return decode<Message>(frames.front());
@@ -1014,6 +1058,21 @@ struct payout_round {
     downstream_work pooled;
 };
 
+// The head and tag names every payout request carries, and the pool's
+// answer: that head, then one push of a share-chain coinbase tag.
+data_chunk answered_prefix(request_payout_outputs const& request) {
+    auto const head = node::mining::payout_coinbase_script_head(request.height, request.request_id);
+    REQUIRE(head);
+    REQUIRE(request.coinbase_script_head == *head);
+    REQUIRE(request.operator_name.empty());
+    REQUIRE(request.node_subversion == node::get_user_agent({}));
+    std::string_view const tag = "P2Poolv2\x0f" "Unknown\x0f" "Knuth 1.5.2\x0f" "q7x2k8";
+    auto prefix = *head;
+    prefix.push_back(uint8_t(tag.size()));
+    prefix.insert(prefix.end(), tag.begin(), tag.end());
+    return prefix;
+}
+
 payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool full,
     bool exact, size_t height) {
     REQUIRE(height > 0);
@@ -1030,10 +1089,7 @@ payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool fu
     REQUIRE(request.height == height);
     REQUIRE(request.prev_hash == miner.work.prev.prev_hash);
     REQUIRE(request.nbits == miner.work.prev.nbits);
-    auto const prefix = node::mining::payout_coinbase_prefix(height, request.request_id,
-        8, jd_session::min_extranonce_size);
-    REQUIRE(prefix);
-    REQUIRE(request.coinbase_prefix == *prefix);
+    auto const prefix = answered_prefix(request);
 
     request_payout_outputs_success success;
     success.request_id = request.request_id;
@@ -1042,6 +1098,7 @@ payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool fu
     success.coinbase_tx_input_sequence = exact ? 0xfffffffeu : 0u;
     success.coinbase_tx_locktime = exact ? static_cast<uint32_t>(height - 1) : 0u;
     success.coinbase_tx_outputs = reserved;
+    success.coinbase_prefix = prefix;
     fixture.jds.send(success);
 
     declare_mining_job declaration{};
@@ -1065,15 +1122,15 @@ payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool fu
         REQUIRE(tx->inputs().size() == 1);
         REQUIRE(tx->inputs().front().sequence() == (exact ? 0xfffffffeu : 0xffffffffu));
         auto const& script = tx->inputs().front().script().bytes();
-        REQUIRE(script.size() >= prefix->size());
-        REQUIRE(std::equal(prefix->begin(), prefix->end(), script.begin()));
+        REQUIRE(script.size() >= prefix.size());
+        REQUIRE(std::equal(prefix.begin(), prefix.end(), script.begin()));
         fixture.jds.send(declare_mining_job_success{declaration.request_id, {9, 8, 7}});
     }
     auto const custom = fixture.pool.receive<set_custom_mining_job>();
     REQUIRE(custom.channel_id == 7);
     REQUIRE(custom.request_id == request.request_id);
     REQUIRE(custom.mining_job_token == (full ? data_chunk{9, 8, 7} : data_chunk{1, 2, 3}));
-    REQUIRE(custom.coinbase_prefix == *prefix);
+    REQUIRE(custom.coinbase_prefix == prefix);
     REQUIRE(custom.coinbase_tx_version == (exact ? 2u : 1u));
     REQUIRE(custom.coinbase_tx_input_sequence == (exact ? 0xfffffffeu : 0xffffffffu));
     REQUIRE(custom.coinbase_tx_locktime == success.coinbase_tx_locktime);
@@ -1212,7 +1269,9 @@ TEST_CASE("sv2 JD silent setup or channel closes both upstreams while solo jobs 
     test::connect_bodies(*chain, blocks, 1);
     auto const configuration = settings(fixture.pool, fixture.jds);
     auto provider = std::make_shared<template_provider>(configuration, fixture.io.get_executor(),
-        chain->chain(), domain::config::network::regtest);
+        chain->chain(), fixture.work_changes.subscribe(), std::nullopt, provider_clock(),
+        ::asio::any_io_executor{}, domain::config::network::regtest);
+    fixture.run_work_changes(chain->chain());
     auto result = ::asio::co_spawn(fixture.io, run_provider(provider, chain), ::asio::use_future);
     auto listening = ::asio::co_spawn(fixture.io, provider->wait_until_listening(), ::asio::use_future);
     struct stop_provider {
@@ -1305,7 +1364,9 @@ TEST_CASE("sv2 JD invalid listener configuration reports failure before acceptin
     auto configuration = settings(fixture.pool, fixture.jds);
     configuration.jd.jds_address.clear();
     auto provider = std::make_shared<template_provider>(configuration, fixture.io.get_executor(),
-        chain->chain(), domain::config::network::regtest);
+        chain->chain(), fixture.work_changes.subscribe(), std::nullopt, provider_clock(),
+        ::asio::any_io_executor{}, domain::config::network::regtest);
+    fixture.run_work_changes(chain->chain());
     auto result = ::asio::co_spawn(fixture.io, run_provider(provider, chain), ::asio::use_future);
     auto listening = ::asio::co_spawn(fixture.io, provider->wait_until_listening(), ::asio::use_future);
     fixture.await(listening);
@@ -1424,41 +1485,6 @@ TEST_CASE("sv2 JD publications wake every subscriber and coalesce to the latest 
     REQUIRE_THROWS_AS(quiet.get(), std::system_error);
 }
 
-TEST_CASE("sv2 JD client ends both upstreams when chain notifications stop", "[sv2 jd]") {
-    bool before_run = false;
-    bool queued_tip = false;
-    SECTION("subscription is already stopped") { before_run = true; }
-    SECTION("waiting for a tip") {}
-    SECTION("tip queued at shutdown") { queued_tip = true; }
-    auto chain = started_chain("sv2_jd_chain_stop");
-    client_fixture fixture;
-    if (before_run) REQUIRE(chain->chain().stop());
-    fixture.start(settings(fixture.pool, fixture.jds), &chain->chain());
-    if (before_run) {
-        fixture.finished(false);
-        CHECK_FALSE(fixture.pool.accepted->done);
-        CHECK_FALSE(fixture.jds.accepted->done);
-        return;
-    }
-
-    handshake_upstreams(fixture, true);
-    fixture.await(fixture.ready);
-    REQUIRE_NOTHROW(fixture.ready.get());
-    auto const allocation = fixture.jds.receive<allocate_mining_job_token>();
-    REQUIRE(allocation.request_id != 0);
-    if (queued_tip) {
-        REQUIRE(chain->chain().begin_transition());
-        chain->chain().end_transition();
-    }
-    REQUIRE(chain->chain().stop());
-    REQUIRE(fixture.wait_until([&] {
-        return fixture.result.wait_for(0s) == std::future_status::ready;
-    }, 1s));
-    REQUIRE_NOTHROW(fixture.result.get());
-    fixture.eof(fixture.pool.socket);
-    fixture.eof(fixture.jds.socket);
-}
-
 TEST_CASE("sv2 JD fallback finishes before a later tip and chain shutdown", "[sv2 jd]") {
     auto chain = started_chain("sv2_jd_fallback_tip_stop");
     client_fixture fixture;
@@ -1499,7 +1525,8 @@ TEST_CASE("sv2 JD fallback finishes before a later tip and chain shutdown", "[sv
     REQUIRE(view->tip_hash == block.hash());
     CHECK_FALSE(fixture.wait_until([&] { return fixture.client->notice() != solo; }, 50ms));
 
-    // run() has joined its receiver, so chain shutdown can outlive the client.
+    // run() has joined its watch of the work bell, so a later ring and chain
+    // shutdown can outlive the client.
     std::weak_ptr<jd_client> const ended = fixture.client;
     fixture.client.reset();
     REQUIRE(ended.expired());
@@ -1817,10 +1844,7 @@ TEST_CASE("sv2 JD stale payout notice allocates a new token before declaring", "
     auto const request = fixture.jds.receive<request_payout_outputs>();
     REQUIRE(request.request_id == allocation.request_id);
     REQUIRE(request.mining_job_token == data_chunk{1, 2, 3});
-    auto const prefix = node::mining::payout_coinbase_prefix(request.height, request.request_id,
-        8, jd_session::min_extranonce_size);
-    REQUIRE(prefix);
-    REQUIRE(request.coinbase_prefix == *prefix);
+    auto const prefix = answered_prefix(request);
     fixture.jds.send(payout_outputs_stale{});
     request_payout_outputs_success success;
     success.request_id = request.request_id;
@@ -1829,6 +1853,7 @@ TEST_CASE("sv2 JD stale payout notice allocates a new token before declaring", "
     success.coinbase_tx_input_sequence = 0xfffffffeu;
     success.coinbase_tx_locktime = request.height == 0 ? 0 : request.height - 1;
     success.coinbase_tx_outputs = reserved;
+    success.coinbase_prefix = prefix;
     fixture.jds.send(success);
     auto const again = fixture.jds.receive<allocate_mining_job_token>();
     REQUIRE(again.request_id == request.request_id + 1);

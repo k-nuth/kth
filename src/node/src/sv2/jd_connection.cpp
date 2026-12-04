@@ -7,18 +7,21 @@
 #include <array>
 #include <chrono>
 #include <exception>
-#include <limits>
+#include <expected>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
 #include <asio/as_tuple.hpp>
+#include <asio/async_result.hpp>
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/connect.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
@@ -28,16 +31,38 @@
 #include <kth/node/detail/scope_action.hpp>
 #include <kth/node/sv2/framing.hpp>
 #include <kth/node/sv2/noise.hpp>
+#include <kth/node/sv2/noise_credentials.hpp>
 
 namespace kth::node::sv2 {
 
 namespace {
 
-std::optional<uint32_t> unix_time() {
-    auto const now = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    if (now < 0 || now > std::numeric_limits<uint32_t>::max()) return std::nullopt;
-    return static_cast<uint32_t>(now);
+// Runs `work` on `handshakes` and resumes on `owner` with what it returned, so
+// the strand stays free while a key is generated or an ECDH computed, as the
+// Template Provider's handshakes are. What `work` throws is rethrown on
+// `owner`. The caller waits for the answer, so `work` outlives it.
+template <typename Work>
+::asio::awaitable<std::invoke_result_t<Work&>> off_strand(::asio::any_io_executor handshakes,
+    ::asio::strand<::asio::any_io_executor> owner, Work work) {
+    using value_type = std::invoke_result_t<Work&>;
+    auto computed = co_await ::asio::async_initiate<decltype(::asio::use_awaitable),
+        void(std::exception_ptr, std::optional<value_type>)>(
+        [&work, handshakes, owner](auto handler) {
+            ::asio::post(handshakes, [&work, owner, handler = std::move(handler)]() mutable {
+                std::exception_ptr thrown;
+                std::optional<value_type> value;
+                try {
+                    value.emplace(work());
+                } catch (...) {
+                    thrown = std::current_exception();
+                }
+                ::asio::post(owner, [handler = std::move(handler), thrown,
+                        value = std::move(value)]() mutable {
+                    std::move(handler)(thrown, std::move(value));
+                });
+            });
+        }, ::asio::use_awaitable);
+    co_return std::move(*computed);
 }
 
 size_t wire_size(data_chunk const& frame) {
@@ -50,8 +75,10 @@ size_t wire_size(data_chunk const& frame) {
 } // namespace
 
 jd_connection::jd_connection(::asio::any_io_executor executor, std::string host,
-    uint16_t port, hash_digest authority, std::chrono::milliseconds timeout)
-    : owner_(::asio::make_strand(std::move(executor)))
+    uint16_t port, hash_digest authority, std::chrono::milliseconds timeout,
+    ::asio::any_io_executor handshakes)
+    : owner_(::asio::make_strand(executor))
+    , handshakes_(handshakes ? std::move(handshakes) : std::move(executor))
     , host_(std::move(host))
     , port_(port)
     , authority_(authority)
@@ -142,7 +169,8 @@ void jd_connection::stop() {
             co_return false;
         }
 
-        auto ephemeral = noise_keypair::generate();
+        auto const ephemeral = co_await off_strand(handshakes_, owner_,
+            [] { return noise_keypair::generate(); });
         auto [write_error, written] = co_await ::asio::async_write(socket,
             ::asio::buffer(ephemeral.ellswift()), ::asio::as_tuple(::asio::use_awaitable));
         if (write_error) {
@@ -159,18 +187,23 @@ void jd_connection::stop() {
         // The first flight is only this ephemeral encoding. Constructing the
         // transcript after the response checks validity at authentication time,
         // rather than accepting a certificate that expired during a slow read.
-        auto const now = unix_time();
+        auto const now = noise_clock();
         if ( ! now) {
             reason = "clock outside certificate timestamp range";
             co_return false;
         }
-        noise_initiator initiator(std::move(ephemeral), authority_, *now);
-        auto const first = initiator.start();
-        if ( ! first || ! initiator.finish(response)) {
+        auto const keys = co_await off_strand(handshakes_, owner_,
+            [&]() -> std::expected<noise_keys, noise_error> {
+                noise_initiator initiator(ephemeral, authority_, *now);
+                auto const first = initiator.start();
+                if ( ! first) return std::unexpected(first.error());
+                return initiator.finish(response);
+            });
+        if ( ! keys) {
             reason = "upstream Noise authentication failed";
             co_return false;
         }
-        transport.emplace(*initiator.keys(), true, max_payload_size);
+        transport.emplace(*keys, true, max_payload_size);
         co_return true;
     };
     ::asio::steady_timer deadline(owner_);
@@ -232,21 +265,23 @@ void jd_connection::stop() {
                 co_return;
             }
             partial += size;
-            auto frames = transport->feed(byte_span(encrypted).first(size));
-            if ( ! frames) {
-                close("upstream encrypted frame refused");
-                co_return;
-            }
-            for (auto& frame : *frames) {
+            auto fed = transport->feed(byte_span(encrypted).first(size));
+            // The frames that authenticated are handled before a failure
+            // after them is acted on.
+            for (auto& frame : fed.frames) {
                 partial -= wire_size(frame);
                 if ( ! received(std::move(frame))) {
                     close("upstream protocol response refused");
                     co_return;
                 }
             }
+            if ( ! fed.status) {
+                close("upstream encrypted frame refused");
+                co_return;
+            }
             // Any remaining bytes start the frame after the last completed
             // one, and arrived in this read. Partial reads never reset it.
-            if ( ! frames->empty() && partial != 0) assembly.expires_after(timeout_);
+            if ( ! fed.frames.empty() && partial != 0) assembly.expires_after(timeout_);
         }
     };
     auto write_frames = [&]() -> ::asio::awaitable<void> {
