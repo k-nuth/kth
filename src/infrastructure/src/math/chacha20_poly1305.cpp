@@ -8,6 +8,8 @@
 #include <array>
 #include <bit>
 
+#include <kth/infrastructure/utility/pseudo_random.hpp>
+
 namespace kth {
 
 namespace {
@@ -30,16 +32,6 @@ void store32(uint8_t* p, uint32_t v) {
 void store64(uint8_t* p, uint64_t v) {
     store32(p, uint32_t(v));
     store32(p + 4, uint32_t(v >> 32));
-}
-
-// Overwrite key material on the stack. Through a volatile pointer, so the
-// compiler cannot drop the stores as dead.
-template <typename T, size_t N>
-void wipe(std::array<T, N>& data) {
-    auto volatile* p = data.data();
-    for (size_t i = 0; i < N; ++i) {
-        p[i] = T{};
-    }
 }
 
 using chacha20_block = std::array<uint8_t, 64>;
@@ -79,24 +71,34 @@ chacha20_block block_function(chacha20_key const& key, uint32_t counter,
     for (size_t i = 0; i < 16; ++i) {
         store32(out.data() + 4 * i, working[i] + state[i]);
     }
-    wipe(state);
-    wipe(working);
+    pseudo_random::wipe(state);
+    pseudo_random::wipe(working);
     return out;
 }
 
-// Poly1305 in three 44/44/42-bit limbs, the products in 128 bits.
+// Poly1305 in three 44/44/42-bit limbs, the products in 128 bits. Every value
+// derived from the key, the products and carries of a block and the reduction
+// of finish() included, is kept in this state, so that it is wiped with it.
 struct poly1305_state {
+    using u128 = unsigned __int128;
     static constexpr uint64_t mask44 = (uint64_t{1} << 44) - 1;
     static constexpr uint64_t mask42 = (uint64_t{1} << 42) - 1;
 
     std::array<uint64_t, 3> r{};
     std::array<uint64_t, 3> h{};
     std::array<uint64_t, 2> pad{};
+    std::array<u128, 3> products{};
+    // s1, s2, the two words read, and the carry.
+    std::array<uint64_t, 5> words{};
+    // h - p, and the masks that choose between it and h.
+    std::array<uint64_t, 5> reduced{};
 
     explicit poly1305_state(poly1305_key const& key) {
         // r is clamped as RFC 8439 2.5 requires.
-        auto const t0 = load64(key.data());
-        auto const t1 = load64(key.data() + 8);
+        auto& t0 = words[2];
+        auto& t1 = words[3];
+        t0 = load64(key.data());
+        t1 = load64(key.data() + 8);
         r[0] = t0 & 0xffc0fffffffULL;
         r[1] = ((t0 >> 44) | (t1 << 20)) & 0xfffffc0ffffULL;
         r[2] = (t1 >> 24) & 0x00ffffffc0fULL;
@@ -105,27 +107,34 @@ struct poly1305_state {
     }
 
     ~poly1305_state() {
-        wipe(r);
-        wipe(h);
-        wipe(pad);
+        pseudo_random::wipe(r);
+        pseudo_random::wipe(h);
+        pseudo_random::wipe(pad);
+        pseudo_random::wipe(products);
+        pseudo_random::wipe(words);
+        pseudo_random::wipe(reduced);
     }
+
+    poly1305_state(poly1305_state const&) = delete;
+    poly1305_state& operator=(poly1305_state const&) = delete;
 
     // One 16-byte block; `high` is the 2^128 bit a full block carries.
     void block(uint8_t const* m, uint64_t high) {
-        using u128 = unsigned __int128;
-        auto const s1 = r[1] * (5 << 2);
-        auto const s2 = r[2] * (5 << 2);
-        auto const t0 = load64(m);
-        auto const t1 = load64(m + 8);
+        auto& [s1, s2, t0, t1, carry] = words;
+        auto& [d0, d1, d2] = products;
+        s1 = r[1] * (5 << 2);
+        s2 = r[2] * (5 << 2);
+        t0 = load64(m);
+        t1 = load64(m + 8);
         h[0] += t0 & mask44;
         h[1] += ((t0 >> 44) | (t1 << 20)) & mask44;
         h[2] += ((t1 >> 24) & mask42) | high;
 
-        auto d0 = u128(h[0]) * r[0] + u128(h[1]) * s2 + u128(h[2]) * s1;
-        auto d1 = u128(h[0]) * r[1] + u128(h[1]) * r[0] + u128(h[2]) * s2;
-        auto d2 = u128(h[0]) * r[2] + u128(h[1]) * r[1] + u128(h[2]) * r[0];
+        d0 = u128(h[0]) * r[0] + u128(h[1]) * s2 + u128(h[2]) * s1;
+        d1 = u128(h[0]) * r[1] + u128(h[1]) * r[0] + u128(h[2]) * s2;
+        d2 = u128(h[0]) * r[2] + u128(h[1]) * r[1] + u128(h[2]) * r[0];
 
-        uint64_t carry = uint64_t(d0 >> 44);
+        carry = uint64_t(d0 >> 44);
         h[0] = uint64_t(d0) & mask44;
         d1 += carry;
         carry = uint64_t(d1 >> 44);
@@ -156,8 +165,12 @@ struct poly1305_state {
     }
 
     poly1305_tag finish() {
+        auto& t0 = words[2];
+        auto& t1 = words[3];
+        auto& carry = words[4];
+        auto& [g0, g1, g2, use_g, use_h] = reduced;
         // Fully carry h.
-        uint64_t carry = h[1] >> 44;
+        carry = h[1] >> 44;
         h[1] &= mask44;
         h[2] += carry;
         carry = h[2] >> 42;
@@ -177,26 +190,26 @@ struct poly1305_state {
         h[1] += carry;
 
         // g = h - p, kept when h >= p (no borrow), chosen without branching.
-        auto g0 = h[0] + 5;
+        g0 = h[0] + 5;
         carry = g0 >> 44;
         g0 &= mask44;
-        auto g1 = h[1] + carry;
+        g1 = h[1] + carry;
         carry = g1 >> 44;
         g1 &= mask44;
-        auto g2 = h[2] + carry - (uint64_t{1} << 42);
+        g2 = h[2] + carry - (uint64_t{1} << 42);
 
-        auto const use_g = (g2 >> 63) - 1;   // all ones when g2 did not go negative
+        use_g = (g2 >> 63) - 1;   // all ones when g2 did not go negative
         g0 &= use_g;
         g1 &= use_g;
         g2 &= use_g;
-        auto const use_h = ~use_g;
+        use_h = ~use_g;
         h[0] = (h[0] & use_h) | g0;
         h[1] = (h[1] & use_h) | g1;
         h[2] = (h[2] & use_h) | g2;
 
         // h + pad, modulo 2^128.
-        auto const t0 = pad[0];
-        auto const t1 = pad[1];
+        t0 = pad[0];
+        t1 = pad[1];
         h[0] += t0 & mask44;
         carry = h[0] >> 44;
         h[0] &= mask44;
@@ -239,7 +252,7 @@ poly1305_key one_time_key(chacha20_key const& key, chacha20_nonce const& nonce) 
     auto block = block_function(key, 0, nonce);
     poly1305_key result;
     std::copy_n(block.begin(), result.size(), result.begin());
-    wipe(block);
+    pseudo_random::wipe(block);
     return result;
 }
 
@@ -254,7 +267,7 @@ data_chunk chacha20_xor(chacha20_key const& key, uint32_t counter,
         for (size_t i = 0; i < n; ++i) {
             out[offset + i] ^= stream[i];
         }
-        wipe(stream);
+        pseudo_random::wipe(stream);
     }
     return out;
 }
@@ -270,30 +283,34 @@ data_chunk chacha20_poly1305_encrypt(chacha20_key const& key, chacha20_nonce con
     auto mac_key = one_time_key(key, nonce);
     auto out = chacha20_xor(key, 1, nonce, plaintext);
     auto const tag = aead_tag(mac_key, aad, out);
-    wipe(mac_key);
+    pseudo_random::wipe(mac_key);
     out.insert(out.end(), tag.begin(), tag.end());
     return out;
 }
 
-std::optional<data_chunk> chacha20_poly1305_decrypt(chacha20_key const& key,
-    chacha20_nonce const& nonce, byte_span aad, byte_span ciphertext_and_tag) {
+std::expected<data_chunk, chacha20_poly1305_error> chacha20_poly1305_decrypt(
+    chacha20_key const& key, chacha20_nonce const& nonce, byte_span aad,
+    byte_span ciphertext_and_tag) {
     if (ciphertext_and_tag.size() < poly1305_tag_size) {
-        return std::nullopt;
+        return std::unexpected(chacha20_poly1305_error::truncated);
     }
     auto const ciphertext = ciphertext_and_tag.first(ciphertext_and_tag.size() - poly1305_tag_size);
     auto const received = ciphertext_and_tag.last(poly1305_tag_size);
 
     auto mac_key = one_time_key(key, nonce);
-    auto const expected = aead_tag(mac_key, aad, ciphertext);
-    wipe(mac_key);
+    auto expected = aead_tag(mac_key, aad, ciphertext);
+    pseudo_random::wipe(mac_key);
 
-    // Every byte is compared, so the time taken does not show where they differ.
+    // Every byte is compared, so the time taken does not show where they
+    // differ. The expected tag is wiped whatever the outcome: a refused frame
+    // must not leave the tag that would have authenticated it.
     uint8_t difference = 0;
     for (size_t i = 0; i < poly1305_tag_size; ++i) {
         difference |= uint8_t(expected[i] ^ received[i]);
     }
+    pseudo_random::wipe(expected);
     if (difference != 0) {
-        return std::nullopt;
+        return std::unexpected(chacha20_poly1305_error::authentication);
     }
     return chacha20_xor(key, 1, nonce, ciphertext);
 }

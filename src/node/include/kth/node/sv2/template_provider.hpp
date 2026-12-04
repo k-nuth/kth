@@ -5,9 +5,15 @@
 #ifndef KTH_NODE_SV2_TEMPLATE_PROVIDER_HPP
 #define KTH_NODE_SV2_TEMPLATE_PROVIDER_HPP
 
+#include <kth/node/sv2/feature.hpp>
+
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <expected>
+#include <functional>
 #include <optional>
+#include <string>
 #include <system_error>
 
 #include <asio/any_io_executor.hpp>
@@ -20,14 +26,19 @@
 #include <kth/blockchain/pools/block_template.hpp>
 #include <kth/domain/chain/script.hpp>
 #include <kth/domain/config/network.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/settings.hpp>
 #include <kth/node/sv2/framing.hpp>
 #include <kth/node/sv2/messages.hpp>
+#include <kth/node/sv2/noise.hpp>
 #include <kth/node/sv2/noise_credentials.hpp>
 
-// Stratum V2 Template Provider and Mining Protocol listener (sv2-spec 05, 07):
-// connection setup and block template flow, over the authenticated
-// Noise transport (sv2-spec 04) unless explicitly disabled by the operator.
+// Stratum V2 Template Provider (sv2-spec 07, Template Distribution Protocol)
+// and Mining Protocol listener (sv2-spec 05): the listener, connection setup
+// and block template flow. With Noise credentials every connection completes
+// the Noise handshake (sv2-spec 04) first and its frames are encrypted;
+// without them frames are plaintext, which is why the listener binds to
+// localhost by default.
 
 namespace kth::blockchain { struct block_chain; }
 
@@ -71,13 +82,24 @@ struct template_provider_session {
     [[nodiscard]]
     result refresh_template(blockchain::mining_template value);
 
-    // The coinbase value of the latest template for the current tip, if any.
+    // The coinbase value of the latest template, while this client's work is
+    // current (has_work_for), if any.
     [[nodiscard]]
     std::optional<uint64_t> coinbase_value() const;
 
     // Retire old work, but remember which issued ids belonged to an old tip.
     // The replaced tip's templates still take solutions until the next tip.
-    void set_tip(hash_digest const& previous);
+    // `height` is the tip's: work is kept only for a tip one block above the
+    // one it was built on, where a block found on it would be a rival.
+    void set_tip(hash_digest const& previous, size_t height);
+
+    // Whether this client holds work for `tip` built for its current
+    // constraints. Not so once the tip changed, even back to this one, or the
+    // constraints did, until the next template is set.
+    [[nodiscard]]
+    bool has_work_for(hash_digest const& tip) const {
+        return work_current_ && previous_ == tip;
+    }
 
     // The latest CoinbaseOutputConstraints from this client, if any. Templates
     // for this connection must leave this room in the coinbase.
@@ -110,6 +132,8 @@ private:
     state state_ = state::awaiting_setup;
     std::optional<coinbase_output_constraints> constraints_;
     std::optional<hash_digest> previous_;
+    size_t tip_height_ = 0;
+    bool work_current_ = false;
     // The latest SetNewPrevHash sent: the one a non-future template relates to.
     std::optional<set_new_prev_hash> activation_;
     std::deque<entry> templates_;
@@ -119,12 +143,43 @@ private:
     uint64_t stale_through_ = 0;
 };
 
-// Accepts Template Distribution and Mining Protocol clients on sv2.bind:sv2.port.
-// Like the JSON-RPC server it runs on the node's executor, with one coroutine
-// per connection, and every socket is owned by one strand.
+// The node's wait: a steady timer on the awaiting coroutine's executor. It
+// ends early when the operation that awaits it is cancelled.
+[[nodiscard]] ::asio::awaitable<void> steady_wait(std::chrono::steady_clock::duration duration);
+
+// The clocks a Template Provider reads. The node's are the system clock, the
+// steady clock and steady timers. A test passes its own, so that a
+// certificate ends and a deadline passes when the test says, not when time
+// has passed.
+struct template_provider_clock {
+    // The time certificates are checked and signed at, in U32 seconds
+    // (sv2-spec 4.5.2).
+    std::function<std::expected<uint32_t, noise_error>()> now = noise_clock;
+    // Completes once `duration` has passed.
+    std::function<::asio::awaitable<void>(std::chrono::steady_clock::duration)> wait = steady_wait;
+    // The time `wait` counts in, for a deadline set before anything waits for
+    // it: a look for higher fees is due an interval after the latest
+    // template fetch, however much later the mempool changes.
+    std::function<std::chrono::steady_clock::time_point()> steady_now
+        = [] { return std::chrono::steady_clock::now(); };
+};
+
+// Accepts Template Distribution and Mining Protocol clients on
+// sv2.bind:sv2.port. Like the JSON-RPC server it runs on the node's executor,
+// with one coroutine per connection, and every socket is owned by one strand.
 struct template_provider {
+    // `work_changes` is this provider's subscription to the node's
+    // mining::work_changes: each ring has every client's tip read again, and
+    // the mempool for a look for higher fees.
+    // `credentials`, loaded and checked before the node starts, turn Noise on.
+    // `handshakes` computes the key generation and the two ECDH of each Noise
+    // handshake, off the strand that serves every connection: `executor`
+    // when empty, as in the node. `network` is the one sv2.mining.address
+    // must be a cashaddr of.
     template_provider(sv2_settings const& settings, ::asio::any_io_executor executor,
-        blockchain::block_chain& chain,
+        blockchain::block_chain& chain, mining::doorbell& work_changes,
+        std::optional<noise_credentials> credentials = std::nullopt,
+        template_provider_clock clock = {}, ::asio::any_io_executor handshakes = {},
         domain::config::network network = domain::config::network::mainnet);
 
     // Bind the listener and serve connections until stop(). Intended to be
@@ -140,19 +195,51 @@ struct template_provider {
     // May be awaited before run() starts. Cancellation wakes the waiter.
     [[nodiscard]] ::asio::awaitable<uint16_t> wait_until_listening();
 
+    // How long a connection has to complete its setup and send its coinbase
+    // constraints, the Noise handshake included. One that has not by then is
+    // closed: it would hold one of the listener's connections without ever
+    // taking work. Noise does not authenticate the client, so one that
+    // completes the handshake and then stays silent is cut here too. The
+    // provider's clock says when it has passed. A Mining connection sends no
+    // constraints: its setup is complete with SetupConnection.Success, and
+    // sv2.mining.open_channel_timeout_seconds then limits the wait for its
+    // first channel.
+    std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(30);
+
 private:
     ::asio::awaitable<void> run_owned();
-    ::asio::awaitable<void> serve_connection(::asio::ip::tcp::socket& socket);
+    // `closed` is the connection's: it closes it when its inputs end, which
+    // ends its wait for work.
+    ::asio::awaitable<void> serve_connection(::asio::ip::tcp::socket& socket,
+        mining::doorbell& closed);
+    // The responder's side of Noise NX: the client's 64-byte key, then this
+    // provider's 234-byte answer. The keys, or why the handshake failed.
+    ::asio::awaitable<std::expected<noise_keys, std::string>> noise_handshake(
+        ::asio::ip::tcp::socket& socket);
 
     sv2_settings const settings_;
     domain::config::network const network_;
     blockchain::block_chain& chain_;
+    // What sv2.mining.address pays, once run() has decoded it. Unset while the
+    // Mining Protocol is off.
     std::optional<domain::chain::script> payout_;
+    // Taken by each connection; keeps extranonce prefixes apart across them.
     uint64_t next_salt_ = 1;
+    template_provider_clock const clock_;
+    // A handshake's key generation and its two ECDH are posted here, and what
+    // they make is posted back to owner_, which serves every connection.
+    ::asio::any_io_executor handshakes_;
     ::asio::strand<::asio::any_io_executor> owner_;
     ::asio::experimental::concurrent_channel<void(std::error_code, int)> stop_requests_;
     ::asio::experimental::concurrent_channel<void(std::error_code, uint16_t)> listening_;
+    // Wakes the connections when the mining work changes. Rung by run_owned()
+    // on each ring of work_changes_; owner_ serializes every use.
+    mining::work_bell work_;
+    mining::doorbell& work_changes_;
+    // Only owner_ changes it: certificate_at() may sign the certificate again.
+    // The handshakes on handshakes_ read its static key, which never changes.
     std::optional<noise_credentials> credentials_;
+    bool certificate_refusal_logged_ = false;
 };
 
 } // namespace kth::node::sv2
