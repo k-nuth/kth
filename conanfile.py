@@ -624,6 +624,10 @@ class KthRecipe(KnuthConanFileV2):
             infrastructure_defines.append("KTH_WITH_QRENCODE")
         if self.options.jemalloc:
             infrastructure_defines.append("KTH_WITH_JEMALLOC")
+        # The Noise ciphers' headers refuse a consumer without it, as the
+        # in-tree target publishes it.
+        if self.options.sv2 and self.settings.os != "Emscripten":
+            infrastructure_defines.append("KTH_WITH_SV2")
         self.cpp_info.components["infrastructure"].defines = infrastructure_defines + sigverify_defines
         # Infrastructure directly uses GMP for big_number, independently of consensus.
         self.cpp_info.components["infrastructure"].requires = [
