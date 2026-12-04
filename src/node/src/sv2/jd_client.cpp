@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <format>
 #include <limits>
 #include <stdexcept>
 #include <stop_token>
@@ -154,7 +153,7 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         mining::coinbase_tag_bytes(settings.coinbase_tag))
     , coinbase_tag_(mining::coinbase_tag_bytes(settings.coinbase_tag))
     , tag_operator_(share_chain_operator(settings.coinbase_tag))
-    , tag_node_(std::format("{} {}", kth::client_name, kth::version))
+    , tag_node_(share_chain_node(kth::client_name, kth::version))
     , chain_(chain)
     , work_(work)
     , response_timeout_(settings.jd.response_timeout_seconds)

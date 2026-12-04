@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <format>
+#include <string>
 #include <vector>
 
 #include <kth/node/mining/work.hpp>
@@ -103,6 +105,33 @@ std::string share_chain_operator(std::string_view coinbase_tag) {
         return std::string(unknown_operator);
     }
     return std::string(name);
+}
+
+std::string share_chain_node(std::string_view software, std::string_view version) {
+    auto const room = max_share_chain_node;
+    auto const trim_end = [](std::string_view text) {
+        auto const last = text.find_last_not_of(' ');
+        return last == std::string_view::npos ? std::string_view{} : text.substr(0, last + 1);
+    };
+    std::string line(software);
+    if ( ! version.empty()) {
+        if ( ! line.empty()) line += ' ';
+        line += version;
+    }
+    if (line.size() > room) {
+        // As a pool fits its own node line: the version stays whole and the
+        // name is cut; when the version alone leaves the name no room, the
+        // whole line is cut. ASCII alone passes the name rules, so a byte is
+        // a character here.
+        auto const name_room = room > version.size() + 1 ? room - version.size() - 1 : 0;
+        auto const name = trim_end(software.substr(0, name_room));
+        line = ! version.empty() && ! name.empty()
+            ? std::format("{} {}", name, version)
+            : std::string(trim_end(std::string_view(line).substr(0, room)));
+    }
+    if ( ! line.empty() && share_chain_name(line, room)) return line;
+    if ( ! software.empty() && share_chain_name(software, room)) return std::string(software);
+    return std::string(unknown_operator);
 }
 
 std::optional<std::string> share_chain_line(data_chunk const& coinbase_tx_prefix,

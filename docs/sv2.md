@@ -400,12 +400,13 @@ within it ends the attempt, as a pool that does not answer does.
 A pool that runs a share chain (P2Pool v2) names the chain in the coinbase tag
 of the jobs it builds: one data push of lines split by 0x0F, `P2Poolv2`, an
 operator line, a node line and a chain line. Explorers attribute a block to the
-share chain by that tag, and a pool may refuse a declared job with
-`invalid-coinbase-tag` unless the declared scriptSig carries such a tag after
-the height, with its own chain line. While the pool's latest job carries one,
-each declaration writes the tag
+share chain by that tag. A declared job without such a tag after the height,
+with the pool's own chain line, is still installed, but its blocks are not
+attributed to the chain; older P2Pool v2 builds refuse it with
+`invalid-coinbase-tag`. While the pool's latest job carries one, each
+declaration writes the tag
 
-    P2Poolv2 0x0F <sv2.coinbase_tag> 0x0F Knuth <version> 0x0F <chain line>
+    P2Poolv2 0x0F <operator line> 0x0F Knuth <version> 0x0F <chain line>
 
 as one data push right after the BIP34 height, in place of `sv2.coinbase_tag`.
 The chain line is copied from the pool's job, never computed by the node. The
@@ -416,7 +417,9 @@ A `sv2.coinbase_tag` is never refused for them: the spaces at its ends are
 dropped and a longer one is cut to 24 characters, and one that still breaks
 them is left out. An empty or left-out `sv2.coinbase_tag` gives the operator
 line `Unknown`, so the line always names someone; a cut or left-out one is
-logged as a warning. A declaration keeps the tag it started with, so
+logged as a warning. The node line is filled from the build: a longer one keeps
+the version whole and cuts the name, and one the rules leave out gives `Knuth`,
+so it is never empty either. A declaration keeps the tag it started with, so
 a payout request and the job built from its answer carry the same bytes. A
 pool whose jobs carry no such tag gets `sv2.coinbase_tag`, as before.
 

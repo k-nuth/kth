@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <kth/node/mining/work.hpp>
 #include <kth/node/sv2/jd_coinbase_tag.hpp>
@@ -217,6 +218,37 @@ TEST_CASE("sv2 JD fits sv2.coinbase_tag to the operator line and never refuses i
             auto const line = share_chain_operator(text);
             REQUIRE_FALSE(line.empty());
             REQUIRE(share_chain_name(line, max_share_chain_operator));
+        }
+    }
+}
+
+TEST_CASE("sv2 JD fills the node line from the node software and never leaves it empty", "[sv2 jd]") {
+    SECTION("the software and its version, as they are when they fit") {
+        REQUIRE(share_chain_node("Knuth", "0.81.0") == "Knuth 0.81.0");
+        REQUIRE(share_chain_node("Knuth", "0.0.0-dev") == "Knuth 0.0.0-dev");
+        REQUIRE(share_chain_node("Knuth", "") == "Knuth");
+    }
+    SECTION("a longer line keeps the version whole and cuts the name") {
+        REQUIRE(share_chain_node("Bitcoin Cash Node", "29.2.1") == "Bitcoin Cash Nod 29.2.1");
+    }
+    SECTION("a version that leaves the name no room is cut with the line") {
+        REQUIRE(share_chain_node("Knuth", "1.7.0-nightly.2026-12-04") == "Knuth 1.7.0-nightly.202");
+    }
+    SECTION("a line the name rules leave out gives the software, then the unknown name") {
+        REQUIRE(share_chain_node("Knuth", "0.0.0-dev+abc") == "Knuth");
+        REQUIRE(share_chain_node("Kn/uth", "1+2") == unknown_operator);
+        REQUIRE(share_chain_node("", "") == unknown_operator);
+    }
+    SECTION("the node line always passes the name rules") {
+        using software_version = std::pair<std::string_view, std::string_view>;
+        for (auto const& [software, version] : {software_version{"Knuth", "0.81.0"},
+                 software_version{"Bitcoin Cash Node", "29.2.1"},
+                 software_version{"Knuth", "1.7.0-nightly.2026-12-04"},
+                 software_version{"Knuth", "0.0.0-dev+abc"}, software_version{"", ""}}) {
+            CAPTURE(software, version);
+            auto const line = share_chain_node(software, version);
+            REQUIRE_FALSE(line.empty());
+            REQUIRE(share_chain_name(line, max_share_chain_node));
         }
     }
 }

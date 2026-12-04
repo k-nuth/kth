@@ -1844,9 +1844,9 @@ TEST_CASE("sv2 JD declares the pool's share-chain tag after the height", "[sv2 j
     auto const tip = chain->chain().chain_view();
     REQUIRE(tip);
 
-    // The node line names this build; one the pool's rules refuse is left empty.
-    auto node_line = std::string(kth::client_name) + " " + std::string(kth::version);
-    if ( ! share_chain_name(node_line, max_share_chain_node)) node_line.clear();
+    // The node line names this build, fitted to the pool's rules; never empty.
+    auto const node_line = share_chain_node(kth::client_name, kth::version);
+    REQUIRE(node_line.starts_with(kth::client_name));
     auto const expected = share_chain_text(operator_line, node_line, chain_line);
     auto const declared = tagged ? data_chunk(expected.begin(), expected.end())
         : data_chunk(coinbase_tag.begin(), coinbase_tag.end());

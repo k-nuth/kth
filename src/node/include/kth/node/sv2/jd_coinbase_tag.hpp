@@ -56,6 +56,14 @@ inline constexpr std::string_view unknown_operator = "Unknown";
 // the line always names someone; a tag is never refused.
 [[nodiscard]] std::string share_chain_operator(std::string_view coinbase_tag);
 
+// The node line of a declared tag: the node software and its version, as
+// "Knuth 0.80.0". A line longer than max_share_chain_node keeps the version
+// whole and cuts the name, or is cut whole when the version alone leaves the
+// name no room. A line that breaks the name rules gives the software alone,
+// and a software name that breaks them gives unknown_operator, so the line is
+// never empty.
+[[nodiscard]] std::string share_chain_node(std::string_view software, std::string_view version);
+
 // The chain line of the first share-chain tag in the coinbase scriptSig of a
 // pool's job (NewExtendedMiningJob), or nothing when the job carries none.
 // The scriptSig is read across both parts of the coinbase: the pool writes its
