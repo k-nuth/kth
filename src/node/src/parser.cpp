@@ -407,7 +407,7 @@ void add_settings(CLI::App& app, configuration& cfg) {
         "at start-up and another at the first handshake once less than half of this lifetime is "
         "left.");
     app.add_option("--sv2.coinbase_tag", cfg.sv2.coinbase_tag,
-        "Text written into the coinbase of every block this node builds for miners (at most 40 bytes; default none).");
+        "Text written into the coinbase of every block this node builds for miners (cut to 40 bytes; default none).");
     app.add_option("--sv2.mining.enabled", cfg.sv2.mining.enabled,
         "Accept Mining Protocol clients on the Stratum V2 listener.");
     app.add_option("--sv2.mining.address", cfg.sv2.mining.address,

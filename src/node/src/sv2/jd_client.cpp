@@ -151,8 +151,8 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
     , declaration_session_(jd_peer::declaration, jds_host_, jds_port_,
         settings.jd.user_identity, settings.jd.mode == "full-template")
     , jobs_(settings.jd.user_identity, settings.jd.mode == "full-template",
-        data_chunk(settings.coinbase_tag.begin(), settings.coinbase_tag.end()))
-    , coinbase_tag_(settings.coinbase_tag.begin(), settings.coinbase_tag.end())
+        mining::coinbase_tag_bytes(settings.coinbase_tag))
+    , coinbase_tag_(mining::coinbase_tag_bytes(settings.coinbase_tag))
     , tag_operator_(settings.coinbase_tag)
     , tag_node_(std::format("{} {}", kth::client_name, kth::version))
     , chain_(chain)

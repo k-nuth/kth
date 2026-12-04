@@ -9,8 +9,10 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <spdlog/spdlog.h>
@@ -47,6 +49,24 @@ constexpr size_t b0_64k_limit = 65535;
 // Group ids share the channel-id namespace and must not collide with one
 // (sv2-spec 5.2.3). The high bit marks a group; channel ids stay below it.
 constexpr uint32_t group_bit = 0x80000000u;
+
+std::string_view trim_spaces(std::string_view text) {
+    auto const first = text.find_first_not_of(" \t");
+    if (first == std::string_view::npos) return {};
+    auto const last = text.find_last_not_of(" \t");
+    return text.substr(first, last - first + 1);
+}
+
+// The tag the coinbases carry, a view into `text`.
+std::string_view fitted_coinbase_tag(std::string_view text) {
+    auto const tag = trim_spaces(text);
+    if (tag.size() <= max_coinbase_tag_size) return tag;
+    // A UTF-8 continuation byte (10xxxxxx) at the cut would split the
+    // character before it; that character goes too.
+    size_t end = max_coinbase_tag_size;
+    while (end > 0 && (static_cast<uint8_t>(tag[end]) & 0xc0u) == 0x80u) --end;
+    return trim_spaces(tag.substr(0, end));
+}
 
 bool bad_float(float value) {
     auto const bits = std::bit_cast<uint32_t>(value);
@@ -428,10 +448,20 @@ std::optional<declared_work> make_payout_work(blockchain::mining_template const&
     return work;
 }
 
+data_chunk coinbase_tag_bytes(std::string_view text) {
+    auto const tag = fitted_coinbase_tag(text);
+    return data_chunk(tag.begin(), tag.end());
+}
+
+std::string coinbase_tag_warning(std::string_view text) {
+    auto const whole = trim_spaces(text);
+    auto const tag = fitted_coinbase_tag(text);
+    if (tag.size() == whole.size()) return {};
+    return std::format("sv2.coinbase_tag is {} bytes, more than the {} a coinbase scriptSig "
+        "leaves it; coinbases carry \"{}\"", whole.size(), max_coinbase_tag_size, tag);
+}
+
 std::string mining_startup_reason(sv2_settings const& settings, domain::config::network network) {
-    if (settings.coinbase_tag.size() > max_coinbase_tag_size) {
-        return "sv2.coinbase_tag is longer than 40 bytes";
-    }
     if ( ! settings.mining.enabled) return {};
     if ( ! settings.enabled) return "sv2.mining.enabled requires sv2.enabled";
     if (settings.mining.address.empty()) return "sv2.mining.enabled requires sv2.mining.address";
