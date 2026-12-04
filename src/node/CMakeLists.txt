@@ -394,13 +394,40 @@ if(KTH_WITH_SV2 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     src/sv2/primitives.cpp
     src/sv2/messages.cpp
     src/sv2/connection.cpp
+    src/sv2/extensions.cpp
+    src/sv2/noise.cpp
+    src/sv2/noise_credentials.cpp
     src/sv2/template_provider.cpp
+    src/sv2/mining_messages.cpp
+    src/sv2/mining_session.cpp
+    src/sv2/jd_settings.cpp
+    src/sv2/jd_failover.cpp
+    src/sv2/jd_connection.cpp
+    src/sv2/jd_session.cpp
+    src/sv2/jd_messages.cpp
+    src/sv2/jd_declaration.cpp
+    src/sv2/jd_client.cpp
+    src/mining/work.cpp
+    include/kth/node/detail/noise_file.hpp
     include/kth/node/sv2/feature.hpp
     include/kth/node/sv2/framing.hpp
     include/kth/node/sv2/primitives.hpp
     include/kth/node/sv2/messages.hpp
     include/kth/node/sv2/connection.hpp
-    include/kth/node/sv2/template_provider.hpp)
+    include/kth/node/sv2/extensions.hpp
+    include/kth/node/sv2/noise.hpp
+    include/kth/node/sv2/noise_credentials.hpp
+    include/kth/node/sv2/template_provider.hpp
+    include/kth/node/sv2/mining_messages.hpp
+    include/kth/node/sv2/mining_session.hpp
+    include/kth/node/sv2/jd_settings.hpp
+    include/kth/node/sv2/jd_failover.hpp
+    include/kth/node/sv2/jd_connection.hpp
+    include/kth/node/sv2/jd_session.hpp
+    include/kth/node/sv2/jd_messages.hpp
+    include/kth/node/sv2/jd_declaration.hpp
+    include/kth/node/sv2/jd_client.hpp
+    include/kth/node/mining/work.hpp)
 endif()
 
 # Serving compact block filters to light wallets (Neutrino, BIP157/158). An
@@ -629,10 +656,29 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
       test/sv2_messages.cpp
       test/sv2_configuration.cpp
       test/sv2_connection.cpp
-      test/sv2_template_provider.cpp)
+      test/sv2_extensions.cpp
+      test/sv2_full_node.cpp
+      test/sv2_noise.cpp
+      test/sv2_noise_credentials.cpp
+      test/sv2_template_provider.cpp
+      test/sv2_mining.cpp
+      test/sv2_mining_session.cpp
+      test/sv2_mining_work.cpp
+      test/sv2_jd_settings.cpp
+      test/sv2_jd_failover.cpp
+      test/sv2_jd_connection.cpp
+      test/sv2_jd_session.cpp
+      test/sv2_jd_messages.cpp
+      test/sv2_jd_work.cpp
+      test/sv2_jd_declaration.cpp
+      test/sv2_jd_client.cpp)
     target_include_directories(kth_node_sv2_test PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>)
     target_link_libraries(kth_node_sv2_test PUBLIC ${PROJECT_NAME})
     target_link_libraries(kth_node_sv2_test PRIVATE Catch2::Catch2WithMain)
+    # test/sv2_full_node.cpp runs a node in a child process, as
+    # test/executor_lifecycle.cpp does: this is how it finds the binary.
+    target_compile_definitions(kth_node_sv2_test PRIVATE
+      KTH_NODE_TEST_BINARY="$<TARGET_FILE:kth_node_sv2_test>")
   endif()
 
   include(CTest)
