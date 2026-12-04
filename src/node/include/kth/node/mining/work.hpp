@@ -212,15 +212,22 @@ std::optional<declared_work> make_declared_work(blockchain::mining_template cons
     domain::chain::output::list const& outputs, uint32_t generation,
     data_chunk const& upstream_prefix, uint16_t upstream_extranonce_size);
 
-// ScriptSig bytes before the extranonce for a payout request. BIP34, the
-// generation, and enough padding that the smallest one-output coinbase is 100
-// bytes. The same bytes are declared after the outputs come back.
-[[nodiscard]]
-std::optional<data_chunk> payout_coinbase_prefix(size_t height, uint32_t generation,
-    size_t extranonce_prefix_size, uint16_t extranonce_size);
+// The longest coinbase_script_head Requested Payout Outputs allows. The pool
+// writes the push of a coinbase tag of up to 64 bytes after it, and with a
+// 12-byte extranonce the three fill the 100-byte scriptSig.
+inline constexpr size_t max_coinbase_script_head = 23;
 
-// Outputs may split the coinbase value. `script_prefix` must be the value
-// `payout_coinbase_prefix` returns for this height, generation and extranonce.
+// The coinbase_script_head of a payout request: the BIP34 height push, then
+// the generation as one four-byte data push, so a replacement on the same tip
+// has new hash space and the pool's tag push follows whole pushes. At most
+// 11 bytes. Nothing when the height does not fit the request's U32 field.
+[[nodiscard]]
+std::optional<data_chunk> payout_coinbase_script_head(size_t height, uint32_t generation);
+
+// Outputs may split the coinbase value. `script_prefix` is the scriptSig
+// before the extranonce that the pool answered; the caller checks that it
+// starts with the head it sent. Nothing when the scriptSig would pass 100
+// bytes or the template has no room.
 [[nodiscard]]
 std::optional<declared_work> make_payout_work(blockchain::mining_template const& tmpl,
     domain::chain::output::list const& outputs, uint32_t generation,

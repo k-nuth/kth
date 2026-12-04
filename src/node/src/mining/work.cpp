@@ -40,6 +40,13 @@ constexpr uint32_t diff1_bits = 0x1d00ffffu;
 // BIP34 pushes are at most 8 bytes in the templates this node already serves.
 constexpr size_t bip34_reserve = 8;
 
+// A payout request's head is the height push, then a four-byte push of the
+// generation. The push of a U32 height is at most the opcode and five script
+// number bytes, the fifth for the sign bit of heights from 2^31.
+constexpr size_t max_u32_height_push = 1 + 5;
+constexpr size_t generation_push_size = 1 + sizeof(uint32_t);
+static_assert(max_u32_height_push + generation_push_size <= max_coinbase_script_head);
+
 constexpr size_t max_coinbase_outputs = 256;
 constexpr size_t max_output_bytes = 64 * 1024;
 constexpr size_t b0_64k_limit = 65535;
@@ -220,37 +227,6 @@ share_outcome rejected_share(share_request const& share, std::string_view code) 
     return result;
 }
 
-// Padding is chosen for one minimal output so the prefix can be sent before
-// the pool's outputs exist. Larger outputs only make the transaction longer.
-std::optional<data_chunk> script_prefix_for(size_t height, uint32_t generation,
-    size_t extranonce_prefix_size, uint16_t extranonce_size) {
-    if (extranonce_size > 32 || extranonce_prefix_size > 32
-        || extranonce_prefix_size + size_t{extranonce_size} > 32) {
-        return std::nullopt;
-    }
-    if (height > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return std::nullopt;
-    auto const number = infrastructure::machine::number::from_int(static_cast<int64_t>(height));
-    if ( ! number) return std::nullopt;
-    auto bip34 = domain::machine::operation(number->data()).to_data();
-    if (bip34.empty() || bip34.size() > bip34_reserve) return std::nullopt;
-    auto const job = to_little_endian(generation);
-    // 4 version + 1 input count + 36 outpoint + 1 script length + 4 sequence
-    // + 1 output count + 9 minimal output + 4 locktime.
-    constexpr size_t fixed_min = 4 + 1 + 36 + 1 + 4 + 1 + 9 + 4;
-    auto const unpadded = fixed_min + bip34.size() + job.size()
-        + extranonce_prefix_size + size_t{extranonce_size};
-    size_t const pad = unpadded < 100 ? 100 - unpadded : 0;
-    auto const body = bip34.size() + job.size() + pad + extranonce_prefix_size
-        + size_t{extranonce_size};
-    if (body > coinbase_script_limit || body >= 253) return std::nullopt;
-    data_chunk prefix;
-    prefix.reserve(bip34.size() + job.size() + pad);
-    prefix.insert(prefix.end(), bip34.begin(), bip34.end());
-    prefix.insert(prefix.end(), job.begin(), job.end());
-    prefix.insert(prefix.end(), pad, uint8_t{0});
-    return prefix;
-}
-
 std::optional<coinbase_parts> assemble_fixed_coinbase(data_chunk const& script_prefix,
     data_chunk const& extranonce_prefix, uint16_t extranonce_size,
     domain::chain::output::list const& outputs, uint32_t version, uint32_t sequence,
@@ -352,9 +328,19 @@ std::optional<declared_work> make_declared_work(blockchain::mining_template cons
     return work;
 }
 
-std::optional<data_chunk> payout_coinbase_prefix(size_t height, uint32_t generation,
-    size_t extranonce_prefix_size, uint16_t extranonce_size) {
-    return script_prefix_for(height, generation, extranonce_prefix_size, extranonce_size);
+std::optional<data_chunk> payout_coinbase_script_head(size_t height, uint32_t generation) {
+    // RequestPayoutOutputs.height is a U32, so the head is at most
+    // max_u32_height_push + generation_push_size bytes.
+    if (height > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+    auto const number = infrastructure::machine::number::from_int(int64_t(height));
+    if ( ! number) return std::nullopt;
+    auto head = domain::machine::operation(number->data()).to_data();
+    // One data push: its length, then its bytes. Written raw, the generation
+    // would be read as opcodes, and the pool's tag push after it with them.
+    auto const job = to_little_endian(generation);
+    head.push_back(uint8_t(job.size()));
+    head.insert(head.end(), job.begin(), job.end());
+    return head;
 }
 
 std::optional<declared_work> make_payout_work(blockchain::mining_template const& tmpl,
@@ -374,9 +360,6 @@ std::optional<declared_work> make_payout_work(blockchain::mining_template const&
     for (auto const& tx : tmpl.selection.txs) {
         if ( ! tx) return std::nullopt;
     }
-    auto const expected = script_prefix_for(tmpl.height, generation, upstream_prefix.size(),
-        upstream_extranonce_size);
-    if ( ! expected || *expected != script_prefix) return std::nullopt;
     auto parts = assemble_fixed_coinbase(script_prefix, upstream_prefix, upstream_extranonce_size,
         outputs, version, input_sequence, locktime);
     if ( ! parts || ! within_template(tmpl, parts->size)) return std::nullopt;

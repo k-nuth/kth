@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include <kth/domain/chain/block.hpp>
@@ -111,6 +112,17 @@ sv2::mining_session mining_ready(std::shared_ptr<uint64_t> allocations) {
     setup.max_version = 2;
     REQUIRE_FALSE(mining_process(session, setup).close);
     return session;
+}
+
+// A pool's answered coinbase_prefix: the payout script head, then one push
+// of a share-chain coinbase tag.
+data_chunk answered_prefix(size_t height, uint32_t generation) {
+    std::string_view const tag = "P2Poolv2" "Unknown" "Knuth 1.5.2" "q7x2k8";
+    auto prefix = payout_coinbase_script_head(height, generation);
+    REQUIRE(prefix);
+    prefix->push_back(uint8_t(tag.size()));
+    prefix->insert(prefix->end(), tag.begin(), tag.end());
+    return *prefix;
 }
 
 template <typename Message>
@@ -462,9 +474,8 @@ TEST_CASE("sv2 JD payout work accepts more than 65535 transactions", "[sv2 jd]")
     domain::chain::output::list const split{
         {1, domain::chain::script(data_chunk{0x51}, false), std::nullopt},
         {tmpl.coinbase_value - 1, domain::chain::script(data_chunk{0x52}, false), std::nullopt}};
-    auto const script_prefix = payout_coinbase_prefix(tmpl.height, 7, 0, 24);
-    REQUIRE(script_prefix);
-    auto const work = make_payout_work(tmpl, split, 7, {}, 24, *script_prefix, 2, 0xfffffffeu, 99);
+    auto const script_prefix = answered_prefix(tmpl.height, 7);
+    auto const work = make_payout_work(tmpl, split, 7, {}, 24, script_prefix, 2, 0xfffffffeu, 99);
     REQUIRE(work.has_value());
     REQUIRE(work->merkle_path.size() == 17);
 }
@@ -476,13 +487,12 @@ TEST_CASE("sv2 JD payout work keeps a split coinbase and the committed script", 
         {tmpl.coinbase_value - 1, domain::chain::script(data_chunk{0x52}, false), std::nullopt}};
     data_chunk const pool_prefix(8, 0x12);
     REQUIRE_FALSE(make_declared_work(tmpl, split, 7, pool_prefix, 24));
-    auto const script_prefix = payout_coinbase_prefix(tmpl.height, 7, pool_prefix.size(), 24);
-    REQUIRE(script_prefix);
-    auto const declared = make_payout_work(tmpl, split, 7, pool_prefix, 24, *script_prefix,
+    auto const script_prefix = answered_prefix(tmpl.height, 7);
+    auto const declared = make_payout_work(tmpl, split, 7, pool_prefix, 24, script_prefix,
         2, 0xfffffffeu, 99);
     REQUIRE(declared);
     REQUIRE(declared->fixed_script);
-    REQUIRE(declared->coinbase_prefix == *script_prefix);
+    REQUIRE(declared->coinbase_prefix == script_prefix);
     REQUIRE(declared->coinbase_version == 2);
     REQUIRE(declared->coinbase_input_sequence == 0xfffffffeu);
     REQUIRE(declared->coinbase_locktime == 99);
@@ -510,7 +520,7 @@ TEST_CASE("sv2 JD payout work keeps a split coinbase and the committed script", 
     pool_binding plain{pool_prefix, 24, 7};
     REQUIRE_FALSE(engine.on_pool_template(tmpl, split, solo, plain));
     plain.fixed_script = true;
-    plain.script_prefix = *script_prefix;
+    plain.script_prefix = script_prefix;
     plain.coinbase_version = 2;
     plain.coinbase_input_sequence = 0xfffffffeu;
     plain.coinbase_locktime = 99;
@@ -537,8 +547,8 @@ TEST_CASE("sv2 JD payout work keeps a split coinbase and the committed script", 
     REQUIRE(tx->inputs().front().sequence() == 0xfffffffeu);
     REQUIRE(tx->outputs() == split);
     auto const& script = tx->inputs().front().script().bytes();
-    REQUIRE(script.size() >= script_prefix->size());
-    REQUIRE(std::equal(script_prefix->begin(), script_prefix->end(), script.begin()));
+    REQUIRE(script.size() >= script_prefix.size());
+    REQUIRE(std::equal(script_prefix.begin(), script_prefix.end(), script.begin()));
 
     share_request share;
     share.extended = true;
@@ -550,6 +560,25 @@ TEST_CASE("sv2 JD payout work keeps a split coinbase and the committed script", 
     auto const proof = engine.submit(share);
     REQUIRE(proof.status != share_status::rejected);
     REQUIRE(proof.pool);
+}
+
+TEST_CASE("sv2 JD payout work keeps its scriptSig and extranonce within limits", "[sv2 jd]") {
+    auto const tmpl = mining_template();
+    domain::chain::output::list const split{
+        {1, domain::chain::script(data_chunk{0x51}, false), std::nullopt},
+        {tmpl.coinbase_value - 1, domain::chain::script(data_chunk{0x52}, false), std::nullopt}};
+    // The scriptSig is the pool's prefix and the extranonce: 100 bytes at most.
+    REQUIRE(make_payout_work(tmpl, split, 7, {}, 24, data_chunk(76, 0x51), 2, 0xfffffffeu, 99));
+    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, {}, 24, data_chunk(77, 0x51), 2, 0xfffffffeu, 99));
+
+    // The extranonce prefix and size together are 32 bytes at most, whatever
+    // the prefix the pool answered.
+    auto const prefix = answered_prefix(tmpl.height, 7);
+    REQUIRE(make_payout_work(tmpl, split, 7, data_chunk(8, 0x12), 24, prefix, 2, 0xfffffffeu, 99));
+    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, data_chunk(9, 0x12), 24, prefix, 2, 0xfffffffeu, 99));
+    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, {}, 33, prefix, 2, 0xfffffffeu, 99));
+    REQUIRE_FALSE(make_payout_work(tmpl, split, 7, data_chunk(33, 0x12), jd_min_extranonce_size, prefix,
+        2, 0xfffffffeu, 99));
 }
 
 TEST_CASE("sv2 JD downstream reserve fits an eight-byte pool grant", "[sv2 jd]") {
