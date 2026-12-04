@@ -431,21 +431,33 @@ With the extension on, the same token is allocated first. The length of its
 (full-template) or `SetCustomMiningJob` (coinbase-only) the node sends
 `RequestPayoutOutputs` with that token, `available_payout_value` equal to the
 template's `coinbase_tx_value_remaining`, the template height, previous hash
-and nbits, and `coinbase_prefix` (the coinbase scriptSig bytes before the
-extranonce, the same bytes the job will declare). At most one such request is
-in flight.
+and nbits, and what the pool needs to write the coinbase tag of the job:
+- `coinbase_script_head`, the coinbase scriptSig bytes before the tag: the
+  BIP34 height push, then the declaration's generation as one four-byte data
+  push. It is at most 11 bytes, within the extension's 23.
+- `operator_name`, empty: the node has no setting that names its operator.
+- `node_subversion`, the node's BIP 14 user agent, the `subversion` of
+  `getnetworkinfo`, for example `/Knuth:1.5.2/`.
+
+At most one such request is in flight.
+
+`RequestPayoutOutputs.Success` ends with `coinbase_prefix`, the coinbase
+scriptSig bytes before the extranonce: the head the node sent, then the tag the
+pool wrote. The job declares exactly these bytes, and its scriptSig is
+`coinbase_prefix` followed by the extranonce, with or without the flag below.
+A `coinbase_prefix` that does not start with the head the node sent, a
+scriptSig past 100 bytes, or a coinbase under 100 bytes falls back to solo.
 
 `RequestPayoutOutputs.Success` with `EXACT_OUTPUTS` set (flag bit 0; every
 other bit must be clear) makes the coinbase outputs exactly the returned
 outputs, in that order, and no others. The coinbase uses the returned version,
-input sequence and lock time, and its scriptSig is `coinbase_prefix` followed
-by the extranonce. Without the flag, the returned version, sequence and lock
-time must be zero and are ignored. The coinbase then uses version 1, sequence
-`0xffffffff` and lock time 0, and it includes every returned output. In both
-cases those outputs already sum to the template revenue, so the node does not
-move that revenue into the first output. The serialized outputs must fit the
-token's reservation and must not carry token data. A malformed success falls
-back to solo rather than retrying.
+input sequence and lock time. Without the flag, the returned version, sequence
+and lock time must be zero and are ignored. The coinbase then uses version 1,
+sequence `0xffffffff` and lock time 0, and it includes every returned output.
+In both cases those outputs already sum to the template revenue, so the node
+does not move that revenue into the first output. The serialized outputs must
+fit the token's reservation and must not carry token data. A malformed success
+falls back to solo rather than retrying.
 
 `PayoutOutputsStale` means tokens allocated before the notice are stale. With
 a request in flight, the reply already owed is consumed, then the node

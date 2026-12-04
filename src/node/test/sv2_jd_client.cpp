@@ -55,6 +55,7 @@
 #include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/noise.hpp>
 #include <kth/node/sv2/template_provider.hpp>
+#include <kth/node/user_agent.hpp>
 
 using namespace kth;
 using namespace kth::node::sv2;
@@ -1051,6 +1052,21 @@ struct payout_round {
     downstream_work pooled;
 };
 
+// The head and tag names every payout request carries, and the pool's
+// answer: that head, then one push of a share-chain coinbase tag.
+data_chunk answered_prefix(request_payout_outputs const& request) {
+    auto const head = node::mining::payout_coinbase_script_head(request.height, request.request_id);
+    REQUIRE(head);
+    REQUIRE(request.coinbase_script_head == *head);
+    REQUIRE(request.operator_name.empty());
+    REQUIRE(request.node_subversion == node::get_user_agent({}));
+    std::string_view const tag = "P2Poolv2\x0f" "Unknown\x0f" "Knuth 1.5.2\x0f" "q7x2k8";
+    auto prefix = *head;
+    prefix.push_back(uint8_t(tag.size()));
+    prefix.insert(prefix.end(), tag.begin(), tag.end());
+    return prefix;
+}
+
 payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool full,
     bool exact, size_t height) {
     REQUIRE(height > 0);
@@ -1067,10 +1083,7 @@ payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool fu
     REQUIRE(request.height == height);
     REQUIRE(request.prev_hash == miner.work.prev.prev_hash);
     REQUIRE(request.nbits == miner.work.prev.nbits);
-    auto const prefix = node::mining::payout_coinbase_prefix(height, request.request_id,
-        8, jd_session::min_extranonce_size);
-    REQUIRE(prefix);
-    REQUIRE(request.coinbase_prefix == *prefix);
+    auto const prefix = answered_prefix(request);
 
     request_payout_outputs_success success;
     success.request_id = request.request_id;
@@ -1079,6 +1092,7 @@ payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool fu
     success.coinbase_tx_input_sequence = exact ? 0xfffffffeu : 0u;
     success.coinbase_tx_locktime = exact ? static_cast<uint32_t>(height - 1) : 0u;
     success.coinbase_tx_outputs = reserved;
+    success.coinbase_prefix = prefix;
     fixture.jds.send(success);
 
     declare_mining_job declaration{};
@@ -1102,15 +1116,15 @@ payout_round complete_payout(client_fixture& fixture, miner_link& miner, bool fu
         REQUIRE(tx->inputs().size() == 1);
         REQUIRE(tx->inputs().front().sequence() == (exact ? 0xfffffffeu : 0xffffffffu));
         auto const& script = tx->inputs().front().script().bytes();
-        REQUIRE(script.size() >= prefix->size());
-        REQUIRE(std::equal(prefix->begin(), prefix->end(), script.begin()));
+        REQUIRE(script.size() >= prefix.size());
+        REQUIRE(std::equal(prefix.begin(), prefix.end(), script.begin()));
         fixture.jds.send(declare_mining_job_success{declaration.request_id, {9, 8, 7}});
     }
     auto const custom = fixture.pool.receive<set_custom_mining_job>();
     REQUIRE(custom.channel_id == 7);
     REQUIRE(custom.request_id == request.request_id);
     REQUIRE(custom.mining_job_token == (full ? data_chunk{9, 8, 7} : data_chunk{1, 2, 3}));
-    REQUIRE(custom.coinbase_prefix == *prefix);
+    REQUIRE(custom.coinbase_prefix == prefix);
     REQUIRE(custom.coinbase_tx_version == (exact ? 2u : 1u));
     REQUIRE(custom.coinbase_tx_input_sequence == (exact ? 0xfffffffeu : 0xffffffffu));
     REQUIRE(custom.coinbase_tx_locktime == success.coinbase_tx_locktime);
@@ -1824,10 +1838,7 @@ TEST_CASE("sv2 JD stale payout notice allocates a new token before declaring", "
     auto const request = fixture.jds.receive<request_payout_outputs>();
     REQUIRE(request.request_id == allocation.request_id);
     REQUIRE(request.mining_job_token == data_chunk{1, 2, 3});
-    auto const prefix = node::mining::payout_coinbase_prefix(request.height, request.request_id,
-        8, jd_session::min_extranonce_size);
-    REQUIRE(prefix);
-    REQUIRE(request.coinbase_prefix == *prefix);
+    auto const prefix = answered_prefix(request);
     fixture.jds.send(payout_outputs_stale{});
     request_payout_outputs_success success;
     success.request_id = request.request_id;
@@ -1836,6 +1847,7 @@ TEST_CASE("sv2 JD stale payout notice allocates a new token before declaring", "
     success.coinbase_tx_input_sequence = 0xfffffffeu;
     success.coinbase_tx_locktime = request.height == 0 ? 0 : request.height - 1;
     success.coinbase_tx_outputs = reserved;
+    success.coinbase_prefix = prefix;
     fixture.jds.send(success);
     auto const again = fixture.jds.receive<allocate_mining_job_token>();
     REQUIRE(again.request_id == request.request_id + 1);

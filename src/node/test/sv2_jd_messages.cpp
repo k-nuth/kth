@@ -304,7 +304,8 @@ TEST_CASE("sv2 jd extension negotiation and payout output messages keep their fi
     REQUIRE(over.serialized_size() == 2 + 2 + 2 * (b0_64k_max + 1));
     require_refused(over);
 
-    // request id, token, value, height, prev hash, nbits, coinbase prefix.
+    // request id, token, value, height, prev hash, nbits, coinbase script
+    // head, operator name, node subversion.
     request_payout_outputs request;
     request.request_id = 0x04030201u;
     request.mining_job_token = {0xaa, 0xbb};
@@ -312,7 +313,9 @@ TEST_CASE("sv2 jd extension negotiation and payout output messages keep their fi
     request.height = 101;
     request.prev_hash = marked_hash(1);
     request.nbits = 0x207fffffu;
-    request.coinbase_prefix = {0x03, 0x65};
+    request.coinbase_script_head = {0x01, 0x65, 0x04, 0x01, 0x00, 0x00, 0x00};
+    request.operator_name = "Op";
+    request.node_subversion = "/Knuth:1.5.2/";
     data_chunk const payout_bytes{
         0x01, 0x02, 0x03, 0x04,
         0x02, 0xaa, 0xbb,
@@ -323,7 +326,9 @@ TEST_CASE("sv2 jd extension negotiation and payout output messages keep their fi
         0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
         0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
         0xff, 0xff, 0x7f, 0x20,
-        0x02, 0x03, 0x65};
+        0x07, 0x01, 0x65, 0x04, 0x01, 0x00, 0x00, 0x00,
+        0x02, 'O', 'p',
+        0x0d, '/', 'K', 'n', 'u', 't', 'h', ':', '1', '.', '5', '.', '2', '/'};
     REQUIRE(to_data_chunk(request) == payout_bytes);
     auto const payout = require_codec(request);
     REQUIRE(payout.request_id == request.request_id);
@@ -332,9 +337,22 @@ TEST_CASE("sv2 jd extension negotiation and payout output messages keep their fi
     REQUIRE(payout.height == 101);
     REQUIRE(payout.prev_hash == request.prev_hash);
     REQUIRE(payout.nbits == request.nbits);
-    REQUIRE(payout.coinbase_prefix == request.coinbase_prefix);
+    REQUIRE(payout.coinbase_script_head == request.coinbase_script_head);
+    REQUIRE(payout.operator_name == "Op");
+    REQUIRE(payout.node_subversion == "/Knuth:1.5.2/");
+    // Empty names are a zero length each, not left out.
+    auto unnamed = request;
+    unnamed.operator_name.clear();
+    unnamed.node_subversion.clear();
+    auto const unnamed_bytes = to_data_chunk(unnamed);
+    REQUIRE(unnamed_bytes.size() == payout_bytes.size() - 2 - 13);
+    REQUIRE(data_chunk(unnamed_bytes.end() - 2, unnamed_bytes.end()) == data_chunk{0x00, 0x00});
+    auto const empty_names = require_codec(unnamed);
+    REQUIRE(empty_names.operator_name.empty());
+    REQUIRE(empty_names.node_subversion.empty());
 
-    // Five U32 fields, then a U16 length and the output bytes.
+    // Five U32 fields, a U16 length and the output bytes, then a U8 length
+    // and the coinbase prefix.
     request_payout_outputs_success success;
     success.request_id = 7;
     success.flags = exact_outputs_flag;
@@ -342,6 +360,7 @@ TEST_CASE("sv2 jd extension negotiation and payout output messages keep their fi
     success.coinbase_tx_input_sequence = 0xfffffffeu;
     success.coinbase_tx_locktime = 100;
     success.coinbase_tx_outputs = {0x51};
+    success.coinbase_prefix = {0x01, 0x65, 0x04, 0x01, 0x00, 0x00, 0x00, 0x02, 'P', '2'};
     REQUIRE(to_data_chunk(success) == data_chunk{
         0x07, 0x00, 0x00, 0x00,
         0x01, 0x00, 0x00, 0x00,
@@ -349,13 +368,19 @@ TEST_CASE("sv2 jd extension negotiation and payout output messages keep their fi
         0xfe, 0xff, 0xff, 0xff,
         0x64, 0x00, 0x00, 0x00,
         0x01, 0x00,
-        0x51});
+        0x51,
+        0x0a, 0x01, 0x65, 0x04, 0x01, 0x00, 0x00, 0x00, 0x02, 'P', '2'});
     auto const paid = require_codec(success);
     REQUIRE(paid.flags == exact_outputs_flag);
     REQUIRE(paid.coinbase_tx_version == 2);
     REQUIRE(paid.coinbase_tx_input_sequence == 0xfffffffeu);
     REQUIRE(paid.coinbase_tx_locktime == 100);
     REQUIRE(paid.coinbase_tx_outputs == success.coinbase_tx_outputs);
+    REQUIRE(paid.coinbase_prefix == success.coinbase_prefix);
+    // A success without the prefix, as one built before this field, is cut short.
+    auto const without_prefix = to_data_chunk(success);
+    REQUIRE_FALSE(from_data_chunk<request_payout_outputs_success>(
+        byte_span(without_prefix).first(without_prefix.size() - 1 - success.coinbase_prefix.size())).has_value());
 
     auto const stale_error = require_codec(request_payout_outputs_error{7,
         std::string(error_stale_payout_outputs)});
@@ -369,18 +394,24 @@ TEST_CASE("sv2 jd extension negotiation and payout output messages keep their fi
 
     auto maximum_request = request;
     maximum_request.mining_job_token.resize(b0_255_max);
-    maximum_request.coinbase_prefix.resize(b0_255_max);
+    maximum_request.coinbase_script_head.resize(b0_255_max);
+    maximum_request.operator_name.resize(b0_255_max, 'o');
+    maximum_request.node_subversion.resize(b0_255_max, 'n');
     REQUIRE(from_data_chunk<request_payout_outputs>(to_data_chunk(maximum_request)).has_value());
     auto maximum_success = success;
     maximum_success.coinbase_tx_outputs.resize(b0_64k_max);
+    maximum_success.coinbase_prefix.resize(b0_255_max);
     REQUIRE(from_data_chunk<request_payout_outputs_success>(to_data_chunk(maximum_success)).has_value());
     REQUIRE(from_data_chunk<request_payout_outputs_error>(to_data_chunk(
         request_payout_outputs_error{1, std::string(b0_255_max, 'e')})).has_value());
 
     auto invalid_request = request;
     SECTION("oversized token") { invalid_request.mining_job_token.resize(b0_255_max + 1); }
-    SECTION("oversized prefix") { invalid_request.coinbase_prefix.resize(b0_255_max + 1); }
+    SECTION("oversized script head") { invalid_request.coinbase_script_head.resize(b0_255_max + 1); }
+    SECTION("oversized operator name") { invalid_request.operator_name.resize(b0_255_max + 1, 'o'); }
+    SECTION("oversized node subversion") { invalid_request.node_subversion.resize(b0_255_max + 1, 'n'); }
     require_refused(invalid_request);
-    require_refused(request_payout_outputs_success{1, 0, 0, 0, 0, data_chunk(b0_64k_max + 1)});
+    require_refused(request_payout_outputs_success{1, 0, 0, 0, 0, data_chunk(b0_64k_max + 1), {}});
+    require_refused(request_payout_outputs_success{1, 0, 0, 0, 0, {}, data_chunk(b0_255_max + 1)});
     require_refused(request_payout_outputs_error{1, std::string(b0_255_max + 1, 'e')});
 }
