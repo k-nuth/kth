@@ -8,9 +8,11 @@
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <kth/domain/chain/input.hpp>
@@ -131,6 +133,97 @@ chain::output make_bch_output(uint64_t amount, payment_address const& addr) {
 
 chain::output make_token_output(uint64_t bch_amount, payment_address const& addr, token_data_t token) {
     return chain::output{bch_amount, make_p2pkh_script(addr), std::move(token)};
+}
+
+// -- Template planning helpers --
+
+// Serialized size of a P2PKH output: approx_output_size without a token.
+// A token-carrying output also holds the token prefix byte and the token
+// payload in its script, which approx_output_size does not count.
+size_t output_size(token_data_opt const& td) {
+    if ( ! td.has_value()) {
+        return approx_output_size;
+    }
+    size_t const p2pkh_script_size = 25;
+    size_t const script_size = 1 + token::encoding::serialized_size(*td) + p2pkh_script_size;
+    size_t const script_size_varint = script_size < 253 ? 1 : 3;
+    return 8 + script_size_varint + script_size;
+}
+
+// An output of a template before it is built.
+struct planned_output {
+    uint64_t amount;
+    payment_address address;
+    token_data_opt token;
+};
+
+// The BCH the planned outputs carry and their serialized size.
+struct planned_cost {
+    uint64_t amount = 0;
+    size_t size = 0;
+};
+
+planned_cost cost_of(std::vector<planned_output> const& outputs) {
+    planned_cost cost;
+    for (auto const& out : outputs) {
+        cost.amount += out.amount;
+        cost.size += output_size(out.token);
+    }
+    return cost;
+}
+
+// One output of token_dust_limit to `change_address` for each collateral
+// fungible total and each collateral NFT of the selection. Spending a UTXO
+// without them would burn its tokens.
+void plan_collateral(coin_selection_result const& sel, payment_address const& change_address,
+                     std::vector<planned_output>& outputs) {
+    for (auto const& [category, amount] : sel.collateral_fts) {
+        outputs.push_back({token_dust_limit, change_address, token_data_t{category, fungible{amount_t(amount)}}});
+    }
+    for (auto const& token : sel.collateral_nfts) {
+        outputs.push_back({token_dust_limit, change_address, token});
+    }
+}
+
+// Builds a template that spends the selected UTXOs into the planned outputs,
+// adding BCH change to `change_address` when what is left after the fee of
+// its own output is not below bch_dust_limit; less is left to the fee.
+// Precondition: the selection covers the planned outputs and their fee.
+tx_template_result build_template(std::vector<utxo> const& available_utxos,
+                                  coin_selection_result const& sel,
+                                  std::vector<planned_output> outputs,
+                                  payment_address const& change_address) {
+    auto const cost = cost_of(outputs);
+    size_t const size_with_change = base_tx_size
+        + (sel.selected_indices.size() * approx_input_size)
+        + cost.size + approx_output_size;
+    uint64_t const fee_with_change = size_with_change * sats_per_byte;
+    if (sel.total_selected_bch >= cost.amount + fee_with_change + bch_dust_limit) {
+        outputs.push_back({sel.total_selected_bch - cost.amount - fee_with_change, change_address, std::nullopt});
+    }
+
+    chain::transaction::ins inputs;
+    std::vector<uint32_t> selected_utxo_indices;
+    for (auto const idx : sel.selected_indices) {
+        inputs.push_back(make_placeholder_input(available_utxos[idx].point()));
+        selected_utxo_indices.push_back(uint32_t(idx));
+    }
+
+    chain::transaction::outs outs;
+    payment_address::list output_addresses;
+    std::vector<uint64_t> output_amounts;
+    for (auto& out : outputs) {
+        outs.emplace_back(out.amount, make_p2pkh_script(out.address), std::move(out.token));
+        output_addresses.push_back(out.address);
+        output_amounts.push_back(out.amount);
+    }
+
+    return std::make_tuple(
+        chain::transaction(tx_version, tx_locktime, std::move(inputs), std::move(outs)),
+        std::move(selected_utxo_indices),
+        std::move(output_addresses),
+        std::move(output_amounts)
+    );
 }
 
 } // anonymous namespace
@@ -654,11 +747,6 @@ create_tx_template(
     size_t const outputs_size = output_count * approx_output_size;
 
     // Select UTXOs for BCH only, using clean mode (never touches token UTXOs).
-    // WARNING: if category is changed from bch_id to a token, or if strategy
-    // is changed to mixed, collateral token outputs will be created but their
-    // BCH cost (token_dust_limit each) is not deducted from the change
-    // calculation, producing an invalid transaction.
-    // See: https://github.com/k-nuth/kth/issues/206
     auto const selection = send_all
         ? select_utxos_send_all(available_utxos, outputs_size, bch_id)
         : select_utxos(available_utxos, amount_to_send, outputs_size, bch_id, coin_selection_strategy::clean);
@@ -703,9 +791,20 @@ create_tx_template(
     output_addresses.push_back(destination_address);
     output_amounts.push_back(effective_amount);
 
+    // Collateral token change outputs (tokens picked up incidentally). Each
+    // carries token_dust_limit of BCH, and their size adds to the fee; both
+    // come out of the change, or the outputs would spend more than the inputs.
+    std::vector<planned_output> collateral;
+    plan_collateral(sel, change_addresses[0], collateral);
+    auto const collateral_cost = cost_of(collateral);
+    uint64_t const collateral_bch = collateral_cost.amount + (collateral_cost.size * sats_per_byte);
+    if (sel.total_selected_bch < effective_amount + estimated_fee + collateral_bch) {
+        return std::unexpected(error::insufficient_amount);
+    }
+
     // Change outputs (only when not send_all).
     if ( !send_all) {
-        uint64_t const total_change = sel.total_selected_bch - (effective_amount + estimated_fee);
+        uint64_t const total_change = sel.total_selected_bch - (effective_amount + estimated_fee + collateral_bch);
 
         // If total change is below dust, absorb it as extra fee.
         if (total_change >= bch_dust_limit) {
@@ -727,22 +826,10 @@ create_tx_template(
         }
     }
 
-    // Collateral token change outputs (tokens picked up incidentally).
-    if ( !sel.collateral_fts.empty() || !sel.collateral_nfts.empty()) {
-        auto const& change_address = change_addresses[0];
-
-        for (auto const& [category, amount] : sel.collateral_fts) {
-            token_data_t td{category, fungible{amount_t(amount)}};
-            outputs.push_back(make_token_output(token_dust_limit, change_address, std::move(td)));
-            output_addresses.push_back(change_address);
-            output_amounts.push_back(token_dust_limit);
-        }
-
-        for (auto const& token : sel.collateral_nfts) {
-            outputs.push_back(make_token_output(token_dust_limit, change_address, token));
-            output_addresses.push_back(change_address);
-            output_amounts.push_back(token_dust_limit);
-        }
+    for (auto& out : collateral) {
+        outputs.push_back(make_token_output(out.amount, out.address, std::move(*out.token)));
+        output_addresses.push_back(out.address);
+        output_amounts.push_back(out.amount);
     }
 
     return std::make_tuple(
@@ -769,6 +856,152 @@ create_tx_template(
         make_change_ratios(change_addresses.size()),
         selection_algo
     );
+}
+
+// ---------------------------------------------------------------------------
+// 6. create_token_tx_template
+// ---------------------------------------------------------------------------
+
+std::expected<tx_template_result, std::error_code>
+create_token_tx_template(
+    std::vector<chain::utxo> const& available_utxos,
+    hash_digest const& token_category,
+    uint64_t token_amount,
+    payment_address const& destination_address,
+    payment_address const& change_address,
+    uint64_t destination_satoshis,
+    coin_selection_strategy strategy
+) {
+    if (available_utxos.empty()) {
+        return std::unexpected(error::empty_utxo_list);
+    }
+    if (token_category == bch_id) {
+        return std::unexpected(error::token_invalid_category);
+    }
+    // A fungible amount is a VM number: 1 to INT64_MAX.
+    if (token_amount == 0 || token_amount > uint64_t(std::numeric_limits<int64_t>::max())) {
+        return std::unexpected(error::token_amount_overflow);
+    }
+    if (destination_satoshis < token_dust_limit || destination_satoshis > max_money()) {
+        return std::unexpected(error::insufficient_amount);
+    }
+
+    // Tell a wallet short of the token from one short of BCH.
+    uint64_t available_tokens = 0;
+    for (auto const& u : available_utxos) {
+        if (available_tokens >= token_amount) break;
+        if (has_target_fungible(u, token_category)) {
+            available_tokens += get_fungible_amount(u);
+        }
+    }
+    if (available_tokens < token_amount) {
+        return std::unexpected(error::token_fungible_insufficient);
+    }
+
+    // The selection reserves token_dust_limit for one token output and counts
+    // `outputs_size` bytes of outputs, but the outputs depend on the UTXOs it
+    // picks: token change, and in mixed mode collateral. So it is asked again,
+    // for what the planned outputs and their fee need, until the inputs cover
+    // them. In clean mode the token UTXOs do not depend on the BCH asked for,
+    // so the second selection is the last. In mixed mode a selection that
+    // asks for more picks more UTXOs or fails, so the rounds are bounded by
+    // the UTXO count.
+    token_data_t const sent{token_category, fungible{amount_t(token_amount)}};
+    uint64_t bch_amount = destination_satoshis - token_dust_limit;
+    size_t outputs_size = output_size(sent) + approx_output_size;
+
+    for (size_t round = 0; round <= available_utxos.size(); ++round) {
+        auto const selection = select_utxos_both(
+            available_utxos, bch_amount, token_category, token_amount, outputs_size, strategy);
+        if ( ! selection) {
+            return std::unexpected(selection.error());
+        }
+        auto const& sel = *selection;
+
+        std::vector<planned_output> outputs;
+        outputs.push_back({destination_satoshis, destination_address, sent});
+        if (sel.total_selected_token > token_amount) {
+            outputs.push_back({token_dust_limit, change_address,
+                token_data_t{token_category, fungible{amount_t(sel.total_selected_token - token_amount)}}});
+        }
+        plan_collateral(sel, change_address, outputs);
+
+        auto const cost = cost_of(outputs);
+        size_t const size_without_change = base_tx_size
+            + (sel.selected_indices.size() * approx_input_size) + cost.size;
+        if (sel.total_selected_bch >= cost.amount + (size_without_change * sats_per_byte)) {
+            return build_template(available_utxos, sel, std::move(outputs), change_address);
+        }
+
+        // Ask for the planned outputs, BCH change included.
+        bch_amount = cost.amount - token_dust_limit;
+        outputs_size = cost.size + approx_output_size;
+    }
+    return std::unexpected(error::insufficient_amount);
+}
+
+// ---------------------------------------------------------------------------
+// 7. create_nft_tx_template
+// ---------------------------------------------------------------------------
+
+std::expected<tx_template_result, std::error_code>
+create_nft_tx_template(
+    std::vector<chain::utxo> const& available_utxos,
+    chain::output_point const& nft_outpoint,
+    payment_address const& destination_address,
+    payment_address const& change_address,
+    uint64_t destination_satoshis
+) {
+    if (available_utxos.empty()) {
+        return std::unexpected(error::empty_utxo_list);
+    }
+    if (destination_satoshis < token_dust_limit || destination_satoshis > max_money()) {
+        return std::unexpected(error::insufficient_amount);
+    }
+
+    auto const nft_utxo = std::find_if(available_utxos.begin(), available_utxos.end(),
+        [&](utxo const& u) { return u.point() == nft_outpoint; });
+    if (nft_utxo == available_utxos.end()) {
+        return std::unexpected(error::utxo_not_found);
+    }
+    if ( ! nft_utxo->token_data().has_value() || ! has_nft(*nft_utxo->token_data())) {
+        return std::unexpected(error::token_invalid_category);
+    }
+    auto const& token = *nft_utxo->token_data();
+    auto const& nft = get_nft(token);
+
+    // The NFT goes to the destination alone; the fungible amount of a
+    // both_kinds UTXO goes back as token change, or it would be burned.
+    std::vector<planned_output> outputs;
+    outputs.push_back({destination_satoshis, destination_address, token_data_t{token.id, nft}});
+    if (std::holds_alternative<both_kinds>(token.data)) {
+        outputs.push_back({token_dust_limit, change_address,
+            token_data_t{token.id, std::get<both_kinds>(token.data).fungible_part}});
+    }
+    auto const cost = cost_of(outputs);
+
+    coin_selection_result sel{};
+    sel.selected_indices.push_back(size_t(nft_utxo - available_utxos.begin()));
+    sel.total_selected_bch = nft_utxo->amount();
+
+    // BCH-only UTXOs pay what the NFT UTXO cannot. select_utxos counts the
+    // fee of the inputs it selects, so the NFT input, the planned outputs and
+    // the BCH change are passed as its outputs size. It never selects the NFT
+    // UTXO again: clean selection skips token UTXOs.
+    size_t const size_alone = base_tx_size + approx_input_size + cost.size;
+    if (sel.total_selected_bch < cost.amount + (size_alone * sats_per_byte)) {
+        uint64_t const missing = cost.amount - std::min(cost.amount, sel.total_selected_bch);
+        auto const fee_utxos = select_utxos(available_utxos, missing,
+            approx_input_size + cost.size + approx_output_size, bch_id, coin_selection_strategy::clean);
+        if ( ! fee_utxos) {
+            return std::unexpected(fee_utxos.error());
+        }
+        sel.total_selected_bch += fee_utxos->total_selected_bch;
+        sel.selected_indices.insert(sel.selected_indices.end(),
+            fee_utxos->selected_indices.begin(), fee_utxos->selected_indices.end());
+    }
+
+    return build_template(available_utxos, sel, std::move(outputs), change_address);
 }
 
 } // namespace kth::domain::wallet
