@@ -295,6 +295,8 @@ void add_settings(CLI::App& app, configuration& cfg) {
 #endif
 
     // [node]
+    app.add_option("--node.mmr_index",             cfg.chain.mmr_index,
+        "Maintain the connected-chain MMR index and serve Simplified Header Verification proofs.");
     // Known to every build: a build without the feature refuses it (see
     // check_bloom_filters) rather than ignore it in a configuration file.
     app.add_option("--node.bloom_filters",         cfg.node.bloom_filters,

@@ -196,6 +196,49 @@ TEST_CASE("render_block_header serializes the verbose header fields", "[rpc quer
         R"("time":1000,"bits":"1d00ffff","nonce":42})");
 }
 
+TEST_CASE("SHV RPC results preserve wire headers and display hash order", "[rpc query][shv]") {
+    auto const genesis = domain::chain::block::genesis_regtest();
+    auto const& header = genesis.header();
+    auto const root = domain::chain::hash(header);
+    hash_digest sibling{};
+    sibling.front() = 0x12;
+    sibling.back() = 0xab;
+    hash_digest commitment_hash{};
+    commitment_hash.front() = 0x34;
+    commitment_hash.back() = 0xcd;
+    auto const branch = render_hash_list({sibling});
+    auto const base = std::string(R"({"branch":)") + branch + R"(,"header":")"
+        + header_to_hex(header) + R"(","blockheight":7)";
+    auto const tail = R"(,"commitmenthash":")" + encode_hash(commitment_hash) + R"("})";
+    REQUIRE(render_shv(header, {sibling}, 7, root, commitment_hash, true) ==
+        base + R"(,"root":")" + encode_hash(root) + '"' + tail);
+    REQUIRE(render_shv(header, {sibling}, 7, root, commitment_hash, false) ==
+        base + R"(,"peak":")" + encode_hash(root) + '"' + tail);
+    REQUIRE(branch == std::string("[\"ab") + std::string(60, '0') + "12\"]");
+
+    auto const shv_field = std::string(R"(,"shvroot":")") + encode_hash(root) + '"';
+    block_location loc{
+        .height = 0,
+        .confirmations = 1,
+        .median_time = header.timestamp(),
+        .chain_work = std::nullopt,
+        .next_block_hash = std::nullopt,
+    };
+    auto expected_block = render_block_verbose(genesis, loc, false,
+        domain::config::network::regtest, domain::machine::script_flags::no_rules);
+    REQUIRE(expected_block.find("shvroot") == std::string::npos);
+    expected_block.pop_back();
+    loc.shv_root = root;
+    REQUIRE(render_block_verbose(genesis, loc, false,
+        domain::config::network::regtest, domain::machine::script_flags::no_rules) ==
+        expected_block + shv_field + "}");
+
+    auto expected_header = render_block_header(header, 0, root, /*confirmations*/ 1);
+    expected_header.pop_back();
+    REQUIRE(render_block_header(header, 0, root, /*confirmations*/ 1, std::nullopt, std::nullopt, root) ==
+        expected_header + shv_field + "}");
+}
+
 namespace {
 // One hash, 4423cfd2...0fc3, under each address form used below.
 constexpr auto pkh_script = "76a9144423cfd20e8f5f10863ae31df5634620d36b0fc388ac";
