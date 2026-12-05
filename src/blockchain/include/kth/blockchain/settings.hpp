@@ -208,6 +208,11 @@ struct KB_API settings {
     // -upgrade13activationtime): activation MTP. A draft, scheduled on no
     // network, so the default is "never". The PQ-Tempnet (a fork of chipnet)
     // runs it from 1794744000.
+    //
+    // It has to be set from the first start on such a network. The node stores
+    // the blocks it rejects and nothing clears that record, so a data directory
+    // that met the first hybrid block without the setting stays below that
+    // block, also after the setting is added.
     uint64_t sig_schemes_activation_time = domain::machine::sig_schemes::never_activation_time;
 
     // //????-???-?? network upgrade, defaults to 9999999999: ??? ??, ???? 12:00:00 UTC protocol upgrade
