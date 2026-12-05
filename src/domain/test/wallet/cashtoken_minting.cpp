@@ -773,3 +773,287 @@ TEST_CASE("create_token_burn accepts a message at the OP_RETURN standardness bou
     auto result = create_token_burn(params);
     REQUIRE(result.has_value());
 }
+
+// ===========================================================================
+// Outputs to P2SH and P2SH32 addresses
+// ===========================================================================
+
+namespace {
+
+// An address and the bytes of the output script that pays it.
+struct payee {
+    payment_address address;
+    data_chunk script;
+};
+
+short_hash const key_hash = {{
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+    0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23}};
+
+short_hash const script_hash = {{
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43}};
+
+hash_digest const script_hash_32 = {{
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f}};
+
+// `head`, then `hash`, then `tail`.
+data_chunk script_bytes(data_chunk head, byte_span hash, data_chunk const& tail) {
+    head.insert(head.end(), hash.begin(), hash.end());
+    head.insert(head.end(), tail.begin(), tail.end());
+    return head;
+}
+
+// P2PKH: OP_DUP OP_HASH160 <20 bytes> OP_EQUALVERIFY OP_CHECKSIG.
+payee p2pkh_payee() {
+    return {payment_address::from_shorthash(key_hash, payment_address::mainnet_p2kh).value(),
+            script_bytes({0x76, 0xa9, 0x14}, key_hash, {0x88, 0xac})};
+}
+
+// P2SH (BIP16): OP_HASH160 <20 bytes> OP_EQUAL.
+payee p2sh_payee() {
+    return {payment_address::from_shorthash(script_hash, payment_address::mainnet_p2sh).value(),
+            script_bytes({0xa9, 0x14}, script_hash, {0x87})};
+}
+
+// P2SH32 (CHIP-2022-05): OP_HASH256 <32 bytes> OP_EQUAL.
+payee p2sh32_payee() {
+    return {payment_address::from_hash(script_hash_32, payment_address::mainnet_p2sh).value(),
+            script_bytes({0xaa, 0x20}, script_hash_32, {0x87})};
+}
+
+// A destination and a change address, with a script hash of each size on
+// each side.
+struct payees {
+    payee destination;
+    payee change;
+};
+
+std::vector<payees> script_hash_payees() {
+    return {
+        {p2sh_payee(), p2sh32_payee()},
+        {p2sh32_payee(), p2sh_payee()},
+        {p2sh32_payee(), p2pkh_payee()},
+        {p2pkh_payee(), p2sh32_payee()},
+    };
+}
+
+// What `tx` pays to miners out of `input_value`. A builder that returns
+// change charges a satoshi per byte, with each input at approx_input_size
+// and each output at the size it serializes to.
+uint64_t fee_of(transaction const& tx, uint64_t input_value) {
+    uint64_t output_value = 0;
+    for (auto const& out : tx.outputs()) {
+        output_value += out.value();
+    }
+    return input_value - output_value;
+}
+
+uint64_t fee_at_output_sizes(transaction const& tx) {
+    uint64_t size = base_tx_size + tx.inputs().size() * approx_input_size;
+    for (auto const& out : tx.outputs()) {
+        size += out.serialized_size();
+    }
+    return size * sats_per_byte;
+}
+
+} // anonymous namespace
+
+TEST_CASE("the token output factories pay a script hash address with its own script", "[cashtoken_minting][script_hash]") {
+    for (auto const& destination : {p2sh_payee(), p2sh32_payee()}) {
+        REQUIRE(create_ft_output(destination.address, category_a, 1000, 1500).script().bytes()
+            == destination.script);
+        REQUIRE(create_nft_output(destination.address, category_a, capability_t::mut, data_chunk{0x01}, 1000).script().bytes()
+            == destination.script);
+        REQUIRE(create_combined_token_output(destination.address, category_a, 5000, capability_t::minting, data_chunk{0x01}, 1000).script().bytes()
+            == destination.script);
+    }
+}
+
+TEST_CASE("prepare_genesis_utxo pays script hash addresses with their own scripts and the fee of their sizes", "[cashtoken_minting][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        prepare_genesis_params params{.destination = destination.address};
+        params.utxo = make_bch_utxo(parent_tx_a, 3, 50000);
+        params.change_address = change.address;
+
+        auto result = prepare_genesis_utxo(params);
+
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.outputs().size() == 2);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[1].script().bytes() == change.script);
+        REQUIRE(fee_of(tx, 50000) == fee_at_output_sizes(tx));
+    }
+}
+
+TEST_CASE("prepare_genesis_utxo returns the change to a script hash destination when no change address is given", "[cashtoken_minting][script_hash]") {
+    for (auto const& destination : {p2sh_payee(), p2sh32_payee()}) {
+        prepare_genesis_params params{.destination = destination.address};
+        params.utxo = make_bch_utxo(parent_tx_a, 3, 50000);
+
+        auto result = prepare_genesis_utxo(params);
+
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.outputs().size() == 2);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[1].script().bytes() == destination.script);
+        REQUIRE(fee_of(tx, 50000) == fee_at_output_sizes(tx));
+    }
+}
+
+TEST_CASE("create_token_genesis pays script hash addresses with their own scripts and the fee of their sizes", "[cashtoken_minting][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        token_genesis_params params{.destination = destination.address};
+        params.genesis_utxo = make_bch_utxo(parent_tx_a, 0, 50000);
+        params.ft_amount = 1'000'000;
+        params.change_address = change.address;
+
+        auto result = create_token_genesis(params);
+
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.outputs().size() == 2);
+        REQUIRE(tx.outputs()[0].token_data().has_value());
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[1].script().bytes() == change.script);
+        REQUIRE(fee_of(tx, 50000) == fee_at_output_sizes(tx));
+    }
+}
+
+TEST_CASE("create_token_mint pays script hash addresses with their own scripts and the fee of their sizes", "[cashtoken_minting][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        // The minting NFT goes back to the change address, each minted NFT
+        // to the destination, and no change address is given: the BCH
+        // change follows the minting NFT.
+        token_mint_params params{};
+        params.minting_utxo = make_nft_utxo(
+            parent_tx_a, 0, category_a, capability_t::minting, data_chunk{0x00}, 10000);
+        params.minting_destination = change.address;
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.nfts.push_back({destination.address, data_chunk{0x01}, capability_t::none, 800});
+        params.nfts.push_back({destination.address, data_chunk{0x02}, capability_t::none, 800});
+
+        auto result = create_token_mint(params);
+
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.outputs().size() == 4);
+        REQUIRE(is_minting_nft(tx.outputs()[0].token_data().value()));
+        REQUIRE(tx.outputs()[0].script().bytes() == change.script);
+        REQUIRE(tx.outputs()[1].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[2].script().bytes() == destination.script);
+        REQUIRE_FALSE(tx.outputs()[3].token_data().has_value());
+        REQUIRE(tx.outputs()[3].script().bytes() == change.script);
+        REQUIRE(fee_of(tx, 60000) == fee_at_output_sizes(tx));
+    }
+}
+
+TEST_CASE("create_token_mint returns the bch change to a script hash change address", "[cashtoken_minting][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        token_mint_params params{};
+        params.minting_utxo = make_nft_utxo(
+            parent_tx_a, 0, category_a, capability_t::minting, data_chunk{0x00}, 10000);
+        params.minting_destination = destination.address;
+        params.change_address = change.address;
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.nfts.push_back({destination.address, data_chunk{0x01}, capability_t::none, 800});
+
+        auto result = create_token_mint(params);
+
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.outputs().size() == 3);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[1].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[2].script().bytes() == change.script);
+        REQUIRE(fee_of(tx, 60000) == fee_at_output_sizes(tx));
+    }
+}
+
+TEST_CASE("create_token_transfer pays script hash addresses with their own scripts and the fee of their sizes", "[cashtoken_minting][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        // Fungible units out of a UTXO that also holds an NFT: the units
+        // left and the NFT go to the token change address, each in its own
+        // output, and the BCH change to its own address, here the destination.
+        token_transfer_params params{.destination = destination.address};
+        params.token_utxos.push_back(make_both_utxo(
+            parent_tx_a, 0, category_a, 1000, capability_t::none, data_chunk{0x07}, 800));
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.ft_amount = 300;
+        params.token_change_address = change.address;
+        params.bch_change_address = destination.address;
+
+        auto result = create_token_transfer(params);
+
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.outputs().size() == 4);
+        REQUIRE(get_amount(tx.outputs()[0].token_data().value()) == 300);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(get_amount(tx.outputs()[1].token_data().value()) == 700);
+        REQUIRE(tx.outputs()[1].script().bytes() == change.script);
+        REQUIRE(has_nft(tx.outputs()[2].token_data().value()));
+        REQUIRE(tx.outputs()[2].script().bytes() == change.script);
+        REQUIRE_FALSE(tx.outputs()[3].token_data().has_value());
+        REQUIRE(tx.outputs()[3].script().bytes() == destination.script);
+        REQUIRE(fee_of(tx, 50800) == fee_at_output_sizes(tx));
+    }
+}
+
+TEST_CASE("create_token_transfer returns the bch change to the token change address, or else to the destination", "[cashtoken_minting][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        token_transfer_params params{.destination = destination.address};
+        params.token_utxos.push_back(make_ft_utxo(parent_tx_a, 0, category_a, 1000, 800));
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+
+        // Token change and no BCH change address: both go to the token
+        // change address.
+        params.ft_amount = 300;
+        params.token_change_address = change.address;
+        auto with_token_change = create_token_transfer(params);
+        REQUIRE(with_token_change.has_value());
+        auto const& split = with_token_change->transaction;
+        REQUIRE(split.outputs().size() == 3);
+        REQUIRE(split.outputs()[1].script().bytes() == change.script);
+        REQUIRE(split.outputs()[2].script().bytes() == change.script);
+        REQUIRE(fee_of(split, 50800) == fee_at_output_sizes(split));
+
+        // Every unit sent and no change address at all: the BCH change goes
+        // to the destination.
+        params.ft_amount = 1000;
+        params.token_change_address = std::nullopt;
+        auto without_change_address = create_token_transfer(params);
+        REQUIRE(without_change_address.has_value());
+        auto const& whole = without_change_address->transaction;
+        REQUIRE(whole.outputs().size() == 2);
+        REQUIRE(whole.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(whole.outputs()[1].script().bytes() == destination.script);
+        REQUIRE(fee_of(whole, 50800) == fee_at_output_sizes(whole));
+    }
+}
+
+TEST_CASE("create_token_burn pays script hash addresses with their own scripts and the fee of their sizes", "[cashtoken_minting][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        token_burn_params params{.destination = destination.address};
+        params.token_utxo = make_ft_utxo(parent_tx_a, 0, category_a, 1000, 800);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.burn_ft_amount = 300;
+        params.message = std::string{"partial burn"};
+        params.change_address = change.address;
+
+        auto result = create_token_burn(params);
+
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+
+        // The units that are left, the message, the BCH change.
+        REQUIRE(tx.outputs().size() == 3);
+        REQUIRE(get_amount(tx.outputs()[0].token_data().value()) == 700);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[2].script().bytes() == change.script);
+        REQUIRE(fee_of(tx, 50800) == fee_at_output_sizes(tx));
+    }
+}

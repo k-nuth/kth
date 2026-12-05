@@ -17,6 +17,8 @@
 #include <kth/infrastructure/error.hpp>
 #include <kth/infrastructure/machine/number.hpp>
 
+#include "output_script.hpp"
+
 namespace kth::domain::wallet::cashtoken {
 
 // ---------------------------------------------------------------------------
@@ -42,12 +44,6 @@ std::expected<data_chunk, std::error_code> encode_nft_number(int64_t value) {
 
 namespace {
 
-// Build a P2PKH locking script for `addr`. CashTokens are carried in the
-// token_data payload of the output, independent of the script.
-chain::script p2pkh_script(payment_address const& addr) {
-    return chain::script{chain::script::to_pay_public_key_hash_pattern(addr.hash20())};
-}
-
 // Reject any token-bearing UTXO that a caller passed in as a fee input.
 // Consuming it would burn the tokens permanently because the builders
 // never re-emit them to a change output; surfacing a hard error is
@@ -59,24 +55,6 @@ bool all_fee_utxos_are_bch_only(std::vector<chain::utxo> const& fee_utxos) {
     return true;
 }
 
-// Estimated serialised size of a P2PKH output that optionally carries a
-// CashTokens payload. Plain P2PKH outputs use `approx_output_size` (34
-// bytes); token-bearing outputs include a PREFIX_BYTE + the encoded
-// token payload (category + bitfield + optional commitment + optional
-// amount) before the P2PKH script, so the naive approximation can
-// under-estimate the fee by up to ~170 bytes at the post-Leibniz cap.
-size_t token_bearing_output_size(chain::token_data_opt const& td) {
-    if ( ! td.has_value()) {
-        return approx_output_size;
-    }
-    // 1 byte PREFIX + token encoding + 25-byte P2PKH script.
-    size_t const p2pkh_script_size = 25;
-    size_t const token_payload_size = chain::token::encoding::serialized_size(td.value());
-    size_t const script_len = 1 + token_payload_size + p2pkh_script_size;
-    size_t const script_varint = script_len < 253 ? 1 : 3;
-    return 8 /* value */ + script_varint + script_len;
-}
-
 } // namespace
 
 chain::output create_ft_output(
@@ -86,7 +64,7 @@ chain::output create_ft_output(
     uint64_t satoshis
 ) {
     auto token = chain::make_fungible(category_id, ft_amount);
-    return chain::output{satoshis, p2pkh_script(destination), chain::token_data_opt{std::move(token)}};
+    return chain::output{satoshis, output_script(destination), chain::token_data_opt{std::move(token)}};
 }
 
 chain::output create_nft_output(
@@ -97,7 +75,7 @@ chain::output create_nft_output(
     uint64_t satoshis
 ) {
     auto token = chain::make_non_fungible(category_id, capability, commitment);
-    return chain::output{satoshis, p2pkh_script(destination), chain::token_data_opt{std::move(token)}};
+    return chain::output{satoshis, output_script(destination), chain::token_data_opt{std::move(token)}};
 }
 
 chain::output create_combined_token_output(
@@ -109,7 +87,7 @@ chain::output create_combined_token_output(
     uint64_t satoshis
 ) {
     auto token = chain::make_both(category_id, ft_amount, capability, commitment);
-    return chain::output{satoshis, p2pkh_script(destination), chain::token_data_opt{std::move(token)}};
+    return chain::output{satoshis, output_script(destination), chain::token_data_opt{std::move(token)}};
 }
 
 std::expected<prepare_genesis_result, std::error_code>
@@ -132,13 +110,22 @@ prepare_genesis_utxo(prepare_genesis_params const& params) {
         return std::unexpected(kth::error::insufficient_amount);
     }
 
+    // Optional change is returned to either an explicitly provided
+    // address or (as a fallback) the destination itself. The same address
+    // is safe because `prepare_genesis_utxo` only targets single-wallet
+    // flows — the caller can always override via `change_address`.
+    auto const& change_addr = params.change_address.value_or(params.destination);
+
     // Estimate the transaction size with 1 input and either 1 or 2 outputs
-    // (genesis output + optional change). The upper estimate is used so
-    // the fee reserve covers the worst case; if no change is produced the
-    // extra bytes simply become miner fee.
+    // (genesis output + optional change), each at the size of an output
+    // to its address. The upper estimate is used so the fee reserve covers
+    // the worst case; if no change is produced the extra bytes simply
+    // become miner fee.
+    uint64_t const destination_size = output_size(params.destination, std::nullopt);
     uint64_t const estimated_size_with_change = base_tx_size
         + approx_input_size
-        + 2 * approx_output_size;
+        + destination_size
+        + output_size(change_addr, std::nullopt);
     uint64_t const fee = estimated_size_with_change * sats_per_byte;
 
     // Calculate the change. If the remainder after fee would be dust, fold
@@ -147,7 +134,7 @@ prepare_genesis_utxo(prepare_genesis_params const& params) {
     if (params.utxo.amount() < required) {
         // Retry the math assuming we omit the change output altogether.
         uint64_t const no_change_fee =
-            (base_tx_size + approx_input_size + approx_output_size) * sats_per_byte;
+            (base_tx_size + approx_input_size + destination_size) * sats_per_byte;
         if (params.utxo.amount() < params.satoshis + no_change_fee) {
             return std::unexpected(kth::error::insufficient_amount);
         }
@@ -159,26 +146,21 @@ prepare_genesis_utxo(prepare_genesis_params const& params) {
         : 0;
     bool const emit_change = change_amount >= bch_dust_limit;
 
-    // Build the genesis output (output index 0). This is a plain P2PKH
-    // output with no token payload; the token category will be materialised
-    // later when this output is spent by `create_token_genesis`.
+    // Build the genesis output (output index 0). This is a plain output
+    // to the destination with no token payload; the token category will be
+    // materialised later when this output is spent by `create_token_genesis`.
     chain::output::list outputs;
     outputs.reserve(emit_change ? 2 : 1);
     outputs.emplace_back(
         params.satoshis,
-        chain::script{chain::script::to_pay_public_key_hash_pattern(params.destination.hash20())},
+        output_script(params.destination),
         chain::token_data_opt{}
     );
 
-    // Optional change output returned to either an explicitly provided
-    // address or (as a fallback) the destination itself. The same address
-    // is safe because `prepare_genesis_utxo` only targets single-wallet
-    // flows — the caller can always override via `change_address`.
     if (emit_change) {
-        auto const& change_addr = params.change_address.value_or(params.destination);
         outputs.emplace_back(
             change_amount,
-            chain::script{chain::script::to_pay_public_key_hash_pattern(change_addr.hash20())},
+            output_script(change_addr),
             chain::token_data_opt{}
         );
     }
@@ -302,20 +284,24 @@ create_token_genesis(token_genesis_params const& params) {
         total_input_bch += u.amount();
     }
 
+    // BCH change returns to the caller-chosen address (or the
+    // destination, used as a safe default).
+    auto const& change_addr = params.change_address.value_or(params.destination);
+
     // Fee estimate for the "with change" case (2 outputs). The optimistic
     // no-change path is handled below once the actual change amount is
     // known to be zero or dust. The token-bearing output 0 is sized
-    // accurately via `token_bearing_output_size` — the token prefix +
-    // category + commitment can add up to ~170 bytes over the naive
-    // P2PKH approximation.
+    // accurately via `output_size` — the token prefix + category +
+    // commitment can add up to ~170 bytes over a plain output, and the
+    // script of each address counts at its own size.
     uint64_t const n_inputs = all_inputs.size();
-    uint64_t const token_output_size = token_bearing_output_size(
-        chain::token_data_opt{token_data}
+    uint64_t const token_output_size = output_size(
+        params.destination, chain::token_data_opt{token_data}
     );
     uint64_t const estimated_size_with_change = base_tx_size
         + n_inputs * approx_input_size
         + token_output_size
-        + approx_output_size;
+        + output_size(change_addr, std::nullopt);
     uint64_t const estimated_size_no_change = base_tx_size
         + n_inputs * approx_input_size
         + token_output_size;
@@ -335,21 +321,19 @@ create_token_genesis(token_genesis_params const& params) {
     bool const emit_change = change_amount >= bch_dust_limit;
 
     // Assemble outputs: output 0 carries the genesis token payload;
-    // output 1 (optional) returns BCH change to the caller-chosen
-    // address (or the destination, used as a safe default).
+    // output 1 (optional) returns the BCH change.
     chain::output::list outputs;
     outputs.reserve(emit_change ? 2 : 1);
     outputs.emplace_back(
         params.satoshis,
-        chain::script{chain::script::to_pay_public_key_hash_pattern(params.destination.hash20())},
+        output_script(params.destination),
         chain::token_data_opt{std::move(token_data)}
     );
 
     if (emit_change) {
-        auto const& change_addr = params.change_address.value_or(params.destination);
         outputs.emplace_back(
             change_amount,
-            chain::script{chain::script::to_pay_public_key_hash_pattern(change_addr.hash20())},
+            output_script(change_addr),
             chain::token_data_opt{}
         );
     }
@@ -492,6 +476,19 @@ create_token_mint(token_mint_params const& params) {
         total_input_bch += u.amount();
     }
 
+    // The preserved minting NFT is valuable — whoever receives it can
+    // continue minting the category. We deliberately refuse to fall
+    // back to `change_address` (semantically "leftover BCH") because
+    // quietly routing the minting capability to a BCH change wallet
+    // would be a footgun. The caller MUST specify `minting_destination`.
+    // Checked before the fee estimate, which sizes the preserved output
+    // and the default change output for this address.
+    if ( ! params.minting_destination.has_value()) {
+        return std::unexpected(kth::error::operation_failed);
+    }
+    payment_address const minting_dest = *params.minting_destination;
+    auto const& change_addr = params.change_address.value_or(minting_dest);
+
     // Outputs: 1 (preserved minting) + N (minted NFTs) + optional change.
     size_t const n_mint = params.nfts.size();
 
@@ -501,8 +498,8 @@ create_token_mint(token_mint_params const& params) {
     // under-count when the minting UTXO is a `both_kinds` token — the
     // VLQ-encoded fungible amount (1–9 extra bytes) would be missed
     // and the estimated fee could fall below the relay floor.
-    uint64_t const preserved_output_size = token_bearing_output_size(
-        chain::token_data_opt{preserved_token}
+    uint64_t const preserved_output_size = output_size(
+        minting_dest, chain::token_data_opt{preserved_token}
     );
 
     // Each minted NFT output carries its own payload; sum them up.
@@ -511,8 +508,8 @@ create_token_mint(token_mint_params const& params) {
         chain::token_data_t const sample = chain::make_non_fungible(
             category_id, req.capability, req.commitment
         );
-        minted_outputs_size += token_bearing_output_size(
-            chain::token_data_opt{sample}
+        minted_outputs_size += output_size(
+            req.destination, chain::token_data_opt{sample}
         );
     }
 
@@ -520,7 +517,7 @@ create_token_mint(token_mint_params const& params) {
         + all_inputs.size() * approx_input_size
         + preserved_output_size
         + minted_outputs_size
-        + approx_output_size;                  // plain BCH change
+        + output_size(change_addr, std::nullopt);   // plain BCH change
     uint64_t const estimated_size_no_change = base_tx_size
         + all_inputs.size() * approx_input_size
         + preserved_output_size
@@ -551,16 +548,6 @@ create_token_mint(token_mint_params const& params) {
         : 0;
     bool const emit_change = change_amount >= bch_dust_limit;
 
-    // The preserved minting NFT is valuable — whoever receives it can
-    // continue minting the category. We deliberately refuse to fall
-    // back to `change_address` (semantically "leftover BCH") because
-    // quietly routing the minting capability to a BCH change wallet
-    // would be a footgun. The caller MUST specify `minting_destination`.
-    if ( ! params.minting_destination.has_value()) {
-        return std::unexpected(kth::error::operation_failed);
-    }
-    payment_address const minting_dest = *params.minting_destination;
-
     // Assemble outputs: 1 preserved + N minted + optional BCH change.
     chain::output::list outputs;
     outputs.reserve(1 + n_mint + 1);
@@ -568,7 +555,7 @@ create_token_mint(token_mint_params const& params) {
     // Output 0: preserved minting NFT.
     outputs.emplace_back(
         minting_carrier_bch,
-        chain::script{chain::script::to_pay_public_key_hash_pattern(minting_dest.hash20())},
+        output_script(minting_dest),
         chain::token_data_opt{std::move(preserved_token)}
     );
 
@@ -580,7 +567,7 @@ create_token_mint(token_mint_params const& params) {
         auto const& req = params.nfts[i];
         outputs.emplace_back(
             req.satoshis,
-            chain::script{chain::script::to_pay_public_key_hash_pattern(req.destination.hash20())},
+            output_script(req.destination),
             chain::token_data_opt{chain::make_non_fungible(
                 category_id,
                 req.capability,
@@ -592,10 +579,9 @@ create_token_mint(token_mint_params const& params) {
 
     // Optional BCH change.
     if (emit_change) {
-        auto const& change_addr = params.change_address.value_or(minting_dest);
         outputs.emplace_back(
             change_amount,
-            chain::script{chain::script::to_pay_public_key_hash_pattern(change_addr.hash20())},
+            output_script(change_addr),
             chain::token_data_opt{}
         );
     }
@@ -780,26 +766,34 @@ create_token_transfer(token_transfer_params const& params) {
 
     size_t const n_inputs = params.token_utxos.size() + params.fee_utxos.size();
 
+    // Prefer an explicit BCH change address; fall back to the token
+    // change address if any, and ultimately to the destination as a
+    // safe default so a valid transfer never fails on missing change
+    // metadata. Resolved before the fee, which counts its output.
+    payment_address const bch_change_addr = params.bch_change_address.value_or(
+        params.token_change_address.value_or(params.destination));
+
     // Estimate the actual serialised size of each token-bearing output
-    // (destination + FT change + one per carried NFT). Using the naive
-    // P2PKH size here would under-count by up to ~170 bytes per output
-    // with a post-Leibniz commitment.
+    // (destination + FT change + one per carried NFT), each for the
+    // address it pays. Using the size of a plain output here would
+    // under-count by up to ~170 bytes per output with a post-Leibniz
+    // commitment.
     uint64_t dest_output_size = 0;
     if (want_ft) {
         chain::token_data_t const sample =
             chain::make_fungible(category_id, *params.ft_amount);
-        dest_output_size = token_bearing_output_size(chain::token_data_opt{sample});
+        dest_output_size = output_size(params.destination, chain::token_data_opt{sample});
     } else {
         chain::token_data_t const sample = chain::make_non_fungible(
             category_id, params.nft->capability, params.nft->commitment
         );
-        dest_output_size = token_bearing_output_size(chain::token_data_opt{sample});
+        dest_output_size = output_size(params.destination, chain::token_data_opt{sample});
     }
 
     uint64_t ft_change_output_size = 0;
     if (emit_ft_change) {
         chain::token_data_t const sample = chain::make_fungible(category_id, ft_change);
-        ft_change_output_size = token_bearing_output_size(chain::token_data_opt{sample});
+        ft_change_output_size = output_size(*token_change_addr, chain::token_data_opt{sample});
     }
 
     uint64_t carried_nft_output_size = 0;
@@ -807,8 +801,8 @@ create_token_transfer(token_transfer_params const& params) {
         chain::token_data_t const sample = chain::make_non_fungible(
             category_id, nft.capability, nft.commitment
         );
-        carried_nft_output_size += token_bearing_output_size(
-            chain::token_data_opt{sample}
+        carried_nft_output_size += output_size(
+            *token_change_addr, chain::token_data_opt{sample}
         );
     }
 
@@ -817,7 +811,7 @@ create_token_transfer(token_transfer_params const& params) {
         + dest_output_size
         + ft_change_output_size
         + carried_nft_output_size;
-    uint64_t const size_with_change = size_no_change + approx_output_size;
+    uint64_t const size_with_change = size_no_change + output_size(bch_change_addr, std::nullopt);
 
     uint64_t const fee_no_change = size_no_change * sats_per_byte;
     uint64_t const fee_with_change = size_with_change * sats_per_byte;
@@ -831,39 +825,17 @@ create_token_transfer(token_transfer_params const& params) {
         : 0;
     bool const emit_bch_change = bch_change >= bch_dust_limit;
 
-    // Prefer an explicit BCH change address; fall back to the token
-    // change address if any, and ultimately to the destination as a
-    // safe default so a valid transfer never fails on missing change
-    // metadata.
-    std::optional<payment_address> bch_change_addr;
-    if (emit_bch_change) {
-        if (params.bch_change_address.has_value()) {
-            bch_change_addr = params.bch_change_address;
-        } else if (params.token_change_address.has_value()) {
-            bch_change_addr = params.token_change_address;
-        } else {
-            bch_change_addr = params.destination;
-        }
-        if ( ! bch_change_addr.has_value()) {
-            return std::unexpected(kth::error::invalid_change);
-        }
-    }
-
     // ---------------------------------------------------------------
     // Assemble outputs
     // ---------------------------------------------------------------
     chain::output::list outputs;
     outputs.reserve(1 + (emit_ft_change ? 1 : 0) + carried_nfts.size() + (emit_bch_change ? 1 : 0));
 
-    auto p2pkh = [](payment_address const& addr) {
-        return chain::script{chain::script::to_pay_public_key_hash_pattern(addr.hash20())};
-    };
-
     // Output 0: destination carries the requested token payload.
     if (want_ft) {
         outputs.emplace_back(
             params.satoshis,
-            p2pkh(params.destination),
+            output_script(params.destination),
             chain::token_data_opt{chain::make_fungible(category_id, *params.ft_amount)}
         );
     } else {
@@ -871,7 +843,7 @@ create_token_transfer(token_transfer_params const& params) {
         // (capability preserved from the spec provided by the caller).
         outputs.emplace_back(
             params.satoshis,
-            p2pkh(params.destination),
+            output_script(params.destination),
             chain::token_data_opt{chain::make_non_fungible(
                 category_id,
                 params.nft->capability,
@@ -884,7 +856,7 @@ create_token_transfer(token_transfer_params const& params) {
     if (emit_ft_change) {
         outputs.emplace_back(
             per_token_output_sats,
-            p2pkh(*token_change_addr),
+            output_script(*token_change_addr),
             chain::token_data_opt{chain::make_fungible(category_id, ft_change)}
         );
     }
@@ -894,7 +866,7 @@ create_token_transfer(token_transfer_params const& params) {
     for (auto const& nft : carried_nfts) {
         outputs.emplace_back(
             per_token_output_sats,
-            p2pkh(*token_change_addr),
+            output_script(*token_change_addr),
             chain::token_data_opt{chain::make_non_fungible(
                 category_id,
                 nft.capability,
@@ -907,7 +879,7 @@ create_token_transfer(token_transfer_params const& params) {
     if (emit_bch_change) {
         outputs.emplace_back(
             bch_change,
-            p2pkh(*bch_change_addr),
+            output_script(bch_change_addr),
             chain::token_data_opt{}
         );
     }
@@ -1005,10 +977,6 @@ create_token_burn(token_burn_params const& params) {
     // ---------------------------------------------------------------
     chain::output::list outputs;
 
-    auto p2pkh = [](payment_address const& addr) {
-        return chain::script{chain::script::to_pay_public_key_hash_pattern(addr.hash20())};
-    };
-
     if (params.satoshis < (remaining_ft > 0 || keep_nft ? token_dust_limit : bch_dust_limit)) {
         return std::unexpected(kth::error::insufficient_amount);
     }
@@ -1033,11 +1001,11 @@ create_token_burn(token_burn_params const& params) {
 
     // Snapshot the output-0 size before we move `remaining_payload`
     // into the transaction; the fee estimate below needs it.
-    uint64_t const out0_size = token_bearing_output_size(remaining_payload);
+    uint64_t const out0_size = output_size(params.destination, remaining_payload);
 
     outputs.emplace_back(
         params.satoshis,
-        p2pkh(params.destination),
+        output_script(params.destination),
         std::move(remaining_payload)
     );
 
@@ -1087,11 +1055,12 @@ create_token_burn(token_burn_params const& params) {
     // `out0_size` was snapshot above before moving `remaining_payload`
     // into the transaction; use it here so a partial burn of a
     // post-Leibniz commitment doesn't under-pay the fee.
+    auto const& change_addr = params.change_address.value_or(params.destination);
     uint64_t const size_no_change = base_tx_size
         + n_inputs * approx_input_size
         + out0_size
         + op_return_output_size;
-    uint64_t const size_with_change = size_no_change + approx_output_size;
+    uint64_t const size_with_change = size_no_change + output_size(change_addr, std::nullopt);
 
     uint64_t const fee_no_change = size_no_change * sats_per_byte;
     uint64_t const fee_with_change = size_with_change * sats_per_byte;
@@ -1106,10 +1075,9 @@ create_token_burn(token_burn_params const& params) {
     bool const emit_change = bch_change >= bch_dust_limit;
 
     if (emit_change) {
-        auto const& change_addr = params.change_address.value_or(params.destination);
         outputs.emplace_back(
             bch_change,
-            p2pkh(change_addr),
+            output_script(change_addr),
             chain::token_data_opt{}
         );
     }

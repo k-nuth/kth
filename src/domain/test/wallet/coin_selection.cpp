@@ -1347,4 +1347,511 @@ TEST_CASE("create_tx_template send_all rejects when effective amount is sub-dust
     REQUIRE(result.error() == error::insufficient_amount);
 }
 
+// ===========================================================================
+// create_token_tx_template / create_nft_tx_template
+// ===========================================================================
+
+namespace {
+
+// `u` at its own outpoint, so a template's inputs can be told apart.
+utxo at(uint32_t index, utxo const& u) {
+    return utxo{output_point{tx_hash_1, index}, u.amount(), u.token_data()};
+}
+
+// The fungible units of `category` that `tx` pays out.
+uint64_t fungible_out(transaction const& tx, hash_digest const& category) {
+    uint64_t total = 0;
+    for (auto const& out : tx.outputs()) {
+        if (out.token_data().has_value() && out.token_data()->id == category) {
+            total += uint64_t(get_amount(*out.token_data()));
+        }
+    }
+    return total;
+}
+
+// The NFTs that `tx` pays out.
+std::vector<token_data_t> nfts_out(transaction const& tx) {
+    std::vector<token_data_t> nfts;
+    for (auto const& out : tx.outputs()) {
+        if (out.token_data().has_value() && has_nft(*out.token_data())) {
+            nfts.push_back(token_data_t{out.token_data()->id, get_nft(*out.token_data())});
+        }
+    }
+    return nfts;
+}
+
+uint64_t value_in(std::vector<utxo> const& utxos, std::vector<uint32_t> const& indices) {
+    uint64_t total = 0;
+    for (auto const i : indices) total += utxos[i].amount();
+    return total;
+}
+
+uint64_t value_out(transaction const& tx) {
+    uint64_t total = 0;
+    for (auto const& out : tx.outputs()) total += out.value();
+    return total;
+}
+
+// Every input is spent at the size the placeholder holds, and every output
+// carries at least the dust limit of its kind; the fee pays a satoshi per byte
+// of the transaction.
+void require_spendable(transaction const& tx, std::vector<utxo> const& utxos, std::vector<uint32_t> const& indices) {
+    REQUIRE(tx.inputs().size() == indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+        REQUIRE(tx.inputs()[i].previous_output() == utxos[indices[i]].point());
+    }
+    for (auto const& out : tx.outputs()) {
+        REQUIRE(out.value() >= (out.token_data().has_value() ? token_dust_limit : bch_dust_limit));
+    }
+    auto const in = value_in(utxos, indices);
+    auto const out = value_out(tx);
+    REQUIRE(in > out);
+    REQUIRE(in - out >= tx.serialized_size() * sats_per_byte);
+}
+
+} // anonymous namespace
+
+TEST_CASE("create_token_tx_template sends tokens with token and bch change", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_bch_utxo(50000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 300, test_address(), test_address());
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(indices == std::vector<uint32_t>{0, 1});
+    require_spendable(tx, utxos, indices);
+
+    // Destination, token change, BCH change.
+    REQUIRE(tx.outputs().size() == 3);
+    REQUIRE(get_amount(*tx.outputs()[0].token_data()) == 300);
+    REQUIRE(tx.outputs()[0].value() == token_dust_limit);
+    REQUIRE(get_amount(*tx.outputs()[1].token_data()) == 700);
+    REQUIRE(tx.outputs()[1].value() == token_dust_limit);
+    REQUIRE_FALSE(tx.outputs()[2].token_data().has_value());
+    REQUIRE(fungible_out(tx, token_cat_a) == 1000);
+    REQUIRE(amounts == std::vector<uint64_t>{tx.outputs()[0].value(), tx.outputs()[1].value(), tx.outputs()[2].value()});
+    REQUIRE(addrs.size() == 3);
+}
+
+TEST_CASE("create_token_tx_template sending every unit leaves no token change", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_bch_utxo(50000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 1000, test_address(), test_address());
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    require_spendable(tx, utxos, indices);
+    REQUIRE(tx.outputs().size() == 2);
+    REQUIRE(get_amount(*tx.outputs()[0].token_data()) == 1000);
+    REQUIRE_FALSE(tx.outputs()[1].token_data().has_value());
+}
+
+TEST_CASE("create_token_tx_template sends bch and tokens in one output", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_bch_utxo(50000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 1000, test_address(), test_address(), 20000);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    require_spendable(tx, utxos, indices);
+    REQUIRE(tx.outputs()[0].value() == 20000);
+    REQUIRE(get_amount(*tx.outputs()[0].token_data()) == 1000);
+}
+
+TEST_CASE("create_token_tx_template returns the nft of a both_kinds utxo", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_both_kinds_utxo(token_cat_a, 500)),
+        at(1, make_bch_utxo(50000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 200, test_address(), test_address());
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    require_spendable(tx, utxos, indices);
+    REQUIRE(fungible_out(tx, token_cat_a) == 500);
+    auto const nfts = nfts_out(tx);
+    REQUIRE(nfts.size() == 1);
+    REQUIRE(nfts[0] == token_data_t{token_cat_a, get_nft(*utxos[0].token_data())});
+    // The destination carries the fungible units only.
+    REQUIRE(is_fungible_only(*tx.outputs()[0].token_data()));
+}
+
+TEST_CASE("create_token_tx_template mixed mode returns the collateral tokens it spends", "[coin_selection][token_send]") {
+    // The only BCH is in UTXOs that carry other tokens: mixed mode spends them
+    // and every token they carry comes back, paid from the BCH change (#206).
+    // The first selection takes the fungible UTXO of the other category only;
+    // its collateral output needs more BCH, so the second also takes the NFT.
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_token_utxo(token_cat_b, 77, 1500)),
+        at(2, make_nft_utxo(token_cat_b, 30000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 400, test_address(), test_address(),
+        token_dust_limit, coin_selection_strategy::mixed);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    require_spendable(tx, utxos, indices);
+    REQUIRE(fungible_out(tx, token_cat_a) == 1000);
+    std::vector<token_data_t> nfts_in;
+    uint64_t cat_b_in = 0;
+    for (auto const i : indices) {
+        auto const& td = *utxos[i].token_data();
+        if (td.id == token_cat_b && has_nft(td)) nfts_in.push_back(td);
+        if (td.id == token_cat_b) cat_b_in += uint64_t(get_amount(td));
+    }
+    REQUIRE(indices == std::vector<uint32_t>{0, 1, 2});
+    REQUIRE(cat_b_in == 77);
+    REQUIRE(fungible_out(tx, token_cat_b) == cat_b_in);
+    REQUIRE(nfts_in.size() == 1);
+    REQUIRE(nfts_out(tx) == nfts_in);
+}
+
+TEST_CASE("create_token_tx_template clean mode never spends other tokens", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_token_utxo(token_cat_b, 77, 30000)),
+        at(2, make_nft_utxo(token_cat_b, 30000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 400, test_address(), test_address());
+
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == error::insufficient_amount);
+}
+
+TEST_CASE("create_token_tx_template selects again when the token change needs more bch", "[coin_selection][token_send]") {
+    // The first selection counts the destination and BCH change only; the
+    // token change output and its dust need a second BCH UTXO.
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_bch_utxo(900)),
+        at(2, make_bch_utxo(5000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 300, test_address(), test_address());
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(indices == std::vector<uint32_t>{0, 1, 2});
+    require_spendable(tx, utxos, indices);
+    REQUIRE(fungible_out(tx, token_cat_a) == 1000);
+}
+
+TEST_CASE("create_token_tx_template fails when the bch cannot pay for the outputs", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_bch_utxo(900)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 300, test_address(), test_address());
+
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == error::insufficient_amount);
+}
+
+TEST_CASE("create_token_tx_template tells a token shortfall from a bch one", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 100)),
+        at(1, make_token_utxo(token_cat_a, 100)),
+        at(2, make_bch_utxo(50000)),
+    };
+
+    auto result = create_token_tx_template(utxos, token_cat_a, 201, test_address(), test_address());
+
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == error::token_fungible_insufficient);
+}
+
+TEST_CASE("create_token_tx_template refuses requests it cannot build", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 1000)),
+        at(1, make_bch_utxo(50000)),
+    };
+    auto const send = [&](hash_digest const& category, uint64_t amount, uint64_t satoshis) {
+        auto const result = create_token_tx_template(utxos, category, amount, test_address(), test_address(), satoshis);
+        REQUIRE_FALSE(result.has_value());
+        return result.error();
+    };
+
+    REQUIRE(create_token_tx_template({}, token_cat_a, 1, test_address(), test_address()).error() == error::empty_utxo_list);
+    REQUIRE(send(bch_id, 1, token_dust_limit) == error::token_invalid_category);
+    REQUIRE(send(token_cat_a, 0, token_dust_limit) == error::token_amount_overflow);
+    REQUIRE(send(token_cat_a, uint64_t(std::numeric_limits<int64_t>::max()) + 1, token_dust_limit) == error::token_amount_overflow);
+    REQUIRE(send(token_cat_a, 1, token_dust_limit - 1) == error::insufficient_amount);
+    REQUIRE(send(token_cat_a, 1, max_money() + 1) == error::insufficient_amount);
+    REQUIRE(send(token_cat_b, 1, token_dust_limit) == error::token_fungible_insufficient);
+}
+
+TEST_CASE("create_nft_tx_template sends an nft its own utxo pays for", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_bch_utxo(50000)),
+        at(1, make_nft_utxo(token_cat_a, 5000)),
+    };
+
+    auto result = create_nft_tx_template(utxos, utxos[1].point(), test_address(), test_address());
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(indices == std::vector<uint32_t>{1});
+    require_spendable(tx, utxos, indices);
+    REQUIRE(tx.outputs().size() == 2);
+    REQUIRE(tx.outputs()[0].token_data() == utxos[1].token_data());
+    REQUIRE(tx.outputs()[0].value() == token_dust_limit);
+    REQUIRE_FALSE(tx.outputs()[1].token_data().has_value());
+}
+
+TEST_CASE("create_nft_tx_template adds bch utxos for what the nft utxo cannot pay", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_b, 50, 40000)),
+        at(1, make_nft_utxo(token_cat_a)),
+        at(2, make_bch_utxo(3000)),
+    };
+
+    auto result = create_nft_tx_template(utxos, utxos[1].point(), test_address(), test_address(), 1500);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    // The NFT first; the token UTXO of the other category is never spent.
+    REQUIRE(indices == std::vector<uint32_t>{1, 2});
+    require_spendable(tx, utxos, indices);
+    REQUIRE(tx.outputs()[0].value() == 1500);
+    REQUIRE(nfts_out(tx) == std::vector<token_data_t>{*utxos[1].token_data()});
+}
+
+TEST_CASE("create_nft_tx_template keeps the capability and returns the fungible part", "[coin_selection][token_send]") {
+    token_data_t const minting_both{token_cat_a, both_kinds{
+        fungible{amount_t(900)}, non_fungible{capability_t::minting, data_chunk{0x07}}}};
+    std::vector<utxo> utxos = {
+        utxo{output_point{tx_hash_2, 0}, 800, minting_both},
+        at(1, make_bch_utxo(20000)),
+    };
+
+    auto result = create_nft_tx_template(utxos, utxos[0].point(), test_address(), test_address());
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    require_spendable(tx, utxos, indices);
+    REQUIRE(tx.outputs()[0].token_data() == token_data_opt{token_data_t{token_cat_a,
+        non_fungible{capability_t::minting, data_chunk{0x07}}}});
+    REQUIRE(fungible_out(tx, token_cat_a) == 900);
+    REQUIRE(is_fungible_only(*tx.outputs()[1].token_data()));
+}
+
+TEST_CASE("create_nft_tx_template refuses requests it cannot build", "[coin_selection][token_send]") {
+    std::vector<utxo> utxos = {
+        at(0, make_token_utxo(token_cat_a, 10)),
+        at(1, make_nft_utxo(token_cat_a)),
+        at(2, make_bch_utxo(100)),
+    };
+    auto const send = [&](output_point const& point, uint64_t satoshis) {
+        auto const result = create_nft_tx_template(utxos, point, test_address(), test_address(), satoshis);
+        REQUIRE_FALSE(result.has_value());
+        return result.error();
+    };
+
+    REQUIRE(create_nft_tx_template({}, utxos[1].point(), test_address(), test_address()).error() == error::empty_utxo_list);
+    REQUIRE(send(output_point{tx_hash_3, 9}, token_dust_limit) == error::utxo_not_found);
+    REQUIRE(send(utxos[0].point(), token_dust_limit) == error::token_invalid_category);
+    REQUIRE(send(utxos[2].point(), token_dust_limit) == error::token_invalid_category);
+    REQUIRE(send(utxos[1].point(), token_dust_limit - 1) == error::insufficient_amount);
+    REQUIRE(send(utxos[1].point(), max_money() + 1) == error::insufficient_amount);
+    // 100 satoshis of BCH cannot pay the fee.
+    REQUIRE(send(utxos[1].point(), token_dust_limit) == error::insufficient_amount);
+}
+
+// ===========================================================================
+// Outputs to P2SH and P2SH32 addresses
+// ===========================================================================
+
+namespace {
+
+// An address and the bytes of the output script that pays it.
+struct payee {
+    payment_address address;
+    data_chunk script;
+};
+
+short_hash const key_hash = {{
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+    0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23}};
+
+short_hash const script_hash = {{
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43}};
+
+hash_digest const script_hash_32 = {{
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f}};
+
+// `head`, then `hash`, then `tail`.
+data_chunk script_bytes(data_chunk head, byte_span hash, data_chunk const& tail) {
+    head.insert(head.end(), hash.begin(), hash.end());
+    head.insert(head.end(), tail.begin(), tail.end());
+    return head;
+}
+
+// P2PKH: OP_DUP OP_HASH160 <20 bytes> OP_EQUALVERIFY OP_CHECKSIG.
+payee p2pkh_payee() {
+    return {payment_address::from_shorthash(key_hash, payment_address::mainnet_p2kh).value(),
+            script_bytes({0x76, 0xa9, 0x14}, key_hash, {0x88, 0xac})};
+}
+
+// P2SH (BIP16): OP_HASH160 <20 bytes> OP_EQUAL.
+payee p2sh_payee() {
+    return {payment_address::from_shorthash(script_hash, payment_address::mainnet_p2sh).value(),
+            script_bytes({0xa9, 0x14}, script_hash, {0x87})};
+}
+
+// P2SH32 (CHIP-2022-05): OP_HASH256 <32 bytes> OP_EQUAL.
+payee p2sh32_payee() {
+    return {payment_address::from_hash(script_hash_32, payment_address::mainnet_p2sh).value(),
+            script_bytes({0xaa, 0x20}, script_hash_32, {0x87})};
+}
+
+// A destination and a change address, with a script hash of each size on
+// each side.
+struct payees {
+    payee destination;
+    payee change;
+};
+
+std::vector<payees> script_hash_payees() {
+    return {
+        {p2sh_payee(), p2sh32_payee()},
+        {p2sh32_payee(), p2sh_payee()},
+        {p2sh32_payee(), p2pkh_payee()},
+        {p2pkh_payee(), p2sh32_payee()},
+    };
+}
+
+// A satoshi per byte, with each input at approx_input_size and each output
+// at the size it serializes to: the fee of a template that returns change.
+uint64_t fee_at_output_sizes(transaction const& tx) {
+    uint64_t size = base_tx_size + tx.inputs().size() * approx_input_size;
+    for (auto const& out : tx.outputs()) {
+        size += out.serialized_size();
+    }
+    return size * sats_per_byte;
+}
+
+} // anonymous namespace
+
+TEST_CASE("create_tx_template pays a script hash address with its own script and the fee of its size", "[coin_selection][script_hash]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        std::vector<utxo> utxos = {at(0, make_bch_utxo(50000))};
+
+        auto result = create_tx_template(
+            utxos, 5000, destination.address, {change.address}, {1.0},
+            coin_selection_algorithm::manual);
+
+        REQUIRE(result.has_value());
+        auto const& [tx, indices, addrs, amounts] = *result;
+        REQUIRE(tx.outputs().size() == 2);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(tx.outputs()[1].script().bytes() == change.script);
+        REQUIRE(addrs == payment_address::list{destination.address, change.address});
+        REQUIRE(value_in(utxos, indices) - value_out(tx) == fee_at_output_sizes(tx));
+        require_spendable(tx, utxos, indices);
+    }
+}
+
+TEST_CASE("create_tx_template send_all pays a script hash address with its own script and the fee of its size", "[coin_selection][script_hash]") {
+    for (auto const& destination : {p2sh_payee(), p2sh32_payee()}) {
+        std::vector<utxo> utxos = {at(0, make_bch_utxo(50000))};
+
+        auto result = create_tx_template(
+            utxos, 0, destination.address, {p2pkh_payee().address}, {1.0},
+            coin_selection_algorithm::send_all);
+
+        REQUIRE(result.has_value());
+        auto const& [tx, indices, addrs, amounts] = *result;
+        REQUIRE(tx.outputs().size() == 1);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(value_in(utxos, indices) - value_out(tx) == fee_at_output_sizes(tx));
+        require_spendable(tx, utxos, indices);
+    }
+}
+
+TEST_CASE("create_token_split_tx_template pays a script hash address with its own script and a fee that covers its size", "[coin_selection][script_hash]") {
+    for (auto const& destination : {p2sh_payee(), p2sh32_payee()}) {
+        token_data_t token{token_cat_a, fungible{amount_t(500)}};
+        std::vector<utxo> available = {make_utxo_with_point(tx_hash_1, 0, 50000, token)};
+        output_point::list outpoints = {output_point{tx_hash_1, 0}};
+
+        auto result = create_token_split_tx_template(outpoints, available, destination.address);
+
+        REQUIRE(result.has_value());
+        auto const& [tx, addrs, amounts] = *result;
+
+        // The tokens, then the BCH they were holding.
+        REQUIRE(tx.outputs().size() == 2);
+        REQUIRE(tx.outputs()[0].token_data().has_value());
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE_FALSE(tx.outputs()[1].token_data().has_value());
+        REQUIRE(tx.outputs()[1].script().bytes() == destination.script);
+        REQUIRE(50000 - value_out(tx) >= tx.serialized_size() * sats_per_byte);
+    }
+}
+
+TEST_CASE("create_token_tx_template pays script hash addresses with their own scripts and the fee of their sizes", "[coin_selection][script_hash][token_send]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        std::vector<utxo> utxos = {
+            at(0, make_token_utxo(token_cat_a, 1000)),
+            at(1, make_bch_utxo(50000)),
+        };
+
+        auto result = create_token_tx_template(utxos, token_cat_a, 300, destination.address, change.address);
+
+        REQUIRE(result.has_value());
+        auto const& [tx, indices, addrs, amounts] = *result;
+
+        // Destination, token change, BCH change.
+        REQUIRE(tx.outputs().size() == 3);
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(get_amount(*tx.outputs()[1].token_data()) == 700);
+        REQUIRE(tx.outputs()[1].script().bytes() == change.script);
+        REQUIRE_FALSE(tx.outputs()[2].token_data().has_value());
+        REQUIRE(tx.outputs()[2].script().bytes() == change.script);
+        REQUIRE(value_in(utxos, indices) - value_out(tx) == fee_at_output_sizes(tx));
+        require_spendable(tx, utxos, indices);
+    }
+}
+
+TEST_CASE("create_nft_tx_template pays script hash addresses with their own scripts and the fee of their sizes", "[coin_selection][script_hash][token_send]") {
+    for (auto const& [destination, change] : script_hash_payees()) {
+        std::vector<utxo> utxos = {
+            at(0, make_both_kinds_utxo(token_cat_a, 500)),
+            at(1, make_bch_utxo(50000)),
+        };
+
+        auto result = create_nft_tx_template(utxos, utxos[0].point(), destination.address, change.address);
+
+        REQUIRE(result.has_value());
+        auto const& [tx, indices, addrs, amounts] = *result;
+
+        // The NFT, the fungible part of its UTXO as token change, BCH change.
+        REQUIRE(tx.outputs().size() == 3);
+        REQUIRE(has_nft(*tx.outputs()[0].token_data()));
+        REQUIRE(tx.outputs()[0].script().bytes() == destination.script);
+        REQUIRE(get_amount(*tx.outputs()[1].token_data()) == 500);
+        REQUIRE(tx.outputs()[1].script().bytes() == change.script);
+        REQUIRE_FALSE(tx.outputs()[2].token_data().has_value());
+        REQUIRE(tx.outputs()[2].script().bytes() == change.script);
+        REQUIRE(value_in(utxos, indices) - value_out(tx) == fee_at_output_sizes(tx));
+        require_spendable(tx, utxos, indices);
+    }
+}
+
 // End Test Suite
