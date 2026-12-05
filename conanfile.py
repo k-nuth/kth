@@ -114,6 +114,9 @@ class KthRecipe(KnuthConanFileV2):
         # Outbound connections through a SOCKS5 proxy (Tor). Not part of the
         # consensus protocol, so off unless asked for.
         "socks5": [True, False],
+        # I2P peers through the SAM bridge of a router. Not part of the consensus
+        # protocol, so off unless asked for.
+        "i2p": [True, False],
         # Serving wallets that load a bloom filter (BIP37). Not part of the
         # consensus protocol, so off unless asked for.
         "bloom_filters": [True, False],
@@ -172,6 +175,7 @@ class KthRecipe(KnuthConanFileV2):
         "websocket": False,
         "neutrino": False,
         "socks5": False,
+        "i2p": False,
         "bloom_filters": False,
         "sv2": False,
         "hybrid_signatures": False,
@@ -438,6 +442,7 @@ class KthRecipe(KnuthConanFileV2):
         tc.variables["KTH_WITH_WEBSOCKET"] = option_on_off(self.options.websocket)
         tc.variables["KTH_WITH_NEUTRINO"] = option_on_off(self.options.neutrino)
         tc.variables["KTH_WITH_SOCKS5"] = option_on_off(self.options.socks5)
+        tc.variables["KTH_WITH_I2P"] = option_on_off(self.options.i2p)
         tc.variables["KTH_WITH_BLOOM_FILTERS"] = option_on_off(self.options.bloom_filters)
         tc.variables["KTH_WITH_SV2"] = option_on_off(self.options.sv2)
         tc.variables["KTH_WITH_HYBRID_SIGNATURES"] = option_on_off(self.options.hybrid_signatures)
@@ -728,6 +733,8 @@ class KthRecipe(KnuthConanFileV2):
             self.cpp_info.components["network"].requires = ["domain", "simdjson::simdjson"]
             if self.options.socks5 and self.settings.os != "Emscripten":
                 self.cpp_info.components["network"].defines.append("KTH_WITH_SOCKS5")
+            if self.options.i2p and self.settings.os != "Emscripten":
+                self.cpp_info.components["network"].defines.append("KTH_WITH_I2P")
             if self.options.websocket:
                 self.cpp_info.components["network"].defines.append("KTH_WITH_WEBSOCKET")
                 self.cpp_info.components["network"].requires.append("wslay::wslay")
