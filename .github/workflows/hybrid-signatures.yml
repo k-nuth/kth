@@ -22,6 +22,13 @@ on:
   pull_request:
     paths:
       - src/domain/CMakeLists.txt
+      - src/infrastructure/CMakeLists.txt
+      - src/infrastructure/include/kth/infrastructure/math/slhdsa.hpp
+      - src/infrastructure/src/math/slhdsa.cpp
+      - src/infrastructure/test/math/slhdsa.cpp
+      - src/infrastructure/test/math/slhdsa_nist_vectors.ipp
+      - src/infrastructure/test/math/slhdsa_digest_vector.ipp
+      - src/infrastructure/third-party/bitcoin-core/crypto/**
       - src/domain/include/kth/domain/machine/signature_schemes.hpp
       - src/domain/test/machine/signature_schemes.cpp
       - src/domain/include/kth/domain/constants/common.hpp
@@ -73,6 +80,8 @@ jobs:
       - name: Build the feature's tests
         run: |
           cmake --preset conan-release -DCMAKE_VERBOSE_MAKEFILE=OFF -DGLOBAL_BUILD=ON -DENABLE_TEST=ON
-          cmake --build --preset conan-release -j"$(nproc)" --target kth_domain_hybrid_signatures_test
+          cmake --build --preset conan-release -j"$(nproc)" --target kth_infrastructure_hybrid_signatures_test kth_domain_hybrid_signatures_test
+      - name: Test the SLH-DSA verification
+        run: ./build/build/Release/src/infrastructure/kth_infrastructure_hybrid_signatures_test
       - name: Test the signature schemes
         run: ./build/build/Release/src/domain/kth_domain_hybrid_signatures_test

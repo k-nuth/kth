@@ -25,6 +25,7 @@
 #include <utility>
 
 #include <kth/domain/constants.hpp>
+#include <kth/infrastructure/math/slhdsa.hpp>
 #include <kth/infrastructure/utility/data.hpp>
 
 namespace kth::domain::machine {
@@ -50,10 +51,10 @@ inline constexpr size_t secp256k1_uncompressed_key_size = 65;
 
 inline constexpr uint8_t slhdsa128s_key_type = 0x08;
 // PK.seed and PK.root, 16 bytes each.
-inline constexpr size_t slhdsa128s_native_key_size = 32;
+inline constexpr size_t slhdsa128s_native_key_size = kth::slhdsa128s::public_key_size;
 // The type byte and the native key.
 inline constexpr size_t slhdsa128s_key_size = 1 + slhdsa128s_native_key_size;
-inline constexpr size_t slhdsa128s_signature_size = 7856;
+inline constexpr size_t slhdsa128s_signature_size = kth::slhdsa128s::signature_size;
 inline constexpr uint32_t slhdsa128s_sig_check_cost = 32;
 
 // A secp256k1 signature inside a compound one is never shorter than this: the
