@@ -26,6 +26,8 @@
 #include <kth/domain/wallet/payment_address.hpp>
 #include <kth/infrastructure/error.hpp>
 
+#include "output_script.hpp"
+
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
@@ -120,35 +122,15 @@ chain::input make_placeholder_input(chain::output_point const& point) {
     return chain::input{point, std::move(placeholder_script), max_input_sequence};
 }
 
-chain::script make_p2pkh_script(payment_address const& addr) {
-    auto ops = chain::script::to_pay_public_key_hash_pattern(addr.hash20());
-    chain::script s;
-    s.from_operations(ops);
-    return s;
-}
-
 chain::output make_bch_output(uint64_t amount, payment_address const& addr) {
-    return chain::output{amount, make_p2pkh_script(addr), std::nullopt};
+    return chain::output{amount, output_script(addr), std::nullopt};
 }
 
 chain::output make_token_output(uint64_t bch_amount, payment_address const& addr, token_data_t token) {
-    return chain::output{bch_amount, make_p2pkh_script(addr), std::move(token)};
+    return chain::output{bch_amount, output_script(addr), std::move(token)};
 }
 
 // -- Template planning helpers --
-
-// Serialized size of a P2PKH output: approx_output_size without a token.
-// A token-carrying output also holds the token prefix byte and the token
-// payload in its script, which approx_output_size does not count.
-size_t output_size(token_data_opt const& td) {
-    if ( ! td.has_value()) {
-        return approx_output_size;
-    }
-    size_t const p2pkh_script_size = 25;
-    size_t const script_size = 1 + token::encoding::serialized_size(*td) + p2pkh_script_size;
-    size_t const script_size_varint = script_size < 253 ? 1 : 3;
-    return 8 + script_size_varint + script_size;
-}
 
 // An output of a template before it is built.
 struct planned_output {
@@ -167,7 +149,7 @@ planned_cost cost_of(std::vector<planned_output> const& outputs) {
     planned_cost cost;
     for (auto const& out : outputs) {
         cost.amount += out.amount;
-        cost.size += output_size(out.token);
+        cost.size += output_size(out.address, out.token);
     }
     return cost;
 }
@@ -196,7 +178,7 @@ tx_template_result build_template(std::vector<utxo> const& available_utxos,
     auto const cost = cost_of(outputs);
     size_t const size_with_change = base_tx_size
         + (sel.selected_indices.size() * approx_input_size)
-        + cost.size + approx_output_size;
+        + cost.size + output_size(change_address, std::nullopt);
     uint64_t const fee_with_change = size_with_change * sats_per_byte;
     if (sel.total_selected_bch >= cost.amount + fee_with_change + bch_dust_limit) {
         outputs.push_back({sel.total_selected_bch - cost.amount - fee_with_change, change_address, std::nullopt});
@@ -213,7 +195,7 @@ tx_template_result build_template(std::vector<utxo> const& available_utxos,
     payment_address::list output_addresses;
     std::vector<uint64_t> output_amounts;
     for (auto& out : outputs) {
-        outs.emplace_back(out.amount, make_p2pkh_script(out.address), std::move(out.token));
+        outs.emplace_back(out.amount, output_script(out.address), std::move(out.token));
         output_addresses.push_back(out.address);
         output_amounts.push_back(out.amount);
     }
@@ -611,16 +593,23 @@ create_token_split_tx_template(
         inputs.push_back(make_placeholder_input(u.point()));
     }
 
+    // Every output pays the destination. A plain one has the size of an
+    // output to its address, and a token one adds to it what the P2PKH
+    // estimates above allow for the token.
+    size_t const bch_output_size = output_size(destination_address, std::nullopt);
+    size_t const token_output_size = bch_output_size
+        + (split_approx_output_size_token - split_approx_output_size_p2pkh);
+
     // Estimate transaction size and fee.
     // First estimate without BCH change output, then add it if there's excess.
     size_t const base_estimated_size = base_tx_size
         + (inputs.size() * split_approx_input_size)
-        + (token_amounts.size() * split_approx_output_size_token);
+        + (token_amounts.size() * token_output_size);
 
     uint64_t const bch_for_tokens = token_amounts.size() * token_dust_limit;
 
     // Try with BCH change output included.
-    size_t const size_with_bch_output = base_estimated_size + split_approx_output_size_p2pkh;
+    size_t const size_with_bch_output = base_estimated_size + bch_output_size;
     uint64_t const fee_with_bch_output = size_with_bch_output * sats_per_byte;
 
     uint64_t bch_remaining;
@@ -743,8 +732,12 @@ create_tx_template(
     }
 
     // In send_all mode, only the destination output is created (no change).
-    size_t const output_count = send_all ? 1 : change_addresses.size() + 1;
-    size_t const outputs_size = output_count * approx_output_size;
+    size_t outputs_size = output_size(destination_address, std::nullopt);
+    if ( ! send_all) {
+        for (auto const& change_address : change_addresses) {
+            outputs_size += output_size(change_address, std::nullopt);
+        }
+    }
 
     // Select UTXOs for BCH only, using clean mode (never touches token UTXOs).
     auto const selection = send_all
@@ -908,7 +901,8 @@ create_token_tx_template(
     // the UTXO count.
     token_data_t const sent{token_category, fungible{amount_t(token_amount)}};
     uint64_t bch_amount = destination_satoshis - token_dust_limit;
-    size_t outputs_size = output_size(sent) + approx_output_size;
+    size_t const change_size = output_size(change_address, std::nullopt);
+    size_t outputs_size = output_size(destination_address, sent) + change_size;
 
     for (size_t round = 0; round <= available_utxos.size(); ++round) {
         auto const selection = select_utxos_both(
@@ -935,7 +929,7 @@ create_token_tx_template(
 
         // Ask for the planned outputs, BCH change included.
         bch_amount = cost.amount - token_dust_limit;
-        outputs_size = cost.size + approx_output_size;
+        outputs_size = cost.size + change_size;
     }
     return std::unexpected(error::insufficient_amount);
 }
@@ -992,7 +986,7 @@ create_nft_tx_template(
     if (sel.total_selected_bch < cost.amount + (size_alone * sats_per_byte)) {
         uint64_t const missing = cost.amount - std::min(cost.amount, sel.total_selected_bch);
         auto const fee_utxos = select_utxos(available_utxos, missing,
-            approx_input_size + cost.size + approx_output_size, bch_id, coin_selection_strategy::clean);
+            approx_input_size + cost.size + output_size(change_address, std::nullopt), bch_id, coin_selection_strategy::clean);
         if ( ! fee_utxos) {
             return std::unexpected(fee_utxos.error());
         }
