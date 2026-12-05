@@ -34,6 +34,7 @@
 #include <kth/database.hpp>
 #include <kth/database/in_place_directory.hpp>
 #include <kth/domain.hpp>
+#include <kth/domain/machine/sig_schemes.hpp>
 #include <kth/domain/multi_crypto_support.hpp>
 
 #include <kth/infrastructure/math/sip_hash.hpp>
@@ -109,6 +110,14 @@ block_chain::block_chain(blockchain::settings const& chain_settings,
     , block_organizer_(validation_mutex_, priority_pool_.get_executor(), priority_pool_.size(), priority_pool_, *this, chain_settings, network, relay_transactions)
     , utxoz_db_(utxo_gate_)
 {
+#if defined(KTH_CURRENCY_BCH)
+    // CHIP-2026-06: chain_state derives the bch_sig_schemes flag from this.
+    domain::machine::sig_schemes::set_activation_time(chain_settings.sig_schemes_activation_time);
+    if (chain_settings.sig_schemes_activation_time != domain::machine::sig_schemes::never_activation_time) {
+        spdlog::warn("[blockchain] EXPERIMENTAL: CHIP-2026-06 hybrid signatures (secp256k1 + SLH-DSA-SHA2-128s) activate at median time past {}",
+            chain_settings.sig_schemes_activation_time);
+    }
+#endif
     spdlog::debug("[blockchain] block_chain constructor completed successfully");
     spdlog::info("[blockchain] Mempool backend: {}", mempool_backend_name);
 }

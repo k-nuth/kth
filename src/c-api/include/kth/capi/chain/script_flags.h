@@ -75,6 +75,7 @@ typedef uint64_t kth_script_flags_t;
 #define kth_script_flags_bch_bitwise_ops                   (1ULL << 29)   // 2026-May leibniz (1778846400) - OP_INVERT, shifts
 #define kth_script_flags_bch_p2s                           (1ULL << 30)   // 2026-May leibniz (1778846400) - Pay-to-Script
 #define kth_script_flags_bch_2027_may                      (1ULL << 31)   // 2027-May cantor (xxxxxxxxx)
+#define kth_script_flags_bch_sig_schemes                   (1ULL << 32)   // CHIP-2026-06 hybrid signatures (experimental: in no upgrade, not in all_rules)
 
 // Policy/standardness flags (grow from bit 61 downward, not enforced in block validation)
 #define kth_script_flags_bch_vm_limits_standard            (1ULL << 57)   // strict (relay) VM limit costing — 3x hash iter cost (BCHN: SCRIPT_VM_LIMITS_STANDARD). Only meaningful when bch_vm_limits is active.
@@ -104,7 +105,11 @@ typedef uint64_t kth_script_flags_t;
 #define kth_script_flags_all_policy_flags                  (kth_script_flags_bch_disallow_segwit_recovery | kth_script_flags_bch_discourage_upgradable_nops | kth_script_flags_bch_input_sigchecks | kth_script_flags_bch_minimalif | kth_script_flags_bch_vm_limits_standard)
 
 /// All consensus rules (excludes policy flags, retarget, and unverified).
+#if defined(KTH_CURRENCY_BCH)
+#define kth_script_flags_all_rules                         (0xffffffffffffffff & ~kth_script_flags_all_policy_flags & ~kth_script_flags_retarget & ~kth_script_flags_unverified & ~kth_script_flags_bch_sig_schemes)
+#else
 #define kth_script_flags_all_rules                         (0xffffffffffffffff & ~kth_script_flags_all_policy_flags & ~kth_script_flags_retarget & ~kth_script_flags_unverified)
+#endif
 
 /// All bits set (consensus + policy + internal).
 #define kth_script_flags_all_bits                          0xffffffffffffffff

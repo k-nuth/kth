@@ -317,6 +317,10 @@ typedef enum kth_error_code {
     // CHIP-2025-03 coinbase shape: version 1, locktime 0 and outputs >= 25 BCH.
     // Appended last so no existing code is renumbered.
     kth_ec_coinbase_shape,
+    // CHIP-2026-06 hybrid signatures (experimental): a compound signature that
+    // does not split into its legs, and a signature scheme that is not active.
+    kth_ec_sig_compound,
+    kth_ec_sig_scheme,
 
     // C-API boundary errors
     kth_ec_out_of_memory = 10000,  // Allocation failed inside the C-API

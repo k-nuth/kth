@@ -48,6 +48,9 @@ domain::config::network get_network(uint32_t identifier, bool is_chipnet) {
             return domain::config::network::testnet4;
         case netmagic::bch_scalenet:
             return domain::config::network::scalenet;
+        case netmagic::bch_pq_tempnet:
+            // A fork of chipnet: its genesis block, checkpoints and limits.
+            return domain::config::network::chipnet;
         default:
         case netmagic::bch_mainnet:
             return domain::config::network::mainnet;

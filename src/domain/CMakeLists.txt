@@ -197,6 +197,9 @@ set(kth_sources_just_legacy
 
         src/machine/interpreter.cpp
 
+        # CHIP-2026-06: SLH-DSA-SHA2-128s verification (NIST FIPS 205).
+        src/machine/slhdsa128s.cpp
+
         src/machine/opcode.cpp
         src/machine/operation.cpp
         src/machine/program.cpp
@@ -292,6 +295,23 @@ set(kth_sources_just_legacy
   ${kth_sources_just_legacy}
   src/message/get_blocks.cpp
 )
+
+# The vendored slhdsa-c that src/machine/slhdsa128s.cpp verifies with
+# (src/machine/slhdsa/KTH-VENDORING.md). CHIP-2026-06 is a rule of Bitcoin
+# Cash, so no other currency builds it.
+set(kth_slhdsa_sources
+  src/machine/slhdsa/sha2_256.c
+  src/machine/slhdsa/sha2_512.c
+  src/machine/slhdsa/slh_dsa.c
+  src/machine/slhdsa/slh_sha2.c
+)
+
+if (${CURRENCY} STREQUAL "BCH")
+  set(kth_sources_just_legacy
+    ${kth_sources_just_legacy}
+    ${kth_slhdsa_sources}
+  )
+endif()
 
 set(kth_sources_just_kth
     # src/wallet/transaction_functions.cpp
@@ -424,6 +444,8 @@ set(kth_headers
     include/kth/domain/machine/interpreter.hpp
     include/kth/domain/machine/program.hpp
     include/kth/domain/machine/script_flags.hpp
+    include/kth/domain/machine/sig_schemes.hpp
+    include/kth/domain/machine/slhdsa128s.hpp
     include/kth/domain/machine/script_pattern.hpp
     include/kth/domain/math/limits.hpp
     include/kth/domain/math/stealth.hpp
@@ -645,6 +667,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         test/machine/opcode.cpp
         test/machine/operation.cpp
         test/machine/program.cpp
+        test/machine/sig_schemes.cpp
 
         test/math/domain_limits_constraints.cpp
         test/math/limits.cpp
@@ -712,6 +735,13 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 
   target_link_libraries(kth_domain_test PUBLIC ${PROJECT_NAME})
   target_link_libraries(kth_domain_test PRIVATE Catch2::Catch2WithMain)
+
+  # test/machine/sig_schemes.cpp generates keys and signs with slhdsa-c, which
+  # the node never does. slhdsa-c declares no exports, so a Windows DLL of this
+  # library offers none of it: in a shared build the tests compile it themselves.
+  if (ENABLE_SHARED AND ${CURRENCY} STREQUAL "BCH")
+    target_sources(kth_domain_test PRIVATE ${kth_slhdsa_sources})
+  endif()
 
   if(Python3_FOUND AND CURRENCY STREQUAL "BCH")
     set(kth_address_literal_options "${CMAKE_CURRENT_BINARY_DIR}/address_literal_options_$<CONFIG>.rsp")

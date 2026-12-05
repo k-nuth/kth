@@ -291,6 +291,8 @@ void add_settings(CLI::App& app, configuration& cfg) {
 #if defined(KTH_CURRENCY_BCH)
     app.add_option("--fork.leibniz_activation_time", cfg.chain.leibniz_activation_time);
     app.add_option("--fork.cantor_activation_time",  cfg.chain.cantor_activation_time);
+    app.add_option("--fork.sig_schemes_activation_time", cfg.chain.sig_schemes_activation_time,
+        "EXPERIMENTAL: median time past from which CHIP-2026-06 hybrid signatures (secp256k1 + SLH-DSA-SHA2-128s) are valid. Scheduled on no network (default: never); 1794744000 on the PQ-Tempnet. Set it before the first start: a block rejected without it stays rejected in that data directory.");
     app.add_option("--fork.asert_half_life",         cfg.chain.asert_half_life);
 #endif
 

@@ -21,6 +21,7 @@
 #include <kth/domain/constants.hpp>
 #include <kth/domain/machine/opcode.hpp>
 #include <kth/domain/machine/script_flags.hpp>
+#include <kth/domain/machine/sig_schemes.hpp>
 #include <kth/domain/multi_crypto_support.hpp>
 
 #include <kth/infrastructure/config/checkpoint.hpp>
@@ -654,6 +655,13 @@ chain_state::activations chain_state::activation(data const& values, script_flag
     auto const mtp = median_time_past(values);
     if (is_mtp_activated(mtp, std::to_underlying(cantor_activation_time))) {
         result.flags |= to_flags(upgrade::bch_cantor);
+    }
+
+    // CHIP-2026-06 (post-quantum and hybrid signatures; BCHN: "Upgrade 13").
+    // A draft, scheduled on no network: the activation time is "never" unless
+    // the node was configured with one (fork.sig_schemes_activation_time).
+    if (is_mtp_activated(mtp, machine::sig_schemes::activation_time())) {
+        result.flags |= script_flags::bch_sig_schemes;
     }
 
     // Old rules with Replay Protection
