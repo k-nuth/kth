@@ -230,7 +230,6 @@ set(kth_sources_just_legacy
         src/math/external/zeroize.c
 
         src/message/message_tools.cpp
-        src/message/messages.cpp
         src/message/network_address.cpp
 
         src/unicode/console_streambuf.cpp
