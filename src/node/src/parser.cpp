@@ -291,6 +291,11 @@ void add_settings(CLI::App& app, configuration& cfg) {
 #if defined(KTH_CURRENCY_BCH)
     app.add_option("--fork.leibniz_activation_time", cfg.chain.leibniz_activation_time);
     app.add_option("--fork.cantor_activation_time",  cfg.chain.cantor_activation_time);
+    // Known to every build: a build without the feature refuses it (see
+    // check_hybrid_signatures) rather than ignore it in a configuration file.
+    app.add_option("--fork.hybrid_signatures_activation_time", cfg.chain.hybrid_signatures_activation_time,
+        "Median time past from which a public key may be a compound one (CHIP-2026-06, a draft). "
+        "Needs a build with the option hybrid_signatures; no network has a date by default.");
     app.add_option("--fork.asert_half_life",         cfg.chain.asert_half_life);
 #endif
 
@@ -424,6 +429,19 @@ bool check_sv2([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::
 #if ! defined(KTH_WITH_SV2)
     if (cfg.sv2.enabled) {
         error << "Error: sv2.enabled needs a build with the option sv2." << std::endl;
+        return false;
+    }
+#endif
+    return true;
+}
+
+// A node given a date for the hybrid signatures was asked to follow a chain
+// that has them. A build without the feature cannot validate that chain, so
+// it refuses to start rather than follow another one.
+bool check_hybrid_signatures([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+#if defined(KTH_CURRENCY_BCH) && ! defined(KTH_WITH_HYBRID_SIGNATURES)
+    if (cfg.chain.hybrid_signatures_activation_time != std::to_underlying(bch_hybrid_signatures_never)) {
+        error << "Error: fork.hybrid_signatures_activation_time needs a build with the option hybrid_signatures." << std::endl;
         return false;
     }
 #endif
@@ -596,7 +614,7 @@ bool parser::parse(int argc, char const* argv[], std::ostream& error) {
 
         if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
             || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
-            || ! check_sv2(configured, error)) {
+            || ! check_sv2(configured, error) || ! check_hybrid_signatures(configured, error)) {
             return false;
         }
 
@@ -674,7 +692,7 @@ bool parser::parse_from_file(kth::path const& config_path, std::ostream& error) 
 
     if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
             || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
-            || ! check_sv2(configured, error)) {
+            || ! check_sv2(configured, error) || ! check_hybrid_signatures(configured, error)) {
         return false;
     }
 

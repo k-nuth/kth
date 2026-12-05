@@ -161,6 +161,7 @@ struct KD_API chain_state {
                 // , galois_t galois_activation_time
                 // , leibniz_t leibniz_activation_time
                 , cantor_t cantor_activation_time
+                , hybrid_signatures_t hybrid_signatures_activation_time = bch_hybrid_signatures_never
 #endif  //KTH_CURRENCY_BCH
     );
 
@@ -249,6 +250,9 @@ struct KD_API chain_state {
 
     [[nodiscard]]
     cantor_t cantor_activation_time() const;
+
+    [[nodiscard]]
+    hybrid_signatures_t hybrid_signatures_activation_time() const;
 
     static
     bool is_faster_blocks_activated(uint32_t parent_median_time_past, cantor_t activation_time);
@@ -351,6 +355,12 @@ struct KD_API chain_state {
 
     [[nodiscard]]
     bool is_cantor_enabled() const;
+
+    /// Whether the block this state is for takes a compound public key
+    /// (CHIP-2026-06). Always false in a build without the option
+    /// hybrid_signatures.
+    [[nodiscard]]
+    bool is_hybrid_signatures_enabled() const;
 #endif  //KTH_CURRENCY_BCH
 
     static
@@ -380,6 +390,7 @@ protected:
             // , galois_t galois_activation_time
             // , leibniz_t leibniz_activation_time
             , cantor_t cantor_activation_time
+            , hybrid_signatures_t hybrid_signatures_activation_time = bch_hybrid_signatures_never
 #endif  //KTH_CURRENCY_BCH
     );
 
@@ -578,6 +589,7 @@ private:
     // galois_t const galois_activation_time_;
     // leibniz_t const leibniz_activation_time_;
     cantor_t const cantor_activation_time_;
+    hybrid_signatures_t const hybrid_signatures_activation_time_;
 #endif  //KTH_CURRENCY_BCH
 };
 
