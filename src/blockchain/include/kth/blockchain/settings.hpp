@@ -9,6 +9,7 @@
 #include <filesystem>
 
 #include <kth/domain.hpp>
+#include <kth/domain/machine/sig_schemes.hpp>
 #include <kth/infrastructure/config/endpoint.hpp>
 
 #include <kth/blockchain/define.hpp>
@@ -202,6 +203,12 @@ struct KB_API settings {
     // Cantor: Faster Blocks activation MTP (2027-May-15 12:00 UTC by default).
     // Chipnet activates 2026-Nov-15; tempnet activates 2026-Oct-15.
     uint64_t cantor_activation_time = std::to_underlying(bch_cantor_activation_time);
+
+    // CHIP-2026-06 Post-Quantum and Hybrid Signatures (BCHN: "Upgrade 13",
+    // -upgrade13activationtime): activation MTP. A draft, scheduled on no
+    // network, so the default is "never". The PQ-Tempnet (a fork of chipnet)
+    // runs it from 1794744000.
+    uint64_t sig_schemes_activation_time = domain::machine::sig_schemes::never_activation_time;
 
     // //????-???-?? network upgrade, defaults to 9999999999: ??? ??, ???? 12:00:00 UTC protocol upgrade
     // uint64_t unnamed_activation_time = std::to_underlying(bch_unnamed_activation_time);

@@ -24,6 +24,10 @@ constexpr uint32_t bch_regtest  = 0xfabfb5daU;
 constexpr uint32_t bch_testnet4 = 0xafdab7e2U;
 constexpr uint32_t bch_scalenet = 0xa2e1afc3U;
 constexpr uint32_t bch_chipnet  = 0xafdab7e2U;
+// EXPERIMENTAL: the BCH PQ-Tempnet (CHIP-2026-06 hybrid signatures). It is
+// chipnet up to height 359765 and has a wire identity of its own, so a node
+// run as chipnet with `net.identifier = 2933569506` follows it.
+constexpr uint32_t bch_pq_tempnet = 0xaedab7e2U;
 #else
 constexpr uint32_t btc_mainnet = 0xd9b4bef9U;
 constexpr uint32_t btc_testnet = 0x0709110bU;

@@ -95,6 +95,12 @@ enum script_flags : script_flags_t {
     bch_bitwise_ops          = 1ULL << 29,   //2026-May leibniz (1778846400) - OP_INVERT, shifts
     bch_p2s                  = 1ULL << 30,   //2026-May leibniz (1778846400) - Pay-to-Script
     bch_2027_may             = 1ULL << 31,   //2027-May cantor (xxxxxxxxx)
+    // CHIP-2026-06 Post-Quantum and Hybrid Signatures (BCHN: "Upgrade 13",
+    // SCRIPT_ENABLE_SIG_SCHEMES). A draft: part of no scheduled upgrade, so it
+    // is in no `upgrade::` mask and not in `all_rules`. chain_state sets it once
+    // the median time past reaches sig_schemes::activation_time() ("never"
+    // unless configured, as for the PQ-Tempnet).
+    bch_sig_schemes          = 1ULL << 32,
 
     // Policy/standardness flags (grow from bit 61 downward, not enforced in block validation)
     bch_vm_limits_standard         = 1ULL << 57, // strict (relay) VM limit costing — 3x hash iter cost (BCHN: SCRIPT_VM_LIMITS_STANDARD). Only meaningful when bch_vm_limits is active.
@@ -125,7 +131,11 @@ enum script_flags : script_flags_t {
                      | bch_input_sigchecks | bch_minimalif | bch_vm_limits_standard,
 
     /// All consensus rules (excludes policy flags, retarget, and unverified).
-    all_rules = 0xffffffffffffffff & ~all_policy_flags & ~retarget & ~unverified,
+    all_rules = 0xffffffffffffffff & ~all_policy_flags & ~retarget & ~unverified
+#if defined(KTH_CURRENCY_BCH)
+              & ~bch_sig_schemes
+#endif
+              ,
 
     /// All bits set (consensus + policy + internal).
     all_bits = 0xffffffffffffffff

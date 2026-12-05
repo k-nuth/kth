@@ -197,6 +197,14 @@ set(kth_sources_just_legacy
 
         src/machine/interpreter.cpp
 
+        # CHIP-2026-06: SLH-DSA-SHA2-128s verification (NIST FIPS 205), over the
+        # vendored slhdsa-c (src/machine/slhdsa/KTH-VENDORING.md).
+        src/machine/slhdsa128s.cpp
+        src/machine/slhdsa/sha2_256.c
+        src/machine/slhdsa/sha2_512.c
+        src/machine/slhdsa/slh_dsa.c
+        src/machine/slhdsa/slh_sha2.c
+
         src/machine/opcode.cpp
         src/machine/operation.cpp
         src/machine/program.cpp
@@ -424,6 +432,8 @@ set(kth_headers
     include/kth/domain/machine/interpreter.hpp
     include/kth/domain/machine/program.hpp
     include/kth/domain/machine/script_flags.hpp
+    include/kth/domain/machine/sig_schemes.hpp
+    include/kth/domain/machine/slhdsa128s.hpp
     include/kth/domain/machine/script_pattern.hpp
     include/kth/domain/math/limits.hpp
     include/kth/domain/math/stealth.hpp
@@ -645,6 +655,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         test/machine/opcode.cpp
         test/machine/operation.cpp
         test/machine/program.cpp
+        test/machine/sig_schemes.cpp
 
         test/math/domain_limits_constraints.cpp
         test/math/limits.cpp

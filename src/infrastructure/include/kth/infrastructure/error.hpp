@@ -346,6 +346,11 @@ enum error_code_t {
     // Appended last so no existing code is renumbered.
     coinbase_shape,
 
+    // CHIP-2026-06 (post-quantum and hybrid signatures). Appended last so no
+    // existing code is renumbered.
+    sig_compound,       ///< Malformed compound (hybrid) signature framing (BCHN: SIG_COMPOUND).
+    sig_scheme,         ///< Signature does not fit its public key's scheme (BCHN: SIG_SCHEME).
+
     // Last error code.
     last_error_code
 };
