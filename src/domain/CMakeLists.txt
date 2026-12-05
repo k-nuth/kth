@@ -736,6 +736,13 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   target_link_libraries(kth_domain_test PUBLIC ${PROJECT_NAME})
   target_link_libraries(kth_domain_test PRIVATE Catch2::Catch2WithMain)
 
+  # test/machine/sig_schemes.cpp generates keys and signs with slhdsa-c, which
+  # the node never does. slhdsa-c declares no exports, so a Windows DLL of this
+  # library offers none of it: in a shared build the tests compile it themselves.
+  if (ENABLE_SHARED AND ${CURRENCY} STREQUAL "BCH")
+    target_sources(kth_domain_test PRIVATE ${kth_slhdsa_sources})
+  endif()
+
   if(Python3_FOUND AND CURRENCY STREQUAL "BCH")
     set(kth_address_literal_options "${CMAKE_CURRENT_BINARY_DIR}/address_literal_options_$<CONFIG>.rsp")
     include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/KthCompileTests.cmake")
