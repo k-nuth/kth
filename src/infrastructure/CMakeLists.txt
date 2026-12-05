@@ -567,6 +567,11 @@ set(kth_sources ${kth_sources} ${bitcoin_core_crypto_sources})
 # =============================================================================
 # Main library
 # =============================================================================
+if (KTH_WITH_HYBRID_SIGNATURES)
+    set(kth_sources ${kth_sources} src/math/slhdsa.cpp)
+    set(kth_headers ${kth_headers} include/kth/infrastructure/math/slhdsa.hpp)
+endif()
+
 add_library(${PROJECT_NAME} ${MODE} ${kth_sources} ${kth_headers})
 add_library(${PROJECT_NAME}::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX CXX_STANDARD 23 CXX_STANDARD_REQUIRED TRUE)
@@ -596,6 +601,10 @@ endif()
 
 if (NOT ENABLE_SHARED)
     target_compile_definitions(${PROJECT_NAME} PUBLIC -DKI_STATIC)
+endif()
+
+if (KTH_WITH_HYBRID_SIGNATURES)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_WITH_HYBRID_SIGNATURES)
 endif()
 
 target_include_directories(${PROJECT_NAME} SYSTEM PUBLIC ${Boost_INCLUDE_DIR})
@@ -793,6 +802,15 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 
   include(CTest)
   kth_register_tests(kth_infrastructure_test)
+
+  if (KTH_WITH_HYBRID_SIGNATURES)
+    add_executable(kth_infrastructure_hybrid_signatures_test
+        test/math/slhdsa.cpp)
+    target_include_directories(kth_infrastructure_hybrid_signatures_test PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>)
+    target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE ${PROJECT_NAME})
+    target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE Catch2::Catch2WithMain)
+    kth_register_tests(kth_infrastructure_hybrid_signatures_test)
+  endif()
 
   _group_sources(kth_infrastructure_test "${CMAKE_CURRENT_LIST_DIR}/test")
 

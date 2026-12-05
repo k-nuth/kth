@@ -633,6 +633,8 @@ class KthRecipe(KnuthConanFileV2):
             infrastructure_defines.append("KTH_WITH_QRENCODE")
         if self.options.jemalloc:
             infrastructure_defines.append("KTH_WITH_JEMALLOC")
+        if self.options.hybrid_signatures:
+            infrastructure_defines.append("KTH_WITH_HYBRID_SIGNATURES")
         self.cpp_info.components["infrastructure"].defines = infrastructure_defines + sigverify_defines
         # Infrastructure directly uses GMP for big_number, independently of consensus.
         self.cpp_info.components["infrastructure"].requires = [
