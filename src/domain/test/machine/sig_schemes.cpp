@@ -18,6 +18,8 @@
 #include <kth/domain/machine/sig_schemes.hpp>
 #include <kth/domain/machine/slhdsa128s.hpp>
 
+#if defined(KTH_CURRENCY_BCH)
+
 // Test only: key generation and signing, which the node itself never does.
 #include "../../src/machine/slhdsa/slh_dsa.h"
 
@@ -681,3 +683,5 @@ TEST_CASE("sig schemes: verdicts match the BCHN reference implementation", "[sig
     REQUIRE(valid >= 20);
     REQUIRE(invalid >= 60);
 }
+
+#endif // KTH_CURRENCY_BCH

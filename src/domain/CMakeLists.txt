@@ -197,13 +197,8 @@ set(kth_sources_just_legacy
 
         src/machine/interpreter.cpp
 
-        # CHIP-2026-06: SLH-DSA-SHA2-128s verification (NIST FIPS 205), over the
-        # vendored slhdsa-c (src/machine/slhdsa/KTH-VENDORING.md).
+        # CHIP-2026-06: SLH-DSA-SHA2-128s verification (NIST FIPS 205).
         src/machine/slhdsa128s.cpp
-        src/machine/slhdsa/sha2_256.c
-        src/machine/slhdsa/sha2_512.c
-        src/machine/slhdsa/slh_dsa.c
-        src/machine/slhdsa/slh_sha2.c
 
         src/machine/opcode.cpp
         src/machine/operation.cpp
@@ -300,6 +295,23 @@ set(kth_sources_just_legacy
   ${kth_sources_just_legacy}
   src/message/get_blocks.cpp
 )
+
+# The vendored slhdsa-c that src/machine/slhdsa128s.cpp verifies with
+# (src/machine/slhdsa/KTH-VENDORING.md). CHIP-2026-06 is a rule of Bitcoin
+# Cash, so no other currency builds it.
+set(kth_slhdsa_sources
+  src/machine/slhdsa/sha2_256.c
+  src/machine/slhdsa/sha2_512.c
+  src/machine/slhdsa/slh_dsa.c
+  src/machine/slhdsa/slh_sha2.c
+)
+
+if (${CURRENCY} STREQUAL "BCH")
+  set(kth_sources_just_legacy
+    ${kth_sources_just_legacy}
+    ${kth_slhdsa_sources}
+  )
+endif()
 
 set(kth_sources_just_kth
     # src/wallet/transaction_functions.cpp

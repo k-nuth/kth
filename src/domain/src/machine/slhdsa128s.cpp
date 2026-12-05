@@ -4,6 +4,8 @@
 
 #include <kth/domain/machine/slhdsa128s.hpp>
 
+#if defined(KTH_CURRENCY_BCH)
+
 #include <kth/domain/machine/sig_schemes.hpp>
 
 // Vendored pq-code-package/slhdsa-c (NIST FIPS 205), SHA-2 subset, as vendored
@@ -29,3 +31,5 @@ bool verify_slhdsa128s(byte_span native_pubkey, byte_span signature, hash_digest
 }
 
 } // namespace kth::domain::machine
+
+#endif // KTH_CURRENCY_BCH

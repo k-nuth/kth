@@ -9,6 +9,8 @@
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/infrastructure/utility/data.hpp>
 
+#if defined(KTH_CURRENCY_BCH)
+
 namespace kth::domain::machine {
 
 /// Verify a NIST FIPS 205 SLH-DSA-SHA2-128s signature (pure `slh_verify`,
@@ -27,5 +29,7 @@ KD_API bool verify_slhdsa128s(byte_span native_pubkey, byte_span signature, hash
 KD_API bool verify_slhdsa128s_message(byte_span native_pubkey, byte_span signature, byte_span message, byte_span context);
 
 } // namespace kth::domain::machine
+
+#endif // KTH_CURRENCY_BCH
 
 #endif // KTH_DOMAIN_MACHINE_SLHDSA128S_HPP_
