@@ -31,6 +31,11 @@ on:
       - src/infrastructure/third-party/bitcoin-core/crypto/**
       - src/domain/include/kth/domain/machine/signature_schemes.hpp
       - src/domain/test/machine/signature_schemes.cpp
+      - src/domain/test/machine/hybrid_signatures.cpp
+      - src/domain/test/machine/hybrid_signatures_reference_vectors.ipp
+      - src/domain/test/machine/hybrid_signatures_tempnet_tx.ipp
+      - src/domain/include/kth/domain/impl/machine/interpreter.ipp
+      - src/domain/include/kth/domain/machine/script_flags.hpp
       - src/domain/include/kth/domain/constants/common.hpp
       - conanfile.py
       - conan.lock
@@ -83,5 +88,5 @@ jobs:
           cmake --build --preset conan-release -j"$(nproc)" --target kth_infrastructure_hybrid_signatures_test kth_domain_hybrid_signatures_test
       - name: Test the SLH-DSA verification
         run: ./build/build/Release/src/infrastructure/kth_infrastructure_hybrid_signatures_test
-      - name: Test the signature schemes
+      - name: Test the signature schemes and the script rules
         run: ./build/build/Release/src/domain/kth_domain_hybrid_signatures_test
