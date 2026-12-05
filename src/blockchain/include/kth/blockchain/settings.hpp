@@ -203,6 +203,12 @@ struct KB_API settings {
     // Chipnet activates 2026-Nov-15; tempnet activates 2026-Oct-15.
     uint64_t cantor_activation_time = std::to_underlying(bch_cantor_activation_time);
 
+    // CHIP-2026-06 "Post-Quantum and Hybrid Signatures": the median time past
+    // from which a public key may be a compound one. A draft, in no upgrade:
+    // no network has a date for it, and only a build with the option
+    // hybrid_signatures takes one.
+    uint64_t hybrid_signatures_activation_time = std::to_underlying(bch_hybrid_signatures_never);
+
     // //????-???-?? network upgrade, defaults to 9999999999: ??? ??, ???? 12:00:00 UTC protocol upgrade
     // uint64_t unnamed_activation_time = std::to_underlying(bch_unnamed_activation_time);
 
