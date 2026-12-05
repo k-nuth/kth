@@ -96,9 +96,9 @@ enum script_flags : script_flags_t {
     bch_p2s                  = 1ULL << 30,   //2026-May leibniz (1778846400) - Pay-to-Script
     bch_2027_may             = 1ULL << 31,   //2027-May cantor (xxxxxxxxx)
     // CHIP-2026-06 "Post-Quantum and Hybrid Signatures": a public key may be a
-    // compound one. A draft, in no upgrade: nothing sets this flag for a
-    // network, and only a build with the optional feature hybrid_signatures
-    // reads it.
+    // compound one. A draft: Peano would carry it, no network has a date for
+    // Peano, and only a build with the optional feature hybrid_signatures
+    // sets or reads this flag.
     bch_hybrid_signatures    = 1ULL << 32,
 
     // Policy/standardness flags (grow from bit 61 downward, not enforced in block validation)

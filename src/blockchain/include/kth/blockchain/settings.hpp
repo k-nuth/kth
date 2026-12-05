@@ -203,6 +203,13 @@ struct KB_API settings {
     // Chipnet activates 2026-Nov-15; tempnet activates 2026-Oct-15.
     uint64_t cantor_activation_time = std::to_underlying(bch_cantor_activation_time);
 
+    // Peano: proposed for 2028-May-15 and not scheduled, so no network has a
+    // date for it. It would carry CHIP-2026-06 "Post-Quantum and Hybrid
+    // Signatures", a draft: from this median time past a public key may be a
+    // compound one, and only a build with the option hybrid_signatures and
+    // without the consensus library takes a date.
+    uint64_t peano_activation_time = std::to_underlying(bch_peano_activation_time);
+
     // //????-???-?? network upgrade, defaults to 9999999999: ??? ??, ???? 12:00:00 UTC protocol upgrade
     // uint64_t unnamed_activation_time = std::to_underlying(bch_unnamed_activation_time);
 

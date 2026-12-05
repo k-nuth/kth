@@ -1469,6 +1469,7 @@ std::string header_sync::runtime_settings() const {
     chain.put("bch_leibniz", c.bch_leibniz);
     chain.put("leibniz_activation_time", c.leibniz_activation_time);
     chain.put("cantor_activation_time", c.cantor_activation_time);
+    chain.put("peano_activation_time", c.peano_activation_time);
     chain.put("asert_half_life", c.asert_half_life);
 #endif
     root.raw("chain", chain.finish());

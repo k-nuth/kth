@@ -757,6 +757,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 
   if (KTH_WITH_HYBRID_SIGNATURES)
     add_executable(kth_domain_hybrid_signatures_test
+        test/chain/hybrid_signatures_activation.cpp
         test/machine/hybrid_signatures.cpp
         test/machine/signature_schemes.cpp)
     target_include_directories(kth_domain_hybrid_signatures_test PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>)
