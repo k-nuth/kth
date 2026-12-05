@@ -353,6 +353,7 @@ static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::ma
 static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::machine::script_flags>>(kth::domain::machine::script_flags::bch_bitwise_ops), +kth_script_flags_bch_bitwise_ops));
 static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::machine::script_flags>>(kth::domain::machine::script_flags::bch_p2s), +kth_script_flags_bch_p2s));
 static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::machine::script_flags>>(kth::domain::machine::script_flags::bch_2027_may), +kth_script_flags_bch_2027_may));
+static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::machine::script_flags>>(kth::domain::machine::script_flags::bch_hybrid_signatures), +kth_script_flags_bch_hybrid_signatures));
 static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::machine::script_flags>>(kth::domain::machine::script_flags::bch_vm_limits_standard), +kth_script_flags_bch_vm_limits_standard));
 static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::machine::script_flags>>(kth::domain::machine::script_flags::bch_minimalif), +kth_script_flags_bch_minimalif));
 static_assert(std::cmp_equal(+static_cast<std::underlying_type_t<kth::domain::machine::script_flags>>(kth::domain::machine::script_flags::bch_input_sigchecks), +kth_script_flags_bch_input_sigchecks));

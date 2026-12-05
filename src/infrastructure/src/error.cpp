@@ -54,6 +54,8 @@ std::string_view kth::error::message(int ev) noexcept {
         { error::standardness_datacarrier_size, "oversize-op-return" },
         { error::standardness_inputs, "bad-txns-nonstandard-inputs" },
         { error::coinbase_shape, "bad-cb-shape" },
+        { error::sig_compound, "sig_compound" },
+        { error::sig_scheme, "sig_scheme" },
         { error::not_implemented, "feature not implemented" },
         { error::oversubscribed, "service oversubscribed" },
 
