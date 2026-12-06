@@ -97,6 +97,7 @@ block_chain::block_chain(blockchain::settings const& chain_settings,
     : stopped_(true)
     , block_submissions_(std::move(submissions))
     , settings_(chain_settings)
+    , rejection_rules_(chain_settings.consensus_rules_digest(network))
     , notify_limit_seconds_(chain_settings.notify_limit_hours * hour_seconds)
     , chain_state_populator_(*this, chain_settings, network)
     , database_(database_settings)
@@ -401,7 +402,9 @@ bool block_chain::start(uint32_t disk_magic) {
 
     // Startup owns the index exclusively. Restore verdicts before any peer or
     // organizer can admit headers, including hashes absent after truncation.
-    auto rejections = database_.internal_db().rejected_blocks();
+    // Only those reached under the rules in force: a block rejected under
+    // other settings is judged again when it comes.
+    auto rejections = database_.internal_db().rejected_blocks(rejection_rules_);
     if ( ! rejections) {
         spdlog::critical("[blockchain] Cannot read the persisted block rejection history");
         return false;
@@ -750,7 +753,7 @@ namespace {
 awaitable_expected<std::vector<hash_digest>> block_chain::rejected_blocks() const {
     co_return co_await ::asio::co_spawn(executor(),
         [this]() -> awaitable_expected<std::vector<hash_digest>> {
-            auto result = database_.internal_db().rejected_blocks();
+            auto result = database_.internal_db().rejected_blocks(rejection_rules_);
             if ( ! result) {
                 co_return kth::fail(error::operation_failed);
             }
@@ -763,7 +766,7 @@ awaitable_expected<std::vector<hash_digest>> block_chain::rejected_blocks() cons
     // the admission owner awaits completion before publishing the verdict.
     co_return co_await ::asio::co_spawn(executor(),
         [this, hash]() -> ::asio::awaitable<code> {
-            co_return database::succeed(database_.internal_db().record_rejected_block(hash))
+            co_return database::succeed(database_.internal_db().record_rejected_block(hash, rejection_rules_))
                 ? code(error::success) : code(error::operation_failed);
         }, ::asio::use_awaitable);
 }
