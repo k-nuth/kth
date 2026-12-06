@@ -151,6 +151,22 @@ full_node::~full_node() {
     }
 #endif
 
+#if ! defined(__EMSCRIPTEN__)
+    // The parser refuses these too; a configuration built by hand gets here,
+    // and is refused before the chain starts.
+#if ! defined(KTH_WITH_I2P)
+    if ( ! network_settings_.i2psam.empty()) {
+        spdlog::error("[node] net.i2psam needs a build with the option i2p.");
+        co_return error::operation_failed;
+    }
+#else
+    if ( ! network_settings_.i2psam.empty() && ! network::sam_bridge_endpoint(network_settings_.i2psam)) {
+        spdlog::error("[node] net.i2psam must be a numeric IP and a nonzero port.");
+        co_return error::operation_failed;
+    }
+#endif
+#endif
+
 #if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)
     // The parser refuses this too; a configuration built by hand gets here.
     if (compact_filters_refused_) {
