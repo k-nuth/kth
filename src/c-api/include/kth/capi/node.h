@@ -16,6 +16,8 @@
 extern "C" {
 #endif
 
+// NULL when this build cannot validate the chain the settings ask for: see
+// kth_blockchain_settings.peano_activation_time.
 KTH_EXPORT
 kth_node_t kth_node_construct(kth_settings const* settings, kth_bool_t stdout_enabled);
 
