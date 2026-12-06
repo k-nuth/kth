@@ -23,6 +23,17 @@ struct KB_API settings {
     /// Fork flags combiner.
     domain::script_flags_t enabled_flags() const;
 
+    /// A digest of what decides whether a block is valid here: the network
+    /// and the rules these settings turn on, with their dates and parameters.
+    /// A verdict on a block holds under the rules it was reached with and
+    /// under no others, so a stored one carries this. The version of the node
+    /// is no part of it: a release that leaves the rules alone keeps the
+    /// verdicts.
+    ///
+    /// A setting added to the consensus rules has to be added to it.
+    [[nodiscard]]
+    hash_digest consensus_rules_digest(domain::config::network network) const;
+
     /// Fill `checkpoints_sorted` and `max_checkpoint_height` from `checkpoints`.
     /// The constructor does it for the network's own list; call it again after
     /// replacing or extending `checkpoints` so the derived fields describe them.
