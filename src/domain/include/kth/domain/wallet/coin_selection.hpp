@@ -330,19 +330,40 @@ std::vector<double> make_change_ratios(size_t change_count);
 //
 // Creates an unsigned transaction template that sends `token_amount` units
 // of the fungible token `token_category` to `destination_address`.
+// Destination and change addresses must be P2PKH (mainnet or testnet, 20-byte
+// hash).
 // Selects the UTXOs with select_utxos_both and builds:
 //   - output 0: the destination, carrying the tokens and
-//     `destination_satoshis` of BCH (token_dust_limit at least; more to send
-//     BCH and tokens together in one output)
+//     `destination_satoshis` of BCH (at least max(token_dust_limit,
+//     3 * (output_size + approx_input_size)); more to send BCH and tokens
+//     together in one output)
 //   - token change: the selected units of the category that are not sent
 //   - one output per NFT and per other category that a selected UTXO also
 //     carried: the NFT of a both_kinds UTXO of the category, and in mixed
 //     mode any token (the collateral of coin_selection_result)
 //   - BCH change, when it is not below bch_dust_limit
 //
-// Every change output goes to `change_address`. Token change and collateral
-// outputs carry token_dust_limit of BCH each, and the fee counts the size of
-// each token-carrying output, so both come out of the BCH change.
+// Every change output goes to `change_address`. Every token-carrying output
+// (destination, token change, and collateral) carries at least
+// max(token_dust_limit, 3 * (output_size + approx_input_size)) satoshis so
+// NFTs with long commitments (up to 128 bytes, 1035 sats) stay above the
+// size-based dust threshold; token change, collateral, and the fee of each
+// token-carrying output come out of the BCH change.
+//
+// Errors:
+//   - error::empty_utxo_list: `available_utxos` is empty
+//   - error::address_unsupported_type: `destination_address` or `change_address`
+//     is not P2PKH
+//   - error::token_invalid_category: `token_category == bch_id`
+//   - error::token_fungible_only_amount_zero: `token_amount == 0`
+//   - error::token_amount_overflow: `token_amount > INT64_MAX`
+//   - error::dusty_transaction: `destination_satoshis` is below the output's
+//     dust threshold
+//   - error::out_of_range: `destination_satoshis > max_money()`
+//   - error::token_fungible_insufficient: `available_utxos` holds fewer than
+//     `token_amount` units of `token_category`
+//   - error::insufficient_amount: selectable UTXOs cannot cover the planned
+//     outputs and fee
 //
 // Returns: (transaction, selected_utxo_indices, output_addresses, output_amounts),
 // as create_tx_template. The indices refer to `available_utxos`.
@@ -365,10 +386,29 @@ create_token_tx_template(
 //
 // Creates an unsigned transaction template that sends the NFT held by the
 // UTXO at `nft_outpoint` to `destination_address`, with its capability and
-// commitment, and `destination_satoshis` of BCH. The fungible amount of a
-// both_kinds UTXO goes back to `change_address` in its own output. The NFT
-// UTXO pays what it can of the outputs and the fee; BCH-only UTXOs pay the
-// rest (clean selection), and BCH change goes to `change_address`.
+// commitment, and `destination_satoshis` of BCH. Destination and change
+// addresses must be P2PKH (mainnet or testnet, 20-byte hash). When
+// `destination_satoshis` is std::nullopt, the NFT output carries its
+// size-based minimum dust max(token_dust_limit, 3 * (output_size +
+// approx_input_size)) (800 sats for commitments up to 49 bytes, scaling up
+// to 1035 sats at 128 bytes); explicit values below that minimum are
+// rejected. The fungible amount of a both_kinds UTXO goes back to
+// `change_address` in its own output. The NFT UTXO pays what it can of the
+// outputs and the fee; BCH-only UTXOs pay the rest (clean selection), and
+// BCH change goes to `change_address` when not below bch_dust_limit.
+//
+// Errors:
+//   - error::empty_utxo_list: `available_utxos` is empty
+//   - error::address_unsupported_type: `destination_address` or `change_address`
+//     is not P2PKH
+//   - error::utxo_not_found: `nft_outpoint` is not in `available_utxos`
+//   - error::token_missing_nft: the UTXO at `nft_outpoint` carries no token
+//     or no NFT
+//   - error::dusty_transaction: explicit `destination_satoshis` is below the
+//     NFT output's dust threshold
+//   - error::out_of_range: explicit `destination_satoshis > max_money()`
+//   - error::insufficient_amount: the NFT UTXO plus BCH-only UTXOs cannot
+//     cover the planned outputs and fee
 //
 // Returns: (transaction, selected_utxo_indices, output_addresses, output_amounts),
 // as create_tx_template. The indices refer to `available_utxos`; the NFT UTXO
@@ -381,7 +421,7 @@ create_nft_tx_template(
     chain::output_point const& nft_outpoint,
     payment_address const& destination_address,
     payment_address const& change_address,
-    uint64_t destination_satoshis = token_dust_limit
+    std::optional<uint64_t> destination_satoshis = std::nullopt
 );
 
 } // namespace kth::domain::wallet

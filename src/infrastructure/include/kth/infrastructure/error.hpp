@@ -349,6 +349,9 @@ enum error_code_t {
     // renumbered.
     sig_compound,                       // A compound signature that is not one signature of each scheme of its key
     sig_scheme,                         // A signature that does not fit the scheme of its key
+    // Wallet token transaction templates. Appended last so no existing code is
+    // renumbered.
+    token_missing_nft,                  // UTXO does not carry an NFT
 
     // Last error code.
     last_error_code

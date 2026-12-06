@@ -262,6 +262,7 @@ std::string_view kth::error::message(int ev) noexcept {
         { error::token_nft_ex_nihilo, "token NFT created ex nihilo" },
         { error::token_amount_overflow, "token amount overflow" },
         { error::token_pre_activation_input, "token input spent before activation" },
+        { error::token_missing_nft, "utxo does not carry an NFT" },
 
         // Generic script error categories
         { error::insufficient_main_stack, "insufficient main stack" },

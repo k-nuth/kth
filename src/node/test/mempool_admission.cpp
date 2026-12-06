@@ -1677,26 +1677,32 @@ TEST_CASE("the wallet's token and nft templates pass admission once signed", "[m
         bitcoin_short_hash(miner_public().to_data()), domain::wallet::payment_address::testnet_p2kh).value();
 
     // A category's genesis: the coinbase of block 1, spent at its output 0, becomes
-    // 1000 units with a mutable NFT in one output, and BCH in another.
+    // 1000 units with a mutable 128-byte commitment NFT in one output, and BCH in another.
     auto const& coinbase = built.trunk.front().transactions().front();
     auto const category = coinbase.hash();
+    data_chunk const commitment(128, 0x2a);
     transaction const genesis_unsigned{2, 0,
         input::list{input{output_point{category, 0}, script{}, 0xffffffff}},
         output::list{
-            output{1000, miner_script(), token_data_opt{make_both(category, 1000, capability_t::mut, data_chunk{0x2a})}},
-            output{coinbase.outputs()[0].value() - 1000 - fee, miner_script(), std::nullopt}}};
+            output{1500, miner_script(), token_data_opt{make_both(category, 1000, capability_t::mut, commitment)}},
+            output{coinbase.outputs()[0].value() - 1500 - fee, miner_script(), std::nullopt}}};
     auto const genesis = sign_template(genesis_unsigned, {coinbase.outputs()[0]}, flags);
     REQUIRE(submit(genesis) == error::success);
 
-    // 300 units to the destination; 700 and the NFT come back.
+    // 300 units to the destination; 700 and the 128-byte NFT (at 1035 sats dust) come back.
     auto const tokens = domain::wallet::create_token_tx_template(holdings(genesis), category, 300, miner, miner);
     REQUIRE(tokens.has_value());
     auto const& [token_tx, token_inputs, token_addresses, token_amounts] = *tokens;
+    auto const token_nft_out = std::find_if(token_tx.outputs().begin(), token_tx.outputs().end(), [](output const& o) {
+        return o.token_data().has_value() && has_nft(*o.token_data());
+    });
+    REQUIRE(token_nft_out != token_tx.outputs().end());
+    CHECK(token_nft_out->value() == 1035);
     auto const token_send = sign_template(token_tx, spent(genesis, token_inputs), flags);
     CHECK(submit(token_send) == error::success);
     CHECK(chain.mempool_ref().contains(token_send.hash()));
 
-    // The NFT goes on from the output it came back in.
+    // The NFT goes on from the output it came back in, with default destination_satoshis (1035).
     auto const owned = holdings(token_send);
     auto const nft = std::find_if(owned.begin(), owned.end(), [](utxo const& u) {
         return u.token_data().has_value() && has_nft(*u.token_data());
@@ -1705,8 +1711,9 @@ TEST_CASE("the wallet's token and nft templates pass admission once signed", "[m
     auto const nfts = domain::wallet::create_nft_tx_template(owned, nft->point(), miner, miner);
     REQUIRE(nfts.has_value());
     auto const& [nft_tx, nft_inputs, nft_addresses, nft_amounts] = *nfts;
+    CHECK(nft_tx.outputs()[0].value() == 1035);
     auto const nft_send = sign_template(nft_tx, spent(token_send, nft_inputs), flags);
-    CHECK(get_nft(*nft_send.outputs()[0].token_data()) == non_fungible{capability_t::mut, data_chunk{0x2a}});
+    CHECK(get_nft(*nft_send.outputs()[0].token_data()) == non_fungible{capability_t::mut, commitment});
     CHECK(submit(nft_send) == error::success);
     CHECK(chain.mempool_ref().size() == 3);
 }
