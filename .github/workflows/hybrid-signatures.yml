@@ -31,6 +31,10 @@ on:
       - src/infrastructure/test/math/slhdsa_nist_signing_vectors.ipp
       - src/infrastructure/test/math/slhdsa_digest_vector.ipp
       - src/infrastructure/third-party/bitcoin-core/crypto/**
+      - src/c-api/CMakeLists.txt
+      - src/c-api/include/kth/capi/slhdsa.h
+      - src/c-api/src/slhdsa.cpp
+      - src/c-api/test/math/slhdsa.cpp
       - src/domain/include/kth/domain/machine/signature_schemes.hpp
       - src/domain/test/machine/signature_schemes.cpp
       - src/domain/test/machine/hybrid_signatures.cpp
@@ -87,8 +91,10 @@ jobs:
       - name: Build the feature's tests
         run: |
           cmake --preset conan-release -DCMAKE_VERBOSE_MAKEFILE=OFF -DGLOBAL_BUILD=ON -DENABLE_TEST=ON
-          cmake --build --preset conan-release -j"$(nproc)" --target kth_infrastructure_hybrid_signatures_test kth_domain_hybrid_signatures_test
+          cmake --build --preset conan-release -j"$(nproc)" --target kth_infrastructure_hybrid_signatures_test kth_domain_hybrid_signatures_test kth_capi_hybrid_signatures_test
       - name: Test the SLH-DSA verification
         run: ./build/build/Release/src/infrastructure/kth_infrastructure_hybrid_signatures_test
       - name: Test the signature schemes and the script rules
         run: ./build/build/Release/src/domain/kth_domain_hybrid_signatures_test
+      - name: Test the C API of the signatures
+        run: ./build/build/Release/src/c-api/kth_capi_hybrid_signatures_test
