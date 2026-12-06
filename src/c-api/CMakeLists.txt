@@ -520,6 +520,11 @@ if(KTH_BROWSER_NODE)
   list(APPEND kth_headers include/kth/capi/node/header_sync.h)
 endif()
 
+if (KTH_WITH_HYBRID_SIGNATURES)
+  list(APPEND kth_sources src/slhdsa.cpp)
+  list(APPEND kth_headers include/kth/capi/slhdsa.h)
+endif()
+
 add_library(${PROJECT_NAME} ${MODE} ${kth_sources} ${kth_headers})
 add_library(${PROJECT_NAME}::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX CXX_STANDARD 23 CXX_STANDARD_REQUIRED TRUE)
@@ -697,6 +702,13 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
                      "${CMAKE_CURRENT_BINARY_DIR}/mining-info-callback")
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../test/c-api-async"
                      "${CMAKE_CURRENT_BINARY_DIR}/async-callbacks")
+
+    if (KTH_WITH_HYBRID_SIGNATURES)
+        add_executable(kth_capi_hybrid_signatures_test test/math/slhdsa.cpp)
+        target_link_libraries(kth_capi_hybrid_signatures_test PUBLIC ${PROJECT_NAME})
+        target_link_libraries(kth_capi_hybrid_signatures_test PRIVATE Catch2::Catch2WithMain)
+        kth_register_tests(kth_capi_hybrid_signatures_test)
+    endif()
 
     if(CURRENCY STREQUAL "BCH")
         add_executable(kth_payment_address_errors_test test/wallet/payment_address_errors.c)
