@@ -41,11 +41,6 @@ std::string_view peano_date_refusal([[maybe_unused]] configuration const& cfg) {
     if (dated) {
         return "fork.peano_activation_time needs a build with the option hybrid_signatures.";
     }
-#elif defined(WITH_CONSENSUS)
-    if (dated) {
-        return "fork.peano_activation_time needs a build without the option consensus; "
-               "the consensus library does not validate hybrid signatures.";
-    }
 #endif
 #endif
     return {};

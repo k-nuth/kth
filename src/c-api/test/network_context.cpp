@@ -180,7 +180,7 @@ TEST_CASE("A node is built for a date of Peano only where the hybrid signatures 
 
     settings->chain.peano_activation_time = 1794744000;
     auto const dated = kth_node_construct(settings.get(), 0);
-#if defined(KTH_WITH_HYBRID_SIGNATURES) && ! defined(WITH_CONSENSUS)
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
     REQUIRE(dated != nullptr);
     kth_node_destruct(dated);
 #else

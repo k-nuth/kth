@@ -66,9 +66,8 @@ struct KND_API configuration {
 
 /// A date for Peano asks the node to follow a chain with the hybrid
 /// signatures, all that Peano carries so far. Why this build cannot validate
-/// that chain: it was built without the feature, or it validates scripts with
-/// the consensus library, which does not know a compound key. Empty when it
-/// can, and when the settings carry no date.
+/// that chain: it was built without the feature. Empty when it can, and when
+/// the settings carry no date.
 [[nodiscard]]
 KND_API std::string_view peano_date_refusal(configuration const& cfg);
 
