@@ -321,6 +321,9 @@ typedef enum kth_error_code {
     // renumbered.
     kth_ec_sig_compound,
     kth_ec_sig_scheme,
+    // Wallet token transaction templates. Appended last so no existing code is
+    // renumbered.
+    kth_ec_token_missing_nft,
 
     // C-API boundary errors
     kth_ec_out_of_memory = 10000,  // Allocation failed inside the C-API
