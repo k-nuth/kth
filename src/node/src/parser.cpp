@@ -441,22 +441,12 @@ bool check_sv2([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::
 // that chain refuses to start rather than follow another one: a build
 // without the feature, and a build that validates scripts with the consensus
 // library, which does not know a compound key.
-bool check_hybrid_signatures([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
-#if defined(KTH_CURRENCY_BCH)
-    [[maybe_unused]] auto const dated = cfg.chain.peano_activation_time != std::to_underlying(bch_peano_activation_time);
-#if ! defined(KTH_WITH_HYBRID_SIGNATURES)
-    if (dated) {
-        error << "Error: fork.peano_activation_time needs a build with the option hybrid_signatures." << std::endl;
+bool check_hybrid_signatures(configuration const& cfg, std::ostream& error) {
+    auto const refusal = peano_date_refusal(cfg);
+    if ( ! refusal.empty()) {
+        error << "Error: " << refusal << std::endl;
         return false;
     }
-#elif defined(WITH_CONSENSUS)
-    if (dated) {
-        error << "Error: fork.peano_activation_time needs a build without the option consensus; "
-                 "the consensus library does not validate hybrid signatures." << std::endl;
-        return false;
-    }
-#endif
-#endif
     return true;
 }
 
