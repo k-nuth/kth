@@ -291,6 +291,12 @@ void add_settings(CLI::App& app, configuration& cfg) {
 #if defined(KTH_CURRENCY_BCH)
     app.add_option("--fork.leibniz_activation_time", cfg.chain.leibniz_activation_time);
     app.add_option("--fork.cantor_activation_time",  cfg.chain.cantor_activation_time);
+    // Known to every build: a build without the feature refuses it (see
+    // check_hybrid_signatures) rather than ignore it in a configuration file.
+    app.add_option("--fork.peano_activation_time", cfg.chain.peano_activation_time,
+        "Median time past at which Peano activates. It carries the compound public keys of "
+        "CHIP-2026-06, a draft, and needs a build with the option hybrid_signatures and "
+        "without the option consensus; no network has a date by default.");
     app.add_option("--fork.asert_half_life",         cfg.chain.asert_half_life);
 #endif
 
@@ -426,6 +432,30 @@ bool check_sv2([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::
         error << "Error: sv2.enabled needs a build with the option sv2." << std::endl;
         return false;
     }
+#endif
+    return true;
+}
+
+// A node given a date for Peano was asked to follow a chain with the hybrid
+// signatures, all that Peano carries so far. A build that cannot validate
+// that chain refuses to start rather than follow another one: a build
+// without the feature, and a build that validates scripts with the consensus
+// library, which does not know a compound key.
+bool check_hybrid_signatures([[maybe_unused]] configuration const& cfg, [[maybe_unused]] std::ostream& error) {
+#if defined(KTH_CURRENCY_BCH)
+    [[maybe_unused]] auto const dated = cfg.chain.peano_activation_time != std::to_underlying(bch_peano_activation_time);
+#if ! defined(KTH_WITH_HYBRID_SIGNATURES)
+    if (dated) {
+        error << "Error: fork.peano_activation_time needs a build with the option hybrid_signatures." << std::endl;
+        return false;
+    }
+#elif defined(WITH_CONSENSUS)
+    if (dated) {
+        error << "Error: fork.peano_activation_time needs a build without the option consensus; "
+                 "the consensus library does not validate hybrid signatures." << std::endl;
+        return false;
+    }
+#endif
 #endif
     return true;
 }
@@ -596,7 +626,7 @@ bool parser::parse(int argc, char const* argv[], std::ostream& error) {
 
         if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
             || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
-            || ! check_sv2(configured, error)) {
+            || ! check_sv2(configured, error) || ! check_hybrid_signatures(configured, error)) {
             return false;
         }
 
@@ -674,7 +704,7 @@ bool parser::parse_from_file(kth::path const& config_path, std::ostream& error) 
 
     if ( ! check_standardness_policy(configured, error) || ! check_compact_filters(configured, error)
             || ! check_proxy(configured, error) || ! check_bloom_filters(configured, error)
-            || ! check_sv2(configured, error)) {
+            || ! check_sv2(configured, error) || ! check_hybrid_signatures(configured, error)) {
         return false;
     }
 

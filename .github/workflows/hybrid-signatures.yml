@@ -37,6 +37,10 @@ on:
       - src/c-api/test/math/slhdsa.cpp
       - src/domain/include/kth/domain/machine/signature_schemes.hpp
       - src/domain/test/machine/signature_schemes.cpp
+      - src/domain/include/kth/domain/chain/chain_state.hpp
+      - src/domain/include/kth/domain/constants/bch.hpp
+      - src/domain/src/chain/chain_state.cpp
+      - src/domain/test/chain/hybrid_signatures_activation.cpp
       - src/domain/test/machine/hybrid_signatures.cpp
       - src/domain/test/machine/hybrid_signatures_reference_vectors.ipp
       - src/domain/test/machine/hybrid_signatures_tempnet_tx.ipp
