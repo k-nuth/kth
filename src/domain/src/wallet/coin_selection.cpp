@@ -1048,6 +1048,7 @@ create_nft_tx_template(
     for (size_t i = 0; i < available_utxos.size() && sel.total_selected_bch < needed_bch(); ++i) {
         auto const& u = available_utxos[i];
         if ( ! is_bch_only(u)) continue;
+        if (u.amount() <= approx_input_size * sats_per_byte) continue;
         sel.total_selected_bch += u.amount();
         sel.selected_indices.push_back(i);
     }

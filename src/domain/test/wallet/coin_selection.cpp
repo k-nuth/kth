@@ -1957,4 +1957,70 @@ TEST_CASE("create_nft_tx_template credits the nft utxo and fits without bch chan
     }
 }
 
+TEST_CASE("create_nft_tx_template skips uneconomical bch utxos", "[coin_selection][token_send]") {
+    // A BCH-only UTXO <= approx_input_size * sats_per_byte (148 sats) costs at
+    // least as much in input fee as it contributes, so selecting it moves away
+    // from covering the transaction.
+
+    // Wallet of the finding: NFT(950), BCH(100), BCH(228) must skip index 1 and
+    // succeed with inputs {0, 2} and no BCH change.
+    {
+        std::vector<utxo> utxos = {
+            at(0, make_nft_utxo(token_cat_a, 950)),
+            at(1, make_bch_utxo(100)),
+            at(2, make_bch_utxo(228)),
+        };
+        auto const res = create_nft_tx_template(utxos, utxos[0].point(), test_address(), test_address());
+        REQUIRE(res.has_value());
+        auto const& [tx, indices, addrs, amounts] = *res;
+        REQUIRE(indices == std::vector<uint32_t>{0, 2});
+        require_spendable(tx, utxos, indices);
+        REQUIRE(tx.outputs().size() == 1);
+        REQUIRE(value_in(utxos, indices) - value_out(tx) == 378);
+    }
+
+    // Break-even boundary: 148 sats adds zero net BCH and must be skipped.
+    {
+        std::vector<utxo> utxos = {
+            at(0, make_nft_utxo(token_cat_a, 950)),
+            at(1, make_bch_utxo(approx_input_size * sats_per_byte)),
+            at(2, make_bch_utxo(228)),
+        };
+        auto const res = create_nft_tx_template(utxos, utxos[0].point(), test_address(), test_address());
+        REQUIRE(res.has_value());
+        auto const& [tx, indices, addrs, amounts] = *res;
+        REQUIRE(indices == std::vector<uint32_t>{0, 2});
+        require_spendable(tx, utxos, indices);
+        REQUIRE(tx.outputs().size() == 1);
+        REQUIRE(value_in(utxos, indices) - value_out(tx) == 378);
+    }
+
+    // Just above break-even: 149 sats nets +1 sat and must be selected.
+    {
+        std::vector<utxo> utxos = {
+            at(0, make_nft_utxo(token_cat_a, 1029)),
+            at(1, make_bch_utxo(approx_input_size * sats_per_byte + 1)),
+        };
+        auto const res = create_nft_tx_template(utxos, utxos[0].point(), test_address(), test_address());
+        REQUIRE(res.has_value());
+        auto const& [tx, indices, addrs, amounts] = *res;
+        REQUIRE(indices == std::vector<uint32_t>{0, 1});
+        require_spendable(tx, utxos, indices);
+        REQUIRE(tx.outputs().size() == 1);
+        REQUIRE(value_in(utxos, indices) - value_out(tx) == 378);
+    }
+
+    // Only uneconomical small BCH UTXOs available -> insufficient_amount.
+    {
+        std::vector<utxo> utxos = {
+            at(0, make_nft_utxo(token_cat_a, 950)),
+            at(1, make_bch_utxo(100)),
+            at(2, make_bch_utxo(approx_input_size * sats_per_byte)),
+        };
+        auto const fail = create_nft_tx_template(utxos, utxos[0].point(), test_address(), test_address());
+        REQUIRE_FALSE(fail.has_value());
+        REQUIRE(fail.error() == error::insufficient_amount);
+    }
+}
+
 // End Test Suite
