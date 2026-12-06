@@ -48,6 +48,21 @@ void merkle_root_host(std::uint8_t const* hashes, std::size_t n, std::uint8_t* r
 void sha256d_messages_host(std::uint8_t const* data, std::size_t data_size, std::uint64_t const* offsets,
                            std::uint32_t const* sizes, std::size_t n, std::uint8_t* out);
 
+// SLH-DSA-SHA2-128s (kernel_slhdsa.h). A record is what the kernel reads for
+// one signature: the public key (32 bytes), the message (32) and the signature
+// (7,856), one after another.
+constexpr std::size_t slhdsa128s_record_size = 32 + 32 + 7856;
+// The kernel compiled for the host (reference for the tests): 1 when the
+// signature of the record verifies.
+std::uint32_t slhdsa128s_verify_host(std::uint8_t const* record);
+// The same from the output of H_msg, 30 bytes, in place of the message of the
+// record: every step of a verification but the hash of the message, for the
+// vectors whose message is not of 32 bytes.
+std::uint32_t slhdsa128s_verify_digest_host(std::uint8_t const* record, std::uint8_t const* digest30);
+// fill(dst, begin, end) must lay out the records of [begin, end) one after
+// another from dst.
+using slhdsa128s_fill_fn = std::function<void(std::uint8_t* dst, std::size_t begin, std::size_t end)>;
+
 // A merkle tree is hashed in 32-bit indices on the device.
 constexpr std::size_t max_hashes = std::size_t(1) << 27;
 
@@ -70,6 +85,10 @@ bool cuda_merkle_root(std::uint8_t const* hashes, std::size_t n, std::uint8_t* r
 // messages[i]. False, with nothing written, also when every context is busy.
 bool cuda_sha256d_messages(std::uint8_t const* const* messages, std::uint32_t const* sizes, std::size_t n,
                            std::uint8_t* out);
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+// Verdicts (0 or 1) of n SLH-DSA-SHA2-128s signatures to out[0] .. out[n - 1].
+bool cuda_slhdsa128s_verify(std::size_t n, slhdsa128s_fill_fn const& fill, std::uint8_t* out);
+#endif
 #endif
 
 #if defined(KTH_SECP256K1_TURBO_HAVE_METAL)

@@ -38,6 +38,17 @@ target_include_directories(${PROJECT_NAME}
 # libsecp256k1 provides the per-signature fallback.
 target_link_libraries(${PROJECT_NAME} PUBLIC secp256k1::secp256k1)
 
+# The verification of SLH-DSA-SHA2-128s signatures on the GPU
+# (include/secp256k1_turbo/gpu_slhdsa128s.hpp) belongs to the signatures of two
+# schemes, an optional feature of the node: its kernel is built only with them.
+# The host version of the kernel is built on every machine, for the tests.
+option(KTH_WITH_HYBRID_SIGNATURES "Build the signatures of two schemes at once (CHIP-2026-06)" OFF)
+target_sources(${PROJECT_NAME} PRIVATE src/gpu_slhdsa128s.cpp)
+if (KTH_WITH_HYBRID_SIGNATURES)
+    target_sources(${PROJECT_NAME} PRIVATE gpu/slhdsa_host.cpp)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_SECP256K1_TURBO_HAVE_SLHDSA=1)
+endif()
+
 # The AVX-512 IFMA kernel lives in its own translation unit compiled with the
 # AVX-512 flags; it is only called after a CPUID check, so the rest of the
 # library keeps the project's baseline -march.

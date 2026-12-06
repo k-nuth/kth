@@ -30,6 +30,15 @@ on:
       - src/infrastructure/test/math/slhdsa_nist_key_vectors.ipp
       - src/infrastructure/test/math/slhdsa_nist_signing_vectors.ipp
       - src/infrastructure/test/math/slhdsa_digest_vector.ipp
+      - src/infrastructure/test/math/slhdsa_gpu.cpp
+      - src/infrastructure/test/math/slhdsa_gpu_benchmark.cpp
+      - src/secp256k1-turbo/CMakeLists.txt
+      - src/secp256k1-turbo/gpu/kernel_core.h
+      - src/secp256k1-turbo/gpu/kernel_slhdsa.h
+      - src/secp256k1-turbo/gpu/slhdsa_host.cpp
+      - src/secp256k1-turbo/gpu/gpu_backend.hpp
+      - src/secp256k1-turbo/include/secp256k1_turbo/gpu_slhdsa128s.hpp
+      - src/secp256k1-turbo/src/gpu_slhdsa128s.cpp
       - src/infrastructure/third-party/bitcoin-core/crypto/**
       - src/c-api/CMakeLists.txt
       - src/c-api/include/kth/capi/slhdsa.h
@@ -95,7 +104,7 @@ jobs:
       - name: Build the feature's tests
         run: |
           cmake --preset conan-release -DCMAKE_VERBOSE_MAKEFILE=OFF -DGLOBAL_BUILD=ON -DENABLE_TEST=ON
-          cmake --build --preset conan-release -j"$(nproc)" --target kth_infrastructure_hybrid_signatures_test kth_domain_hybrid_signatures_test kth_capi_hybrid_signatures_test
+          cmake --build --preset conan-release -j"$(nproc)" --target kth_infrastructure_hybrid_signatures_test kth_infrastructure_bench_slhdsa_gpu kth_domain_hybrid_signatures_test kth_capi_hybrid_signatures_test
       - name: Test the SLH-DSA verification
         run: ./build/build/Release/src/infrastructure/kth_infrastructure_hybrid_signatures_test
       - name: Test the signature schemes and the script rules
