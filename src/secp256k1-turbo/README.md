@@ -301,6 +301,18 @@ The signatures have to be distinct to measure this: copies of one signature
 walk the same chains, keep every warp together and verify about a quarter
 faster.
 
+In the node these signatures are deferred like the others
+([below](#using-it-in-the-node-deferred-signature-checks)): where a failed
+check is final, `kth::slhdsa128s::verify` records it with
+`deferred::record_slhdsa128s` and answers that it holds, and `deferred::end()`
+sends what a worker collected to the device when it is at least
+`gpu_slhdsa128s::min_batch()` signatures (64 by default; the environment
+variable `KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH` sets it, `off` for never).
+A smaller collection, and any collection the device fails on, is verified by
+the function the caller recorded it with, which is the verifier of the CPU:
+this library has none of its own. Nothing is recorded when there is no device
+to send it to, so a node without one verifies as it would without deferring.
+
 The tests are with the verifier, in
 `kth_infrastructure_hybrid_signatures_test`: the kernel compiled for the host
 gives the verdicts of the NIST vectors and of `kth::slhdsa128s::verify`, every

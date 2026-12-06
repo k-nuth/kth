@@ -39,6 +39,9 @@ on:
       - src/secp256k1-turbo/gpu/gpu_backend.hpp
       - src/secp256k1-turbo/include/secp256k1_turbo/gpu_slhdsa128s.hpp
       - src/secp256k1-turbo/src/gpu_slhdsa128s.cpp
+      - src/secp256k1-turbo/include/secp256k1_turbo/deferred.hpp
+      - src/secp256k1-turbo/src/deferred.cpp
+      - src/infrastructure/test/math/slhdsa_deferred.cpp
       - src/infrastructure/third-party/bitcoin-core/crypto/**
       - src/c-api/CMakeLists.txt
       - src/c-api/include/kth/capi/slhdsa.h
@@ -159,3 +162,51 @@ jobs:
           cmake --build --preset conan-release -j"$(nproc)" --target kth_blockchain_hybrid_signatures_test
       - name: Test the script rules as the consensus library validates them
         run: ./build/build/Release/src/blockchain/kth_blockchain_hybrid_signatures_test
+
+  # The same feature in a build that defers the signature checks of a block
+  # (signature_verification=secp256k1_turbo): the checks of the second scheme
+  # are collected too, and verified by the collection.
+  hybrid-signatures-deferred:
+    runs-on: ubuntu-24.04
+    container:
+      image: kthnode/gcc16-ubuntu24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: ./ci_utils/.github/actions/setup-conan
+      - uses: ./ci_utils/.github/actions/setup-kthbuild
+      - name: Restore dependencies
+        id: dependencies
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae
+        with:
+          path: ${{ runner.temp }}/hybrid-signatures-dependencies.tgz
+          key: hybrid-signatures-v1-${{ runner.os }}-${{ hashFiles('conan.lock', 'conanfile.py', 'ci_utils/.conan/profiles/*', '.github/conan/rpc-ci') }}
+      - name: Import dependencies
+        if: steps.dependencies.outputs.cache-hit == 'true'
+        run: conan cache restore "$RUNNER_TEMP/hybrid-signatures-dependencies.tgz"
+      - name: Install dependencies with the feature on
+        run: |
+          conan install conanfile.py --version 0.0.0 -of build --build=missing \
+            -pr:b .github/conan/rpc-ci -pr:h .github/conan/rpc-ci \
+            -o march_id=ZLm9Pjh -o tests=True -o consensus=False -o rpc=none -o hybrid_signatures=True \
+            -o signature_verification=secp256k1_turbo
+      - name: Export dependencies
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        run: conan cache save "*:*" --no-source --file="$RUNNER_TEMP/hybrid-signatures-dependencies.tgz"
+      - name: Cache dependencies
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae
+        with:
+          path: ${{ runner.temp }}/hybrid-signatures-dependencies.tgz
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
+      - name: Build the feature's tests
+        run: |
+          cmake --preset conan-release -DCMAKE_VERBOSE_MAKEFILE=OFF -DGLOBAL_BUILD=ON -DENABLE_TEST=ON
+          cmake --build --preset conan-release -j"$(nproc)" --target kth_infrastructure_hybrid_signatures_test kth_domain_hybrid_signatures_test
+      - name: Test the SLH-DSA verification and the collection of deferred checks
+        run: ./build/build/Release/src/infrastructure/kth_infrastructure_hybrid_signatures_test
+      - name: Test the script rules, inline and deferred
+        run: ./build/build/Release/src/domain/kth_domain_hybrid_signatures_test

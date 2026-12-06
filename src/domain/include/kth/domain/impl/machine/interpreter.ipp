@@ -1929,18 +1929,16 @@ std::expected<compound_signature, interpreter::result> split_and_check_compound_
 // Whether both signatures of a compound one sign `digest`.
 inline
 bool verify_compound_signature(compound_key const& key, compound_signature const& signature, hash_digest const& digest, program const& program) {
+    // A failed check is final under NULLFAIL: both checks may be deferred.
+    KTH_SIGCHECK_DEFER_SCOPE(chain::script::is_enabled(program.flags(), script_flags::bch_nullfail));
     bool first_verified = false;
-    {
-        // A failed check is final under NULLFAIL: the check may be deferred.
-        KTH_SIGCHECK_DEFER_SCOPE(chain::script::is_enabled(program.flags(), script_flags::bch_nullfail));
-        if (signature.first.size() == schnorr_signature_size) {
-            first_verified = verify_schnorr(key.first, digest, signature.first);
-        } else {
-            ec_signature parsed;
-            der_signature const der(signature.first.begin(), signature.first.end());
-            auto const strict = chain::script::is_enabled(program.flags(), script_flags::bip66_rule);
-            first_verified = parse_signature(parsed, der, strict) && verify_signature(key.first, digest, parsed);
-        }
+    if (signature.first.size() == schnorr_signature_size) {
+        first_verified = verify_schnorr(key.first, digest, signature.first);
+    } else {
+        ec_signature parsed;
+        der_signature const der(signature.first.begin(), signature.first.end());
+        auto const strict = chain::script::is_enabled(program.flags(), script_flags::bip66_rule);
+        first_verified = parse_signature(parsed, der, strict) && verify_signature(key.first, digest, parsed);
     }
     if ( ! first_verified) {
         return false;

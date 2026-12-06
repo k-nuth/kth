@@ -819,6 +819,11 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
           ${CMAKE_CURRENT_SOURCE_DIR}/../secp256k1-turbo/gpu)
       target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE secp256k1-turbo::secp256k1-turbo)
 
+      # The collection of deferred checks, in the builds that defer them.
+      if (KTH_SIGNATURE_VERIFICATION STREQUAL "secp256k1_turbo")
+        target_sources(kth_infrastructure_hybrid_signatures_test PRIVATE test/math/slhdsa_deferred.cpp)
+      endif()
+
       add_executable(kth_infrastructure_bench_slhdsa_gpu test/math/slhdsa_gpu_benchmark.cpp)
       target_link_libraries(kth_infrastructure_bench_slhdsa_gpu PRIVATE ${PROJECT_NAME} secp256k1-turbo::secp256k1-turbo)
     endif()
