@@ -194,7 +194,7 @@ TEST_CASE("no network has a date for Peano", "[configuration tests][parser][hybr
     }
 }
 
-#if defined(KTH_WITH_HYBRID_SIGNATURES) && ! defined(WITH_CONSENSUS)
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
 TEST_CASE("the date of Peano is read from the command line and the configuration file", "[configuration tests][parser][hybrid signatures]") {
     SECTION("on the command line") {
         node::parser parser(domain::config::network::regtest);
@@ -212,15 +212,10 @@ TEST_CASE("the date of Peano is read from the command line and the configuration
     }
 }
 #else
-// A build without the feature, or one that validates scripts with the
-// consensus library, cannot validate a chain with hybrid signatures, so it
-// does not start as if it could.
+// A build without the feature cannot validate a chain with hybrid signatures,
+// so it does not start as if it could.
 TEST_CASE("a date for Peano is refused in a build that cannot validate hybrid signatures", "[configuration tests][parser][hybrid signatures]") {
-#if defined(KTH_WITH_HYBRID_SIGNATURES)
-    auto const refusal = "fork.peano_activation_time needs a build without the option consensus";
-#else
     auto const refusal = "fork.peano_activation_time needs a build with the option hybrid_signatures";
-#endif
     SECTION("on the command line") {
         node::parser parser(domain::config::network::regtest);
         char const* argv[]{"kth", "--network", "regtest", "--fork.peano_activation_time", "1900000000"};

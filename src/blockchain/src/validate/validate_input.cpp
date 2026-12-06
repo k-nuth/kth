@@ -106,6 +106,10 @@ uint32_t validate_input::convert_flags(script_flags_t active_flags) {
         flags |= verify_flags_enable_may2026;
     }
 
+    if (script::is_enabled(active_flags, domain::machine::script_flags::bch_hybrid_signatures)) {
+        flags |= verify_flags_enable_sig_schemes;
+    }
+
     // // We make sure this node will have replay protection during the next network upgrade.
     // if (script::is_enabled(active_flags, domain::machine::script_flags::bch_replay_protection)) {
     //     flags |= verify_flags_enable_replay_protection;
@@ -211,6 +215,15 @@ code validate_input::convert_result(verify_result_type result) {
         case verify_result_type::verify_result_witness_unexpected:
         case verify_result_type::verify_result_witness_pubkeytype:
             return error::invalid_script;
+#endif
+
+#if defined(KTH_CURRENCY_BCH)
+        // Signature schemes and compound keys (CHIP-2026-06): the codes the
+        // native interpreter gives.
+        case verify_result_type::verify_result_sig_compound:
+            return error::sig_compound;
+        case verify_result_type::verify_result_sig_scheme:
+            return error::sig_scheme;
 #endif
 
         // Augmention codes for tx deserialization.

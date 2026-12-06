@@ -416,6 +416,22 @@ if (ENABLE_TEST)
     kth_register_tests(kth_blockchain_vmlimits_test)
 endif()
 
+# The hybrid signatures as the consensus library validates them
+# ------------------------------------------------------------------------------
+if (ENABLE_TEST AND KTH_WITH_HYBRID_SIGNATURES AND WITH_CONSENSUS)
+    add_executable(kth_blockchain_hybrid_signatures_test
+        test/hybrid_signatures_consensus.cpp
+    )
+
+    # The cases are those of the native interpreter's tests.
+    target_include_directories(kth_blockchain_hybrid_signatures_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../domain/test/machine)
+    target_link_libraries(kth_blockchain_hybrid_signatures_test PUBLIC ${PROJECT_NAME})
+    target_link_libraries(kth_blockchain_hybrid_signatures_test PRIVATE Catch2::Catch2WithMain)
+
+    kth_register_tests(kth_blockchain_hybrid_signatures_test)
+endif()
+
 # Tools
 # ------------------------------------------------------------------------------
 if (WITH_TOOLS)

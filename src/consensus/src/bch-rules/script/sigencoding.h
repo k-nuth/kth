@@ -41,8 +41,7 @@ bool CheckTransactionECDSASignatureEncoding(const ByteView &vchSig, uint32_t fla
 
 /**
  * Check that the signature provided to authentify a transaction is properly
- * encoded Schnorr signature (or null). Signatures passed to the new-mode
- * OP_CHECKMULTISIG and its verify variant must be checked using this function.
+ * encoded Schnorr signature (or null).
  */
 bool CheckTransactionSchnorrSignatureEncoding(const ByteView &vchSig, uint32_t flags, ScriptError *serror);
 
@@ -50,3 +49,24 @@ bool CheckTransactionSchnorrSignatureEncoding(const ByteView &vchSig, uint32_t f
  * Check that a public key is encoded properly.
  */
 bool CheckPubKeyEncoding(const ByteView &vchPubKey, uint32_t flags, ScriptError *serror);
+
+/**
+ * Upgrade 13 signature-scheme aware encoding checks (fall back to legacy rules
+ * when SCRIPT_ENABLE_SIG_SCHEMES is unset). See doc/sig-schemes.md.
+ *
+ * *Transaction*: OP_CHECKSIG; *Multisig*: bitfield OP_CHECKMULTISIG (secp
+ * Schnorr-only); *Data*: OP_CHECKDATASIG (no sighash byte).
+ */
+bool CheckTransactionSignatureEncodingForKey(const ByteView &vchSig, const ByteView &vchPubKey, uint32_t flags,
+                                             ScriptError *serror);
+bool CheckMultisigSignatureEncodingForKey(const ByteView &vchSig, const ByteView &vchPubKey, uint32_t flags,
+                                          ScriptError *serror);
+bool CheckDataSignatureEncodingForKey(const ByteView &vchSig, const ByteView &vchPubKey, uint32_t flags,
+                                      ScriptError *serror);
+
+/**
+ * Check whether `vchSig` is a validly encoded transaction signature for any
+ * active P2PKH scheme (legacy ECDSA/Schnorr, or post-Upgrade13 hybrid).
+ * Used by DSProof sanity checks before the spending public key is known.
+ */
+bool CheckTransactionSignatureEncodingForAnyScheme(const ByteView &vchSig, uint32_t flags, ScriptError *serror);

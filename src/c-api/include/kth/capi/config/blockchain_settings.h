@@ -81,8 +81,8 @@ typedef struct {
     // Peano activation MTP. Proposed for 2028-May-15 and not scheduled: it
     // defaults to UINT64_MAX on every network, which is "never". It carries
     // CHIP-2026-06 "Post-Quantum and Hybrid Signatures", a draft. Only a build
-    // with the option hybrid_signatures and without the option consensus
-    // takes a date: in any other, kth_node_construct returns NULL for it.
+    // with the option hybrid_signatures takes a date: in any other,
+    // kth_node_construct returns NULL for it.
     uint64_t peano_activation_time;
 
     // The half life for the ASERTi3-2d DAA. For every (asert_half_life) seconds behind schedule the blockchain gets, difficulty is cut in half.

@@ -295,8 +295,8 @@ void add_settings(CLI::App& app, configuration& cfg) {
     // check_hybrid_signatures) rather than ignore it in a configuration file.
     app.add_option("--fork.peano_activation_time", cfg.chain.peano_activation_time,
         "Median time past at which Peano activates. It carries the compound public keys of "
-        "CHIP-2026-06, a draft, and needs a build with the option hybrid_signatures and "
-        "without the option consensus; no network has a date by default.");
+        "CHIP-2026-06, a draft, and needs a build with the option hybrid_signatures; "
+        "no network has a date by default.");
     app.add_option("--fork.asert_half_life",         cfg.chain.asert_half_life);
 #endif
 

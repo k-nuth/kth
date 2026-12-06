@@ -9,7 +9,9 @@ Peano.
 The rules are in force from the date of Peano, `fork.peano_activation_time`, a
 median time past in seconds. No network has that date by default, so a node
 takes compound keys only where its operator sets it. A build without the
-feature, or with the option `consensus`, refuses to start with the date set.
+feature refuses to start with the date set. With the option `consensus` the
+scripts are validated by the consensus library, which carries the reference
+implementation of the CHIP.
 
 ## Following a network that tries the proposal
 

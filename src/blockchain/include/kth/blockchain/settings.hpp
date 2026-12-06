@@ -217,8 +217,8 @@ struct KB_API settings {
     // Peano: proposed for 2028-May-15 and not scheduled, so no network has a
     // date for it. It would carry CHIP-2026-06 "Post-Quantum and Hybrid
     // Signatures", a draft: from this median time past a public key may be a
-    // compound one, and only a build with the option hybrid_signatures and
-    // without the consensus library takes a date.
+    // compound one, and only a build with the option hybrid_signatures takes
+    // a date.
     uint64_t peano_activation_time = std::to_underlying(bch_peano_activation_time);
 
     // //????-???-?? network upgrade, defaults to 9999999999: ??? ??, ???? 12:00:00 UTC protocol upgrade
