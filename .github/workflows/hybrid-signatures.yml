@@ -27,6 +27,8 @@ on:
       - src/infrastructure/src/math/slhdsa.cpp
       - src/infrastructure/test/math/slhdsa.cpp
       - src/infrastructure/test/math/slhdsa_nist_vectors.ipp
+      - src/infrastructure/test/math/slhdsa_nist_key_vectors.ipp
+      - src/infrastructure/test/math/slhdsa_nist_signing_vectors.ipp
       - src/infrastructure/test/math/slhdsa_digest_vector.ipp
       - src/infrastructure/third-party/bitcoin-core/crypto/**
       - src/domain/include/kth/domain/machine/signature_schemes.hpp
