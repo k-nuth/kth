@@ -809,6 +809,19 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE ${PROJECT_NAME})
     target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE Catch2::Catch2WithMain)
     kth_register_tests(kth_infrastructure_hybrid_signatures_test)
+
+    # The GPU kernel that verifies SLH-DSA lives with the other GPU kernels, in
+    # secp256k1-turbo. Its host version is checked here, where the verifier
+    # and the vectors are, and so is the device where there is one.
+    if (TARGET secp256k1-turbo)
+      target_sources(kth_infrastructure_hybrid_signatures_test PRIVATE test/math/slhdsa_gpu.cpp)
+      target_include_directories(kth_infrastructure_hybrid_signatures_test PRIVATE
+          ${CMAKE_CURRENT_SOURCE_DIR}/../secp256k1-turbo/gpu)
+      target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE secp256k1-turbo::secp256k1-turbo)
+
+      add_executable(kth_infrastructure_bench_slhdsa_gpu test/math/slhdsa_gpu_benchmark.cpp)
+      target_link_libraries(kth_infrastructure_bench_slhdsa_gpu PRIVATE ${PROJECT_NAME} secp256k1-turbo::secp256k1-turbo)
+    endif()
   endif()
 
   _group_sources(kth_infrastructure_test "${CMAKE_CURRENT_LIST_DIR}/test")

@@ -41,3 +41,18 @@ stays at 359765.
 The network of a node is the one it is configured with, whatever identifier
 and port it is then given: the genesis block, the checkpoints and the limits
 are chipnet's here.
+
+## Verifying on a GPU
+
+A signature of the second scheme of a compound key, SLH-DSA-SHA2-128s, takes
+about 2,200 compressions of SHA-256 to verify: some 90 microseconds on one
+core with the SHA extensions. A build with the feature and the CUDA runtime
+(`hybrid_signatures=True` and `secp256k1_gpu=cuda`) has a library function
+that verifies them a batch at a time on the GPU,
+`secp256k1_turbo::gpu_slhdsa128s::verify`: 3.3 million a second on an
+RTX 5070 Ti. The node does not use it yet: it verifies these signatures on
+the CPU, one by one.
+
+`kth_infrastructure_bench_slhdsa_gpu` measures both on the machine it runs
+on. The kernel, the numbers and how they were taken are in the
+[README of the library](../src/secp256k1-turbo/README.md#slh-dsa-on-the-gpu).
