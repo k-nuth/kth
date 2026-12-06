@@ -41,6 +41,16 @@ bool available();
 // Its name ("" when unavailable).
 std::string device_name();
 
+// The number of signatures from which a batch goes to the device, 0 when the
+// device is not to be used (there is none, or it was turned off). A launch
+// lasts some milliseconds however few signatures it holds, the time one thread
+// of the device takes for one of them, so below some tens of signatures one
+// core is faster. The environment variable
+// KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH sets the initial value, and "off"
+// or 0, like set_min_batch(0), tells callers never to use the device.
+std::size_t min_batch();
+void set_min_batch(std::size_t n);
+
 // results[i] = 1 if inputs[i] is a valid signature, 0 otherwise.
 // results.size() must be >= inputs.size().
 //

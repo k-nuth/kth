@@ -13,6 +13,10 @@
 
 #include <crypto/sha256.h>
 
+#if defined(KTH_SIGVERIFY_TURBO_BATCH)
+#include <secp256k1_turbo/deferred.hpp>
+#endif
+
 // The names in comments (PK.seed, ADRS, F, H, T, H_msg, base_2b) and the
 // algorithm numbers are those of NIST FIPS 205.
 
@@ -562,11 +566,43 @@ std::optional<signature_bytes> sign(std::span<uint8_t const, secret_key_size> ke
     return sign_with(key, message, context, randomness);
 }
 
+namespace {
+
+bool verify_now(byte_span public_key, byte_span signature, byte_span message, byte_span context);
+
+#if defined(KTH_SIGVERIFY_TURBO_BATCH)
+// What a signature of a script is verified over: its signature hash.
+constexpr size_t deferrable_message_size = 32;
+
+// The verifier the collection of deferred checks falls back on.
+bool verify_deferred(uint8_t const* public_key, uint8_t const* message, uint8_t const* signature) {
+    return verify_now({public_key, public_key_size}, {signature, signature_size}, {message, deferrable_message_size}, {});
+}
+#endif
+
+} // namespace
+
 bool verify(byte_span public_key, byte_span signature, byte_span message, byte_span context) {
     if (public_key.size() != public_key_size || signature.size() != signature_size || context.size() > max_context_size) {
         return false;
     }
 
+#if defined(KTH_SIGVERIFY_TURBO_BATCH)
+    // Deferred: the interpreter only allows this where a failure is final, and
+    // the collection takes the check only when a GPU is there to verify it.
+    if (message.size() == deferrable_message_size && context.empty() && secp256k1_turbo::deferred::allowed() &&
+        secp256k1_turbo::deferred::record_slhdsa128s(public_key.data(), message.data(), signature.data(), verify_deferred)) {
+        return true;
+    }
+#endif
+
+    return verify_now(public_key, signature, message, context);
+}
+
+namespace {
+
+// The sizes are checked by the caller.
+bool verify_now(byte_span public_key, byte_span signature, byte_span message, byte_span context) {
     // slh_verify_internal (Algorithm 20).
     auto const randomizer = signature.first(n);
     auto const fors_signature = signature.subspan(n, fors_signature_size);
@@ -597,5 +633,7 @@ bool verify(byte_span public_key, byte_span signature, byte_span message, byte_s
 
     return std::ranges::equal(current, public_key.subspan(n));
 }
+
+} // namespace
 
 } // namespace kth::slhdsa128s

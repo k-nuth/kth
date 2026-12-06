@@ -4,6 +4,11 @@
 
 #include <secp256k1_turbo/gpu_slhdsa128s.hpp>
 
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+
 #if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_CUDA)
 #define KTH_SECP256K1_TURBO_SLHDSA_ON_CUDA 1
 
@@ -71,6 +76,31 @@ void lay_out(signature_input const* inputs, std::uint8_t* dst, std::size_t count
 } // namespace
 #endif
 
+namespace {
+
+constexpr std::size_t disabled = std::numeric_limits<std::size_t>::max();
+// Not set: the default, when there is a device.
+constexpr std::size_t by_device = disabled - 1;
+
+// One core verifies a signature in some 90 microseconds and a launch lasts
+// about 4 milliseconds: from 64 signatures on the device is ahead of the core
+// that would otherwise verify them (see the README for the measurements).
+constexpr std::size_t default_min_batch = 64;
+
+std::size_t initial_min_batch() {
+    char const* s = std::getenv("KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH");
+    if (s == nullptr || *s == '\0') return by_device;
+    if (std::strcmp(s, "off") == 0) return disabled;
+    char* end = nullptr;
+    unsigned long long const v = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0' || v == 0) return disabled;
+    return std::size_t(v);
+}
+
+std::atomic<std::size_t> min_batch_value{initial_min_batch()};
+
+} // namespace
+
 bool available() {
 #if defined(KTH_SECP256K1_TURBO_SLHDSA_ON_CUDA)
     return gpu::cuda_available();
@@ -84,6 +114,17 @@ std::string device_name() {
     if (gpu::cuda_available()) return gpu::cuda_device_name();
 #endif
     return {};
+}
+
+std::size_t min_batch() {
+    std::size_t const n = min_batch_value.load(std::memory_order_relaxed);
+    if (n == disabled) return 0;
+    if (n != by_device) return n;
+    return available() ? default_min_batch : 0;
+}
+
+void set_min_batch(std::size_t n) {
+    min_batch_value.store(n == 0 ? disabled : n, std::memory_order_relaxed);
 }
 
 bool verify(std::span<signature_input const> inputs, std::span<std::uint8_t> results) {

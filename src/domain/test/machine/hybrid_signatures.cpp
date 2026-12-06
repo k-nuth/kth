@@ -19,6 +19,11 @@
 #include <kth/infrastructure/utility/byte_reader.hpp>
 #include <kth/infrastructure/utility/data.hpp>
 
+#if defined(KTH_SIGVERIFY_TURBO_BATCH)
+#include <secp256k1_turbo/deferred.hpp>
+#include <secp256k1_turbo/gpu_slhdsa128s.hpp>
+#endif
+
 using namespace kth;
 using namespace kth::domain;
 using namespace kth::domain::machine;
@@ -183,6 +188,77 @@ TEST_CASE("hybrid signatures: verdicts match the reference implementation", "[hy
     REQUIRE(invalid == 105);
     REQUIRE(with_compound_key == 17);
 }
+
+#if defined(KTH_SIGVERIFY_TURBO_BATCH)
+TEST_CASE("hybrid signatures: deferred checks give the verdicts of inline verification", "[hybrid_signatures][deferred]") {
+    // With a threshold the checks of the second scheme are collected whether
+    // or not there is a device: without one the collection verifies them with
+    // the verifier of this library. The script result with the checks
+    // deferred, and then the collection, together equal the inline result.
+    struct threshold {
+        size_t before = secp256k1_turbo::gpu_slhdsa128s::min_batch();
+        threshold() { secp256k1_turbo::gpu_slhdsa128s::set_min_batch(1); }
+        ~threshold() { secp256k1_turbo::gpu_slhdsa128s::set_min_batch(before); }
+    } const collecting;
+
+    auto const tx = transaction_of(reference_vectors_tx_hex);
+    size_t deferred_checks = 0;
+    size_t refused_by_the_collection = 0;
+    for (auto const& vector : reference_vectors) {
+        chain::script const input_script(bytes_of(vector.script_sig), false);
+        chain::script const prevout_script(bytes_of(vector.script_pubkey), false);
+        auto const flags = vector.active ? rules_on : rules_off;
+
+        auto const inline_ec = run(tx, input_script, prevout_script, flags, reference_vectors_amount).first;
+
+        secp256k1_turbo::deferred::begin();
+        auto const deferred_ec = run(tx, input_script, prevout_script, flags, reference_vectors_amount).first;
+        auto const collected = secp256k1_turbo::deferred::end();
+
+        INFO(vector.name << " (inline: " << inline_ec.message() << ", deferred: " << deferred_ec.message()
+             << ", collection: " << collected.invalid << " invalid of " << collected.total << ")");
+        auto const deferred_ok = deferred_ec == error::success && collected.invalid == 0;
+        CHECK(deferred_ok == (inline_ec == error::success));
+        CHECK(deferred_ok == vector.ok);
+        deferred_checks += collected.total;
+        refused_by_the_collection += deferred_ec == error::success && collected.invalid != 0 ? 1 : 0;
+    }
+    // Checks were deferred, and some verdicts were the collection's alone.
+    REQUIRE(deferred_checks >= 2 * 17);
+    REQUIRE(refused_by_the_collection > 0);
+}
+
+TEST_CASE("hybrid signatures: a deferred spend of the PQ-Tempnet puts both its signatures in the collection", "[hybrid_signatures][deferred]") {
+    struct threshold {
+        size_t before = secp256k1_turbo::gpu_slhdsa128s::min_batch();
+        threshold() { secp256k1_turbo::gpu_slhdsa128s::set_min_batch(1); }
+        ~threshold() { secp256k1_turbo::gpu_slhdsa128s::set_min_batch(before); }
+    } const collecting;
+
+    auto const tx = transaction_of(tempnet_hybrid_tx_hex);
+    chain::script const prevout(bytes_of(tempnet_hybrid_prevout_script_hex), false);
+    auto const& input_script = tx.inputs()[0].script();
+    auto const spend = with_spent_output(tx, prevout, tempnet_hybrid_prevout_value);
+
+    secp256k1_turbo::deferred::begin();
+    auto const mined = chain::verify_with_sigchecks(spend, 0, rules_on, input_script, prevout, tempnet_hybrid_prevout_value);
+    REQUIRE(mined.first == error::success);
+    REQUIRE(secp256k1_turbo::deferred::pending() == 2);
+    auto const collected = secp256k1_turbo::deferred::end();
+    REQUIRE(collected.total == 2);
+    REQUIRE(collected.invalid == 0);
+
+    // Another amount is another signature hash: the script still ends well,
+    // and the collection refuses both signatures.
+    secp256k1_turbo::deferred::begin();
+    auto const other = with_spent_output(tx, prevout, tempnet_hybrid_prevout_value + 1);
+    auto const altered = chain::verify_with_sigchecks(other, 0, rules_on, input_script, prevout, tempnet_hybrid_prevout_value + 1);
+    REQUIRE(altered.first == error::success);
+    auto const refused = secp256k1_turbo::deferred::end();
+    REQUIRE(refused.total == 2);
+    REQUIRE(refused.invalid == 2);
+}
+#endif
 
 TEST_CASE("hybrid signatures: a spend mined on the PQ-Tempnet verifies", "[hybrid_signatures]") {
     auto const tx = transaction_of(tempnet_hybrid_tx_hex);
