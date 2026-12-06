@@ -1613,7 +1613,7 @@ TEST_CASE("the mempool's snapshot holds everything pooled, in admission order",
 // The wallet's token templates, signed, through real admission
 // =============================================================================
 //
-// create_token_tx_template and create_nft_tx_template build what a wallet signs
+// create_ft_tx_template and create_nft_tx_template build what a wallet signs
 // and broadcasts: each category's tokens balanced, every NFT kept, a fee the
 // relay floor takes. Signed with the miner key and submitted here, they meet the
 // CashTokens rules and the policy any transaction from a peer meets.
@@ -1690,7 +1690,7 @@ TEST_CASE("the wallet's token and nft templates pass admission once signed", "[m
     REQUIRE(submit(genesis) == error::success);
 
     // 300 units to the destination; 700 and the 128-byte NFT (at 1035 sats dust) come back.
-    auto const tokens = domain::wallet::create_token_tx_template(holdings(genesis), category, 300, miner, miner);
+    auto const tokens = domain::wallet::create_ft_tx_template(holdings(genesis), category, 300, miner, miner);
     REQUIRE(tokens.has_value());
     auto const& [token_tx, token_inputs, token_addresses, token_amounts] = *tokens;
     auto const token_nft_out = std::find_if(token_tx.outputs().begin(), token_tx.outputs().end(), [](output const& o) {

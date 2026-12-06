@@ -182,6 +182,13 @@ struct KD_API payment_address {
     [[nodiscard]] constexpr
     uint8_t version() const noexcept { return version_; }
 
+    /// Whether this is a pay-to-public-key-hash address, of mainnet or
+    /// testnet.
+    [[nodiscard]] constexpr
+    bool is_p2pkh() const noexcept {
+        return (version_ == mainnet_p2kh || version_ == testnet_p2kh) && hash_size_ == short_hash_size;
+    }
+
     /// Stored hash bytes: 20 (P2PKH/P2SH) or 32 (P2SH32).
     [[nodiscard]] constexpr
     byte_span hash_span() const noexcept {

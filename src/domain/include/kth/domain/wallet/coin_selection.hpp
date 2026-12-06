@@ -70,6 +70,24 @@ inline constexpr uint64_t token_dust_limit = 800;
 // Outputs below this value are rejected by nodes as non-standard.
 inline constexpr uint64_t bch_dust_limit = 546;
 
+// Serialized size of a P2PKH output that carries `token`. A token-carrying
+// output holds the token prefix byte and the token payload in front of its
+// script, which approx_output_size does not count.
+KD_API
+size_t p2pkh_output_size(chain::token_data_t const& token);
+
+// As above; approx_output_size when the output carries no token.
+KD_API
+size_t p2pkh_output_size(chain::token_data_opt const& token);
+
+// Minimum BCH for a P2PKH output that carries `token`: the larger of
+// token_dust_limit and the size-based threshold
+// 3 * (p2pkh_output_size(token) + approx_input_size). Fungible outputs and
+// NFTs with a commitment of up to 49 bytes stay at 800 sats; longer
+// commitments need more (801 at 50 bytes, 843 at 64, 1035 at 128).
+KD_API
+uint64_t token_dust_for(chain::token_data_t const& token);
+
 // ---------------------------------------------------------------------------
 // Selection strategy
 // ---------------------------------------------------------------------------
@@ -325,7 +343,7 @@ KD_API
 std::vector<double> make_change_ratios(size_t change_count);
 
 // ---------------------------------------------------------------------------
-// 6. create_token_tx_template — send fungible tokens of one category
+// 6. create_ft_tx_template — send fungible tokens of one category
 // ---------------------------------------------------------------------------
 //
 // Creates an unsigned transaction template that sends `token_amount` units
@@ -370,7 +388,7 @@ std::vector<double> make_change_ratios(size_t change_count);
 //
 KD_API
 std::expected<tx_template_result, std::error_code>
-create_token_tx_template(
+create_ft_tx_template(
     std::vector<chain::utxo> const& available_utxos,
     hash_digest const& token_category,
     uint64_t token_amount,

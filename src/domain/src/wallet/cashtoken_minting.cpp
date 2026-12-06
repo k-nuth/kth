@@ -59,24 +59,6 @@ bool all_fee_utxos_are_bch_only(std::vector<chain::utxo> const& fee_utxos) {
     return true;
 }
 
-// Estimated serialised size of a P2PKH output that optionally carries a
-// CashTokens payload. Plain P2PKH outputs use `approx_output_size` (34
-// bytes); token-bearing outputs include a PREFIX_BYTE + the encoded
-// token payload (category + bitfield + optional commitment + optional
-// amount) before the P2PKH script, so the naive approximation can
-// under-estimate the fee by up to ~170 bytes at the post-Leibniz cap.
-size_t token_bearing_output_size(chain::token_data_opt const& td) {
-    if ( ! td.has_value()) {
-        return approx_output_size;
-    }
-    // 1 byte PREFIX + token encoding + 25-byte P2PKH script.
-    size_t const p2pkh_script_size = 25;
-    size_t const token_payload_size = chain::token::encoding::serialized_size(td.value());
-    size_t const script_len = 1 + token_payload_size + p2pkh_script_size;
-    size_t const script_varint = script_len < 253 ? 1 : 3;
-    return 8 /* value */ + script_varint + script_len;
-}
-
 } // namespace
 
 chain::output create_ft_output(
@@ -305,11 +287,11 @@ create_token_genesis(token_genesis_params const& params) {
     // Fee estimate for the "with change" case (2 outputs). The optimistic
     // no-change path is handled below once the actual change amount is
     // known to be zero or dust. The token-bearing output 0 is sized
-    // accurately via `token_bearing_output_size` — the token prefix +
+    // accurately via `p2pkh_output_size` — the token prefix +
     // category + commitment can add up to ~170 bytes over the naive
     // P2PKH approximation.
     uint64_t const n_inputs = all_inputs.size();
-    uint64_t const token_output_size = token_bearing_output_size(
+    uint64_t const token_output_size = p2pkh_output_size(
         chain::token_data_opt{token_data}
     );
     uint64_t const estimated_size_with_change = base_tx_size
@@ -501,7 +483,7 @@ create_token_mint(token_mint_params const& params) {
     // under-count when the minting UTXO is a `both_kinds` token — the
     // VLQ-encoded fungible amount (1–9 extra bytes) would be missed
     // and the estimated fee could fall below the relay floor.
-    uint64_t const preserved_output_size = token_bearing_output_size(
+    uint64_t const preserved_output_size = p2pkh_output_size(
         chain::token_data_opt{preserved_token}
     );
 
@@ -511,7 +493,7 @@ create_token_mint(token_mint_params const& params) {
         chain::token_data_t const sample = chain::make_non_fungible(
             category_id, req.capability, req.commitment
         );
-        minted_outputs_size += token_bearing_output_size(
+        minted_outputs_size += p2pkh_output_size(
             chain::token_data_opt{sample}
         );
     }
@@ -788,18 +770,18 @@ create_token_transfer(token_transfer_params const& params) {
     if (want_ft) {
         chain::token_data_t const sample =
             chain::make_fungible(category_id, *params.ft_amount);
-        dest_output_size = token_bearing_output_size(chain::token_data_opt{sample});
+        dest_output_size = p2pkh_output_size(chain::token_data_opt{sample});
     } else {
         chain::token_data_t const sample = chain::make_non_fungible(
             category_id, params.nft->capability, params.nft->commitment
         );
-        dest_output_size = token_bearing_output_size(chain::token_data_opt{sample});
+        dest_output_size = p2pkh_output_size(chain::token_data_opt{sample});
     }
 
     uint64_t ft_change_output_size = 0;
     if (emit_ft_change) {
         chain::token_data_t const sample = chain::make_fungible(category_id, ft_change);
-        ft_change_output_size = token_bearing_output_size(chain::token_data_opt{sample});
+        ft_change_output_size = p2pkh_output_size(chain::token_data_opt{sample});
     }
 
     uint64_t carried_nft_output_size = 0;
@@ -807,7 +789,7 @@ create_token_transfer(token_transfer_params const& params) {
         chain::token_data_t const sample = chain::make_non_fungible(
             category_id, nft.capability, nft.commitment
         );
-        carried_nft_output_size += token_bearing_output_size(
+        carried_nft_output_size += p2pkh_output_size(
             chain::token_data_opt{sample}
         );
     }
@@ -1033,7 +1015,7 @@ create_token_burn(token_burn_params const& params) {
 
     // Snapshot the output-0 size before we move `remaining_payload`
     // into the transaction; the fee estimate below needs it.
-    uint64_t const out0_size = token_bearing_output_size(remaining_payload);
+    uint64_t const out0_size = p2pkh_output_size(remaining_payload);
 
     outputs.emplace_back(
         params.satoshis,
