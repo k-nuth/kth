@@ -245,6 +245,81 @@ machine (single hashes, trees of 1 to 4,097 hashes, equal siblings at the
 leaves and two levels up), and the device against the host where there is one,
 up to a tree of 300,001 hashes.
 
+## SLH-DSA on the GPU
+
+`secp256k1_turbo::gpu_slhdsa128s`
+(`include/secp256k1_turbo/gpu_slhdsa128s.hpp`) verifies SLH-DSA-SHA2-128s
+signatures (NIST FIPS 205) on the device, a batch at a time: the signatures of
+the second scheme of a compound key, in builds with the signatures of two
+schemes (`KTH_WITH_HYBRID_SIGNATURES`, the Conan option `hybrid_signatures`)
+and the CUDA runtime. It verifies `slh_verify` of a message of 32 bytes with an
+empty context, which is how a script signs. There is no Metal runtime for it
+yet.
+
+A verification is about 2,200 compressions of SHA-256 and nothing else, with
+no step that depends on another signature, so it is one thread per signature
+(`gpu/kernel_slhdsa.h`, the same single source for the device and the host).
+Two things shape the kernel:
+
+- F and H, which are nearly all of the work, hash one block after the block
+  of `PK.seed`. The state after that block is computed once per signature and
+  every F and H is a single compression from it.
+- The chains of WOTS+ are as long as the digits of what they sign, so two
+  signatures do not walk the same number of steps. With a loop per chain the
+  32 threads of a warp wait for the longest one at each of the 245 chains. The
+  hypertree is instead one loop in which every pass is one compression,
+  whichever each thread needs next, and the threads part only at the end, by
+  the difference of their totals.
+
+A signature is 7,856 bytes to carry, and at this rate that is what limits a
+batch: the host lays out the records in pinned memory with writes that go past
+the cache, several host threads at a time, in parts of 16,384 signatures of
+which four are in flight.
+
+Results, end to end (layout on the host, upload, kernel, download), 512
+distinct signatures of as many keys, one in eight damaged,
+`kth_infrastructure_bench_slhdsa_gpu`:
+
+| batch | RTX 5070 Ti (CUDA 13.2, sm_120) |
+|---:|---:|
+| 64 | 16,600 /s |
+| 256 | 52,300 /s |
+| 1,024 | 199,000 /s |
+| 4,096 | 633,000 /s |
+| 16,384 | 1,270,000 /s |
+| 65,536 | 2,000,000 /s |
+| 262,144 | 2,990,000 /s |
+| 1,048,576 | 3,340,000 /s |
+
+For scale: one Zen 5 core with the SHA extensions verifies 11,150 a second
+(`kth::slhdsa128s::verify`). A batch has a latency floor of about 4 ms, the
+time one thread of the device takes for its compressions, so a batch of 64 is
+where the device overtakes one core. The card drew 218 W at the last row:
+65 uJ a signature.
+
+The signatures have to be distinct to measure this: copies of one signature
+walk the same chains, keep every warp together and verify about a quarter
+faster.
+
+In the node these signatures are deferred like the others
+([below](#using-it-in-the-node-deferred-signature-checks)): where a failed
+check is final, `kth::slhdsa128s::verify` records it with
+`deferred::record_slhdsa128s` and answers that it holds, and `deferred::end()`
+sends what a worker collected to the device when it is at least
+`gpu_slhdsa128s::min_batch()` signatures (64 by default; the environment
+variable `KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH` sets it, `off` for never).
+A smaller collection, and any collection the device fails on, is verified by
+the function the caller recorded it with, which is the verifier of the CPU:
+this library has none of its own. Nothing is recorded when there is no device
+to send it to, so a node without one verifies as it would without deferring.
+
+The tests are with the verifier, in
+`kth_infrastructure_hybrid_signatures_test`: the kernel compiled for the host
+gives the verdicts of the NIST vectors and of `kth::slhdsa128s::verify`, every
+byte of the key and of the message and every hash value of a signature
+counts, and the device gives the same verdicts where there is one, in batches
+from 1 to 50,000.
+
 ## Tests and benchmark
 
 `kth_secp256k1_turbo_test` (Catch2) checks the field and scalar arithmetic

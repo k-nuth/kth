@@ -158,6 +158,21 @@ uint64_t kth_domain_chain_output_point_checksum(kth_output_point_const_t self) {
     return kth::cpp_ref<cpp_t>(self).checksum();
 }
 
+kth_output_const_t kth_domain_chain_output_point_cached_output(kth_output_point_const_t self) {
+    KTH_PRECONDITION(self != nullptr);
+    return &(kth::cpp_ref<cpp_t>(self).cached_output());
+}
+
+
+// Setters
+
+void kth_domain_chain_output_point_set_cached_output(kth_output_point_mut_t self, kth_output_const_t value) {
+    KTH_PRECONDITION(self != nullptr);
+    KTH_PRECONDITION(value != nullptr);
+    auto const& value_cpp = kth::cpp_ref<kth::domain::chain::output>(value);
+    kth::cpp_ref<cpp_t>(self).set_cached_output(value_cpp);
+}
+
 
 // Predicates
 

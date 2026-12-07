@@ -42,6 +42,10 @@ size_t heading::maximum_payload_size(uint32_t /*unused*/, uint32_t magic, bool i
     return get_max_payload_size(get_network(magic, is_chipnet));
 }
 
+size_t heading::maximum_payload_size(uint32_t /*unused*/, domain::config::network network) {
+    return get_max_payload_size(network);
+}
+
 size_t heading::satoshi_fixed_size() {
     return sizeof(uint32_t) + command_size + sizeof(uint32_t) +
            sizeof(uint32_t);

@@ -98,6 +98,10 @@ const char *ScriptErrorString(const ScriptError serror) {
             return "Signature cannot be 65 bytes in CHECKMULTISIG";
         case ScriptError::SIG_NONSCHNORR:
             return "Only Schnorr signatures allowed in this operation";
+        case ScriptError::SIG_COMPOUND:
+            return "Malformed compound signature";
+        case ScriptError::SIG_SCHEME:
+            return "Signature encoding invalid for public key scheme";
         case ScriptError::DISCOURAGE_UPGRADABLE_NOPS:
             return "NOPx reserved for soft-fork upgrades";
         case ScriptError::PUBKEYTYPE:

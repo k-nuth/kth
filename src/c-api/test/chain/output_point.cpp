@@ -13,10 +13,20 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <kth/capi/chain/script_flags.h>
+#include <kth/capi/domain/chain/input.h>
+#include <kth/capi/domain/chain/input_list.h>
+#include <kth/capi/domain/chain/output.h>
+#include <kth/capi/domain/chain/output_list.h>
 #include <kth/capi/domain/chain/output_point.h>
+#include <kth/capi/domain/chain/script.h>
+#include <kth/capi/domain/chain/transaction.h>
+#include <kth/capi/error.h>
 #include <kth/capi/domain/chain/point.h>
 #include <kth/capi/hash.h>
 #include <kth/capi/primitives.h>
+#include <kth/capi/vm/number.h>
+#include <kth/capi/vm/program.h>
 
 #include "../test_helpers.hpp"
 
@@ -291,4 +301,125 @@ TEST_CASE("C-API OutputPoint - equals null self aborts",
     kth_output_point_mut_t other = kth_domain_chain_output_point_construct_default();
     KTH_EXPECT_ABORT(kth_domain_chain_output_point_equals(NULL, other));
     kth_domain_chain_output_point_destruct(other);
+}
+
+// ---------------------------------------------------------------------------
+// The cached output: the output the point refers to
+// ---------------------------------------------------------------------------
+
+static uint64_t const kSpentValue = 20000;
+static uint32_t const kSpentIndex = 3;
+
+// `OP_0 OP_UTXOVALUE`: the value of the output that input 0 spends.
+static uint8_t const kUtxoValueOfInputZero[2] = { 0x00, 0xc6 };
+
+static kth_script_mut_t script_from(uint8_t const* data, kth_size_t n) {
+    kth_script_mut_t script = NULL;
+    REQUIRE(kth_domain_chain_script_construct_from_data(data, n, 0, &script) == kth_ec_success);
+    return script;
+}
+
+// The upgrade that has the introspection opcodes exists for BCH only.
+#if defined(KTH_CURRENCY_BCH)
+// Runs `OP_0 OP_UTXOVALUE` in a transaction whose only input spends
+// `previous_output`, and reports whether the number it leaves is `expected`.
+static int utxo_value_is(kth_output_point_const_t previous_output, int64_t expected) {
+    kth_script_mut_t empty = script_from(NULL, 0);
+    kth_input_mut_t input = kth_domain_chain_input_construct(previous_output, empty, 0);
+    kth_input_list_mut_t inputs = kth_domain_chain_input_list_construct_default();
+    kth_domain_chain_input_list_push_back(inputs, input);
+    kth_output_list_mut_t outputs = kth_domain_chain_output_list_construct_default();
+    kth_transaction_mut_t tx = kth_domain_chain_transaction_construct(2, 0, inputs, outputs);
+
+    kth_script_mut_t script = script_from(kUtxoValueOfInputZero, sizeof(kUtxoValueOfInputZero));
+    kth_program_mut_t program = kth_vm_program_construct_from_script_transaction_input_index_flags_value(
+        script, tx, 0, kth_upgrade_bch_leibniz, 0);
+    REQUIRE(kth_vm_program_evaluate_simple(program) == kth_ec_success);
+
+    kth_number_mut_t top = NULL;
+    REQUIRE(kth_vm_program_top_number(program, 8, &top) == kth_ec_success);
+    int const same = kth_vm_number_greater_or_equal(top, expected) != 0
+                  && kth_vm_number_less_or_equal(top, expected) != 0;
+
+    kth_vm_number_destruct(top);
+    kth_vm_program_destruct(program);
+    kth_domain_chain_script_destruct(script);
+    kth_domain_chain_transaction_destruct(tx);
+    kth_domain_chain_output_list_destruct(outputs);
+    kth_domain_chain_input_list_destruct(inputs);
+    kth_domain_chain_input_destruct(input);
+    kth_domain_chain_script_destruct(empty);
+    return same;
+}
+
+#endif // defined(KTH_CURRENCY_BCH)
+
+TEST_CASE("C-API OutputPoint - the cached output is not valid until it is set",
+          "[C-API OutputPoint][cached_output]") {
+    kth_output_point_mut_t op = kth_domain_chain_output_point_construct_from_hash_index(&kHash, kSpentIndex);
+    REQUIRE(kth_domain_chain_output_is_valid(kth_domain_chain_output_point_cached_output(op)) == 0);
+    kth_domain_chain_output_point_destruct(op);
+}
+
+TEST_CASE("C-API OutputPoint - set_cached_output keeps a copy of the output",
+          "[C-API OutputPoint][cached_output]") {
+    kth_output_point_mut_t op = kth_domain_chain_output_point_construct_from_hash_index(&kHash, kSpentIndex);
+    kth_script_mut_t script = script_from(kUtxoValueOfInputZero, sizeof(kUtxoValueOfInputZero));
+    kth_output_mut_t output = kth_domain_chain_output_construct(kSpentValue, script, NULL);
+
+    kth_domain_chain_output_point_set_cached_output(op, output);
+    // The point holds its own copy: the caller's output can go.
+    kth_domain_chain_output_destruct(output);
+    kth_domain_chain_script_destruct(script);
+
+    kth_output_const_t cached = kth_domain_chain_output_point_cached_output(op);
+    REQUIRE(kth_domain_chain_output_is_valid(cached) != 0);
+    REQUIRE(kth_domain_chain_output_value(cached) == kSpentValue);
+    REQUIRE(kth_domain_chain_script_serialized_size(kth_domain_chain_output_script(cached), 0)
+            == sizeof(kUtxoValueOfInputZero));
+
+    // It is no part of the identity of the point, and a copy carries it.
+    kth_output_point_mut_t plain = kth_domain_chain_output_point_construct_from_hash_index(&kHash, kSpentIndex);
+    REQUIRE(kth_domain_chain_output_point_equals(op, plain) != 0);
+    kth_output_point_mut_t copy = kth_domain_chain_output_point_copy(op);
+    REQUIRE(kth_domain_chain_output_value(kth_domain_chain_output_point_cached_output(copy)) == kSpentValue);
+
+    kth_domain_chain_output_point_destruct(copy);
+    kth_domain_chain_output_point_destruct(plain);
+    kth_domain_chain_output_point_destruct(op);
+}
+
+#if defined(KTH_CURRENCY_BCH)
+TEST_CASE("C-API OutputPoint - a script reads the value of the cached output",
+          "[C-API OutputPoint][cached_output]") {
+    kth_output_point_mut_t op = kth_domain_chain_output_point_construct_from_hash_index(&kHash, kSpentIndex);
+
+    // Nothing set: the script sees the value of an output that is not there.
+    REQUIRE(utxo_value_is(op, -1));
+
+    kth_script_mut_t script = script_from(NULL, 0);
+    kth_output_mut_t output = kth_domain_chain_output_construct(kSpentValue, script, NULL);
+    kth_domain_chain_output_point_set_cached_output(op, output);
+    REQUIRE(utxo_value_is(op, int64_t(kSpentValue)));
+
+    kth_domain_chain_output_destruct(output);
+    kth_domain_chain_script_destruct(script);
+    kth_domain_chain_output_point_destruct(op);
+}
+
+#endif // defined(KTH_CURRENCY_BCH)
+
+TEST_CASE("C-API OutputPoint - cached_output null self aborts",
+          "[C-API OutputPoint][precondition]") {
+    KTH_EXPECT_ABORT(kth_domain_chain_output_point_cached_output(NULL));
+}
+
+TEST_CASE("C-API OutputPoint - set_cached_output null arguments abort",
+          "[C-API OutputPoint][precondition]") {
+    kth_output_point_mut_t op = kth_domain_chain_output_point_construct_default();
+    kth_output_mut_t output = kth_domain_chain_output_construct_default();
+    KTH_EXPECT_ABORT(kth_domain_chain_output_point_set_cached_output(NULL, output));
+    KTH_EXPECT_ABORT(kth_domain_chain_output_point_set_cached_output(op, NULL));
+    kth_domain_chain_output_destruct(output);
+    kth_domain_chain_output_point_destruct(op);
 }

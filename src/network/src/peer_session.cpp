@@ -33,6 +33,17 @@ using namespace std::chrono_literals;
 using namespace ::asio::experimental::awaitable_operators;
 using namespace kth::domain::message;
 
+// The network is the one of the settings, whatever identifier and port they
+// were then given: neither says which network it is.
+size_t maximum_payload(settings const& settings) {
+    auto const protocol = heading::maximum_payload_size(settings.protocol_maximum, settings.context);
+#if defined(KTH_BROWSER_NODE)
+    return std::min(protocol, settings.browser_maximum_payload);
+#else
+    return protocol;
+#endif
+}
+
 namespace {
 
 // Map from long client name to short name for logging
@@ -137,16 +148,6 @@ std::expected<std::optional<infrastructure::config::authority>, code> overlay_na
         return std::unexpected(error::illegal_value);
     }
     return *address;
-}
-
-size_t maximum_payload(settings const& settings) {
-    auto const protocol = heading::maximum_payload_size(settings.protocol_maximum,
-        settings.identifier, settings.inbound_port == 48333);
-#if defined(KTH_BROWSER_NODE)
-    return std::min(protocol, settings.browser_maximum_payload);
-#else
-    return protocol;
-#endif
 }
 
 } // anonymous namespace

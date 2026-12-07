@@ -231,7 +231,6 @@ set(kth_sources_just_legacy
         src/math/external/zeroize.c
 
         src/message/message_tools.cpp
-        src/message/messages.cpp
         src/message/network_address.cpp
 
         src/unicode/console_streambuf.cpp
@@ -569,6 +568,11 @@ set(kth_sources ${kth_sources} ${bitcoin_core_crypto_sources})
 # =============================================================================
 # Main library
 # =============================================================================
+if (KTH_WITH_HYBRID_SIGNATURES)
+    set(kth_sources ${kth_sources} src/math/slhdsa.cpp)
+    set(kth_headers ${kth_headers} include/kth/infrastructure/math/slhdsa.hpp)
+endif()
+
 add_library(${PROJECT_NAME} ${MODE} ${kth_sources} ${kth_headers})
 add_library(${PROJECT_NAME}::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX CXX_STANDARD 23 CXX_STANDARD_REQUIRED TRUE)
@@ -598,6 +602,10 @@ endif()
 
 if (NOT ENABLE_SHARED)
     target_compile_definitions(${PROJECT_NAME} PUBLIC -DKI_STATIC)
+endif()
+
+if (KTH_WITH_HYBRID_SIGNATURES)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_WITH_HYBRID_SIGNATURES)
 endif()
 
 target_include_directories(${PROJECT_NAME} SYSTEM PUBLIC ${Boost_INCLUDE_DIR})
@@ -796,6 +804,33 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 
   include(CTest)
   kth_register_tests(kth_infrastructure_test)
+
+  if (KTH_WITH_HYBRID_SIGNATURES)
+    add_executable(kth_infrastructure_hybrid_signatures_test
+        test/math/slhdsa.cpp)
+    target_include_directories(kth_infrastructure_hybrid_signatures_test PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>)
+    target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE ${PROJECT_NAME})
+    target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE Catch2::Catch2WithMain)
+    kth_register_tests(kth_infrastructure_hybrid_signatures_test)
+
+    # The GPU kernel that verifies SLH-DSA lives with the other GPU kernels, in
+    # secp256k1-turbo. Its host version is checked here, where the verifier
+    # and the vectors are, and so is the device where there is one.
+    if (TARGET secp256k1-turbo)
+      target_sources(kth_infrastructure_hybrid_signatures_test PRIVATE test/math/slhdsa_gpu.cpp)
+      target_include_directories(kth_infrastructure_hybrid_signatures_test PRIVATE
+          ${CMAKE_CURRENT_SOURCE_DIR}/../secp256k1-turbo/gpu)
+      target_link_libraries(kth_infrastructure_hybrid_signatures_test PRIVATE secp256k1-turbo::secp256k1-turbo)
+
+      # The collection of deferred checks, in the builds that defer them.
+      if (KTH_SIGNATURE_VERIFICATION STREQUAL "secp256k1_turbo")
+        target_sources(kth_infrastructure_hybrid_signatures_test PRIVATE test/math/slhdsa_deferred.cpp)
+      endif()
+
+      add_executable(kth_infrastructure_bench_slhdsa_gpu test/math/slhdsa_gpu_benchmark.cpp)
+      target_link_libraries(kth_infrastructure_bench_slhdsa_gpu PRIVATE ${PROJECT_NAME} secp256k1-turbo::secp256k1-turbo)
+    endif()
+  endif()
 
   _group_sources(kth_infrastructure_test "${CMAKE_CURRENT_LIST_DIR}/test")
 

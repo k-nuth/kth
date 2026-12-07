@@ -1117,7 +1117,7 @@ bool executor::init_directory(error_code& ec) {
     if (create_directories(directory, ec)) {
         spdlog::info("[node] Please wait while initializing {} directory...", directory.string());
 
-        auto const genesis = kth::node::full_node::get_genesis_block(get_network(config_.network.identifier, config_.network.inbound_port == 48333));
+        auto const genesis = kth::node::full_node::get_genesis_block(config_.net);
         auto const& settings = config_.database;
 
         data_base db(settings);
@@ -1289,7 +1289,7 @@ void executor::initialize_output(std::string_view extra, db_mode_type db_mode) {
 #endif
 
     auto const network_id = config_.network.identifier;
-    auto const network_type = kth::get_network(network_id, config_.network.inbound_port == 48333);
+    auto const network_type = config_.net;
     spdlog::info("[node] Network: {0} ({1} - {1:#x}).", domain::config::chain_name(network_type, domain::config::chain_name_format::display), network_id);
     spdlog::info("[node] Blockchain configured to use {} threads.", kth::thread_ceiling(config_.chain.cores));
     spdlog::info("[node] Networking configured to use {} threads.", kth::thread_ceiling(config_.network.threads));

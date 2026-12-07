@@ -8,6 +8,8 @@
 
 #include <pubkey.h>
 #include <script/script_flags.h>
+#include <script/sigschemes.h>
+#include <slhdsa.h>
 
 /**
  * A canonical signature exists of: <30> <total len> <02> <len R> <R> <02> <len
@@ -288,8 +290,92 @@ static bool IsCompressedOrUncompressedPubKey(const ByteView &vchPubKey) {
 }
 
 bool CheckPubKeyEncoding(const ByteView &vchPubKey, uint32_t flags, ScriptError *serror) {
-    if ((flags & SCRIPT_VERIFY_STRICTENC) && !IsCompressedOrUncompressedPubKey(vchPubKey)) {
+    if ((flags & SCRIPT_VERIFY_STRICTENC) && !IsCompressedOrUncompressedPubKey(vchPubKey)
+        && !((flags & SCRIPT_ENABLE_SIG_SCHEMES) && sigschemes::IsValidPubKey(vchPubKey))) {
         return set_error(serror, ScriptError::PUBKEYTYPE);
     }
     return true;
+}
+
+// Validate one component signature *body* (no trailing hashtype byte) against
+// the scheme of its paired public key component.
+static bool CheckComponentSigBody(const ByteView &sigBody, sigschemes::Scheme scheme, bool schnorrOnly,
+                                  uint32_t flags, ScriptError *serror) {
+    switch (scheme) {
+        case sigschemes::Scheme::SECP256K1:
+            return schnorrOnly ? CheckRawSchnorrSignatureEncoding(sigBody, flags, serror)
+                               : CheckRawSignatureEncoding(sigBody, flags, serror);
+        case sigschemes::Scheme::SLHDSA128S:
+            if (sigBody.size() != slhdsa128s::SIG_SIZE) {
+                return set_error(serror, ScriptError::SIG_SCHEME);
+            }
+            return true;
+    }
+    return set_error(serror, ScriptError::SIG_SCHEME); // unreachable
+}
+
+// Signature encoding check driven by the paired public key (handles both
+// pre-Upgrade13 fallback and Upgrade 13 compound dispatch, checking body
+// before hashtype to match CheckTransactionSignatureEncodingImpl).
+static bool CheckSigEncodingForKey(const ByteView &vchSig, const ByteView &vchPubKey, bool schnorrOnly,
+                                   bool hasHashType, uint32_t flags, ScriptError *serror) {
+    if (vchSig.empty()) {
+        return true; // null placeholder; NULLFAIL is enforced at verification
+    }
+    if (flags & SCRIPT_ENABLE_SIG_SCHEMES) {
+        if (const auto cmp = sigschemes::ParseCompound(vchPubKey)) {
+            const ByteView body = hasHashType ? vchSig.first(vchSig.size() - 1) : vchSig;
+            const auto legs = sigschemes::SplitCompoundSig(body, cmp->infoA.scheme, cmp->infoB.scheme);
+            if (!legs) {
+                return set_error(serror, ScriptError::SIG_COMPOUND);
+            }
+            return CheckComponentSigBody(legs->first, cmp->infoA.scheme, schnorrOnly, flags, serror)
+                && CheckComponentSigBody(legs->second, cmp->infoB.scheme, schnorrOnly, flags, serror)
+                && (!hasHashType || CheckSighashEncoding(vchSig, flags, serror));
+        }
+    }
+    // Atomic secp256k1 or unrecognized/disallowed pubkey (rejected separately
+    // by CheckPubKeyEncoding): apply legacy secp encoding rules.
+    if (!hasHashType) {
+        return CheckDataSignatureEncoding(vchSig, flags, serror);
+    }
+    return schnorrOnly ? CheckTransactionSchnorrSignatureEncoding(vchSig, flags, serror)
+                       : CheckTransactionSignatureEncoding(vchSig, flags, serror);
+}
+
+bool CheckTransactionSignatureEncodingForKey(const ByteView &vchSig, const ByteView &vchPubKey, uint32_t flags,
+                                             ScriptError *serror) {
+    return CheckSigEncodingForKey(vchSig, vchPubKey, /*schnorrOnly=*/false, /*hasHashType=*/true, flags, serror);
+}
+
+bool CheckMultisigSignatureEncodingForKey(const ByteView &vchSig, const ByteView &vchPubKey, uint32_t flags,
+                                          ScriptError *serror) {
+    return CheckSigEncodingForKey(vchSig, vchPubKey, /*schnorrOnly=*/true, /*hasHashType=*/true, flags, serror);
+}
+
+bool CheckDataSignatureEncodingForKey(const ByteView &vchSig, const ByteView &vchPubKey, uint32_t flags,
+                                      ScriptError *serror) {
+    return CheckSigEncodingForKey(vchSig, vchPubKey, /*schnorrOnly=*/false, /*hasHashType=*/false, flags, serror);
+}
+
+bool CheckTransactionSignatureEncodingForAnyScheme(const ByteView &vchSig, uint32_t flags, ScriptError *serror) {
+    if (CheckTransactionSignatureEncoding(vchSig, flags, serror)) {
+        return true;
+    }
+    if ((flags & SCRIPT_ENABLE_SIG_SCHEMES) && !vchSig.empty()) {
+        const ByteView body = vchSig.first(vchSig.size() - 1);
+        if (const auto legs = sigschemes::SplitCompoundSig(body, sigschemes::Scheme::SECP256K1,
+                                                           sigschemes::Scheme::SLHDSA128S)) {
+            ScriptError hybErr = ScriptError::OK;
+            if (CheckComponentSigBody(legs->first, sigschemes::Scheme::SECP256K1, /*schnorrOnly=*/false, flags, &hybErr) &&
+                CheckComponentSigBody(legs->second, sigschemes::Scheme::SLHDSA128S, /*schnorrOnly=*/false, flags, &hybErr) &&
+                CheckSighashEncoding(vchSig, flags, &hybErr)) {
+                return true;
+            }
+            if (serror) {
+                *serror = hybErr;
+            }
+        }
+    }
+    return false;
 }

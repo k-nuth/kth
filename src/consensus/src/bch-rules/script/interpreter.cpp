@@ -16,6 +16,8 @@
 #include <script/script.h>
 #include <script/script_flags.h>
 #include <script/sigencoding.h>
+#include <script/sigschemes.h>
+#include <slhdsa.h>
 #include <tinyformat.h>
 #include <uint256.h>
 #include <util/bitmanip.h>
@@ -393,6 +395,17 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                                                            : ScriptError::INVALID_NUMBER_RANGE_64_BIT;
 
     bool const chipVmLimitsEnabled = (flags & SCRIPT_ENABLE_MAY2025) != 0;
+    auto checkPreVerifyLimits = [&](bool checkHashIters) {
+        if (flags & SCRIPT_ENABLE_SIG_SCHEMES) {
+            if (metrics.IsOverOpCostLimit(flags)) {
+                return set_error(serror, ScriptError::OP_COST);
+            }
+            if (checkHashIters && metrics.IsOverHashItersLimit()) {
+                return set_error(serror, ScriptError::TOO_MANY_HASH_ITERS);
+            }
+        }
+        return true;
+    };
     size_t const maxScriptElementSize = chipVmLimitsEnabled ? may2025::MAX_SCRIPT_ELEMENT_SIZE
                                                             : MAX_SCRIPT_ELEMENT_SIZE_LEGACY;
 
@@ -1431,8 +1444,7 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                             StackVec const &vchSig = stacktop(-2).vec();
                             StackVec const &vchPubKey = stacktop(-1).vec();
 
-                            if (!CheckTransactionSignatureEncoding(vchSig, flags,
-                                                                   serror) ||
+                            if (!CheckTransactionSignatureEncodingForKey(vchSig, vchPubKey, flags, serror) ||
                                 !CheckPubKeyEncoding(vchPubKey, flags, serror)) {
                                 // serror is set
                                 return false;
@@ -1440,6 +1452,14 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
 
                             bool fSuccess = false;
                             if (vchSig.size()) {
+                                // Tally sigchecks and enforce OP_COST before invoking
+                                // the cryptographic verifier (prevents script-synthesized
+                                // PQ signatures from forcing unbudgeted verification).
+                                metrics.TallySigChecks(sigschemes::SigCheckCount(vchPubKey, flags));
+                                if (!checkPreVerifyLimits(false)) {
+                                    return false;
+                                }
+
                                 // Subset of script starting at the most recent
                                 // codeseparator
                                 const ByteView scriptCode(pbegincodehash, pend);
@@ -1453,7 +1473,6 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                                     KTH_SIGCHECK_DEFER_SCOPE((flags & SCRIPT_VERIFY_NULLFAIL) != 0);
                                     fSuccess = checker.CheckSig(vchSig, vchPubKey, cleanedUp.scriptCode, flags, &bytesHashed);
                                 }
-                                metrics.TallySigChecks(1);
                                 if (bytesHashed) {
                                     metrics.TallyHashOp(bytesHashed, true);
                                 }
@@ -1487,8 +1506,7 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                             StackVec const &vchMessage = stacktop(-2).vec();
                             StackVec const &vchPubKey = stacktop(-1).vec();
 
-                            if (!CheckDataSignatureEncoding(vchSig, flags,
-                                                            serror) ||
+                            if (!CheckDataSignatureEncodingForKey(vchSig, vchPubKey, flags, serror) ||
                                 !CheckPubKeyEncoding(vchPubKey, flags, serror)) {
                                 // serror is set
                                 return false;
@@ -1496,6 +1514,14 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
 
                             bool fSuccess = false;
                             if (vchSig.size()) {
+                                // Tally sigchecks + hash op and enforce OP_COST and
+                                // HASH_ITERS before hashing or invoking the cryptographic verifier.
+                                metrics.TallySigChecks(sigschemes::SigCheckCount(vchPubKey, flags));
+                                metrics.TallyHashOp(vchMessage.size(), false);
+                                if (!checkPreVerifyLimits(true)) {
+                                    return false;
+                                }
+
                                 uint256 sigHash{uint256::Uninitialized};
                                 CSHA256()
                                     .Write(vchMessage.data(), vchMessage.size())
@@ -1503,10 +1529,8 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                                 {
                                     // A failed check is final under NULLFAIL: it may be deferred.
                                     KTH_SIGCHECK_DEFER_SCOPE((flags & SCRIPT_VERIFY_NULLFAIL) != 0);
-                                    fSuccess = checker.VerifySignature(vchSig, CPubKey(vchPubKey), sigHash);
+                                    fSuccess = checker.VerifySigForKey(vchSig, vchPubKey, sigHash, flags);
                                 }
-                                metrics.TallySigChecks(1);
-                                metrics.TallyHashOp(vchMessage.size(), false);
 
                                 if (!fSuccess && (flags & SCRIPT_VERIFY_NULLFAIL)) {
                                     return set_error(serror, ScriptError::SIG_NULLFAIL);
@@ -1628,11 +1652,31 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                                     StackVec const &vchPubKey = stacktop(-idxBottomKey + iKey).vec();
 
                                     // Note that only pubkeys associated with a
-                                    // signature are checked for validity.
-                                    if ( ! CheckTransactionSchnorrSignatureEncoding(vchSig, flags, serror) ||
-                                         ! CheckPubKeyEncoding(vchPubKey, flags, serror)) {
+                                    // signature are checked for validity. The
+                                    // bitfield mode is Schnorr-only for secp,
+                                    // and (post-Upgrade13) accepts registry
+                                    // schemes and compound keys.
+                                    if (!CheckMultisigSignatureEncodingForKey(vchSig, vchPubKey, flags, serror) ||
+                                        !CheckPubKeyEncoding(vchPubKey, flags, serror)) {
                                         // serror is set
                                         return false;
+                                    }
+
+                                    // Post-Upgrade13: an empty signature in bitfield multisig
+                                    // is always SIG_NULLFAIL without invoking any verifier or
+                                    // tallying sigchecks/OP_COST.
+                                    if ((flags & SCRIPT_ENABLE_SIG_SCHEMES) && vchSig.empty()) {
+                                        return set_error(serror, ScriptError::SIG_NULLFAIL);
+                                    }
+
+                                    // Post-Upgrade13: tally sigchecks and enforce OP_COST before
+                                    // invoking the cryptographic verifier on each iteration.
+                                    const unsigned sigChecks = sigschemes::SigCheckCount(vchPubKey, flags);
+                                    if (flags & SCRIPT_ENABLE_SIG_SCHEMES) {
+                                        metrics.TallySigChecks(sigChecks);
+                                        if (!checkPreVerifyLimits(false)) {
+                                            return false;
+                                        }
                                     }
 
                                     // Check signature (Schnorr multisig: every check must
@@ -1651,12 +1695,17 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                                         return set_error(serror, ScriptError::SIG_NULLFAIL);
                                     }
 
-                                    // this is guaranteed to execute exactly
-                                    // nSigsCount times (if not script error)
-                                    metrics.TallySigChecks(1);
-                                    // Account for hash ops
+                                    if (!(flags & SCRIPT_ENABLE_SIG_SCHEMES)) {
+                                        // Pre-Upgrade13 exact metrics ordering: guaranteed to execute
+                                        // nSigsCount times if no script error.
+                                        metrics.TallySigChecks(sigChecks);
+                                    }
+                                    // Account for hash ops and re-check limits between iterations
                                     if (bytesHashed > 0u) {
                                         metrics.TallyHashOp(bytesHashed, true);
+                                        if (!checkPreVerifyLimits(true)) {
+                                            return false;
+                                        }
                                     }
                                 }
 
@@ -1687,15 +1736,18 @@ bool EvalScriptImpl(StackT &stack, const CScript &initialScript, uint32_t flags,
                                     // Note how this makes the exact order of pubkey/signature evaluation
                                     // distinguishable by CHECKMULTISIG NOT if the STRICTENC flag is set. See the
                                     // script_(in)valid tests for details.
-                                    if (!CheckTransactionECDSASignatureEncoding(vchSig, flags, serror) ||
-                                        !CheckPubKeyEncoding(vchPubKey, flags, serror)) {
+                                    // Legacy null-dummy OP_CHECKMULTISIG MUST remain bit-for-bit
+                                    // secp256k1 ECDSA-only: mask out SCRIPT_ENABLE_SIG_SCHEMES.
+                                    const uint32_t legacyFlags = flags & ~SCRIPT_ENABLE_SIG_SCHEMES;
+                                    if (!CheckTransactionECDSASignatureEncoding(vchSig, legacyFlags, serror) ||
+                                        !CheckPubKeyEncoding(vchPubKey, legacyFlags, serror)) {
                                         // serror is set
                                         return false;
                                     }
 
                                     // Check signature
                                     size_t bytesHashed{};
-                                    bool fOk = checker.CheckSig(vchSig, vchPubKey, cleanedUp.scriptCode, flags, &bytesHashed);
+                                    bool fOk = checker.CheckSig(vchSig, vchPubKey, cleanedUp.scriptCode, legacyFlags, &bytesHashed);
                                     // Account for hash ops (may be 0 on nullsig, in which case we hashed nothing)
                                     if (bytesHashed > 0u) {
                                         metrics.TallyHashOp(bytesHashed, true);
@@ -2592,28 +2644,54 @@ bool BaseSignatureChecker::VerifySignature(const ByteView &vchSig,
     }
 }
 
+bool BaseSignatureChecker::VerifySchemeSignature(const ByteView &vchSig,
+                                                 const ByteView &vchPubKey,
+                                                 const uint256 &sighash) const {
+    const auto info = sigschemes::ParsePubKey(vchPubKey);
+    if (!info) {
+        return false;
+    }
+    switch (info->scheme) {
+        case sigschemes::Scheme::SECP256K1:
+            return VerifySignature(vchSig, CPubKey(vchPubKey.begin(), vchPubKey.end()), sighash);
+        case sigschemes::Scheme::SLHDSA128S:
+            // Strip the registry type byte to recover the native key.
+            return slhdsa128s::Verify(vchPubKey.subspan(1), vchSig, sighash);
+    }
+    return false;
+}
+
+bool BaseSignatureChecker::VerifySigForKey(const ByteView &sigBody,
+                                           const ByteView &vchPubKey,
+                                           const uint256 &sighash,
+                                           uint32_t flags) const {
+    if (flags & SCRIPT_ENABLE_SIG_SCHEMES) {
+        if (const auto cmp = sigschemes::ParseCompound(vchPubKey)) {
+            const auto legs = sigschemes::SplitCompoundSig(sigBody, cmp->infoA.scheme, cmp->infoB.scheme);
+            return legs
+                && VerifySchemeSignature(legs->first, cmp->first, sighash)
+                && VerifySchemeSignature(legs->second, cmp->second, sighash);
+        }
+    }
+    return VerifySignature(sigBody, CPubKey(vchPubKey.begin(), vchPubKey.end()), sighash);
+}
+
 ContextOptSignatureChecker::~ContextOptSignatureChecker() {}
 
 bool TransactionSignatureChecker::CheckSig(const ByteView &vchSigIn, const std::vector<uint8_t> &vchPubKey,
                                            const ByteView &scriptCode, uint32_t flags, size_t *pnBytesHashed) const {
     if (pnBytesHashed) *pnBytesHashed = 0u;
-    CPubKey const pubkey(vchPubKey);
-    if (!pubkey.IsValid()) {
+    const ByteView pubKeyView(vchPubKey);
+    if (vchSigIn.empty() ||
+        (!CPubKey::ValidSize(vchPubKey) &&
+         !((flags & SCRIPT_ENABLE_SIG_SCHEMES) && sigschemes::IsValidPubKey(pubKeyView)))) {
         return false;
     }
-
-    // Hash type is one byte tacked on to the end of the signature
-    ByteView vchSig(vchSigIn);
-    if (vchSig.empty()) {
-        return false;
-    }
-    SigHashType const sigHashType = GetHashType(vchSig);
-    vchSig = vchSig.first(vchSig.size() - 1u); // pop_back()
-
+    const SigHashType sigHashType = GetHashType(vchSigIn);
+    const ByteView sigBody = vchSigIn.first(vchSigIn.size() - 1u); // strip outer hashtype
     const auto & [sighash, bytesHashed] = SignatureHash(scriptCode, context, sigHashType, this->txdata, flags);
     if (pnBytesHashed) *pnBytesHashed = bytesHashed;
-
-    return VerifySignature(vchSig, pubkey, sighash);
+    return VerifySigForKey(sigBody, pubKeyView, sighash, flags);
 }
 
 bool TransactionSignatureChecker::CheckLockTime(const CScriptNum &nLockTime) const {

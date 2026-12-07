@@ -551,7 +551,8 @@ TEST_CASE("local admission: interrupted rejection recovery persists replacement 
         database::data_base db(config.database);
         REQUIRE(db.open());
         REQUIRE_FALSE(db.push_headers_batch({invalid.header(), child.header()}, 2));
-        REQUIRE(database::succeed(db.internal_db().record_rejected_block(invalid.hash())));
+        REQUIRE(database::succeed(db.internal_db().record_rejected_block(invalid.hash(),
+            config.chain.consensus_rules_digest(config.net))));
     }
     {
         running_node run(tag, true);
