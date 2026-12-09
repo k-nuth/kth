@@ -738,6 +738,65 @@ TEST_CASE("create_token_mint accepts commitments above 40 bytes under Leibniz sc
     REQUIRE(result.has_value());
 }
 
+namespace {
+
+uint64_t paid_fee(token_mint_result const& result, uint64_t inputs) {
+    uint64_t outputs = 0;
+    for (auto const& out : result.transaction.outputs()) {
+        outputs += out.value();
+    }
+    REQUIRE(inputs > outputs);
+    return inputs - outputs;
+}
+
+token_mint_result mint_nfts(size_t n) {
+    token_mint_params params{};
+    params.minting_utxo = make_nft_utxo(
+        parent_tx_a, 0, category_a, capability_t::minting, data_chunk{0x00}, 10000);
+    params.minting_destination = make_addr(0x11);
+    params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 2'000'000));
+    for (size_t i = 0; i < n; ++i) {
+        params.nfts.push_back({make_addr(0x22), data_chunk{0x01}, capability_t::none, 800});
+    }
+    auto result = create_token_mint(params);
+    REQUIRE(result.has_value());
+    return std::move(*result);
+}
+
+} // namespace
+
+TEST_CASE("create_token_mint counts a 3-byte output count from 253 outputs", "[cashtoken_minting]") {
+    REQUIRE(count_varint_extra(252) == 0);
+    REQUIRE(count_varint_extra(253) == 2);
+    REQUIRE(count_varint_extra(65535) == 2);
+    REQUIRE(count_varint_extra(65536) == 4);
+
+    // Preserved output + N minted NFTs + change. 250 NFTs is 252 outputs,
+    // 251 NFTs is 253, where the compact size grows by two bytes.
+    auto const at_251 = mint_nfts(249);
+    auto const at_252 = mint_nfts(250);
+    auto const at_253 = mint_nfts(251);
+    REQUIRE(at_251.transaction.outputs().size() == 251);
+    REQUIRE(at_252.transaction.outputs().size() == 252);
+    REQUIRE(at_253.transaction.outputs().size() == 253);
+
+    constexpr uint64_t inputs = 10000 + 2'000'000;
+    auto const fee_251 = paid_fee(at_251, inputs);
+    auto const fee_252 = paid_fee(at_252, inputs);
+    auto const fee_253 = paid_fee(at_253, inputs);
+
+    size_t nft_bytes = 0;
+    for (auto const& out : at_252.transaction.outputs()) {
+        if (out.value() == 800 && out.token_data().has_value()) {
+            nft_bytes = out.serialized_size(true);
+            break;
+        }
+    }
+    REQUIRE(nft_bytes > approx_output_size);
+    REQUIRE(fee_252 - fee_251 == nft_bytes);
+    REQUIRE(fee_253 - fee_252 == nft_bytes + 2);
+}
+
 TEST_CASE("create_token_mint rejects a minting UTXO below the token dust limit", "[cashtoken_minting]") {
     token_mint_params params{};
     // Carrier BCH below token_dust_limit (800) would produce an

@@ -39,10 +39,20 @@ inline constexpr hash_digest bch_id = null_hash;
 //                    + 107 (P2PKH unlock: 1 + 72 sig + 1 + 33 pubkey) + 4 (sequence) = 148.
 // approx_output_size: 8 (value) + 1 (script len varint) + 25 (P2PKH lock script) = 34.
 // base_tx_size: 4 (version) + 1 (input count varint) + 1 (output count varint) + 4 (locktime) = 10.
+// That one byte per count is the whole compact size only below 253.
+// count_varint_extra is the rest: 2 bytes from 253 through 65535, 4 bytes
+// through 2^32-1, and 8 bytes above that.
 inline constexpr uint64_t sats_per_byte = 1;
 inline constexpr uint64_t approx_input_size = 148;
 inline constexpr uint64_t approx_output_size = 34;
 inline constexpr uint64_t base_tx_size = 10;
+
+inline constexpr uint64_t count_varint_extra(uint64_t count) {
+    if (count < 253) return 0;
+    if (count <= 0xffff) return 2;
+    if (count <= 0xffffffffu) return 4;
+    return 8;
+}
 
 // Minimum BCH for token-carrying outputs.
 // This is NOT a consensus rule. The protocol dust threshold depends on the

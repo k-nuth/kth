@@ -313,10 +313,12 @@ create_token_genesis(token_genesis_params const& params) {
         chain::token_data_opt{token_data}
     );
     uint64_t const estimated_size_with_change = base_tx_size
+        + count_varint_extra(n_inputs)
         + n_inputs * approx_input_size
         + token_output_size
         + approx_output_size;
     uint64_t const estimated_size_no_change = base_tx_size
+        + count_varint_extra(n_inputs)
         + n_inputs * approx_input_size
         + token_output_size;
 
@@ -516,13 +518,23 @@ create_token_mint(token_mint_params const& params) {
         );
     }
 
+    // 1 preserved minting output + N minted NFTs, and one more when change is paid.
+    // The output count reaches 253 at 251 minted NFTs with change, where the
+    // one-byte count inside base_tx_size is two bytes short.
+    size_t const n_in = all_inputs.size();
+    size_t const n_out_with_change = 1 + n_mint + 1;
+    size_t const n_out_no_change = 1 + n_mint;
     uint64_t const estimated_size_with_change = base_tx_size
-        + all_inputs.size() * approx_input_size
+        + count_varint_extra(n_in)
+        + count_varint_extra(n_out_with_change)
+        + n_in * approx_input_size
         + preserved_output_size
         + minted_outputs_size
         + approx_output_size;                  // plain BCH change
     uint64_t const estimated_size_no_change = base_tx_size
-        + all_inputs.size() * approx_input_size
+        + count_varint_extra(n_in)
+        + count_varint_extra(n_out_no_change)
+        + n_in * approx_input_size
         + preserved_output_size
         + minted_outputs_size;
 
@@ -812,12 +824,16 @@ create_token_transfer(token_transfer_params const& params) {
         );
     }
 
+    size_t const n_out_no_change = 1 + (emit_ft_change ? 1 : 0) + carried_nfts.size();
     uint64_t const size_no_change = base_tx_size
+        + count_varint_extra(n_inputs)
+        + count_varint_extra(n_out_no_change)
         + n_inputs * approx_input_size
         + dest_output_size
         + ft_change_output_size
         + carried_nft_output_size;
-    uint64_t const size_with_change = size_no_change + approx_output_size;
+    uint64_t const size_with_change = size_no_change + approx_output_size
+        + count_varint_extra(n_out_no_change + 1) - count_varint_extra(n_out_no_change);
 
     uint64_t const fee_no_change = size_no_change * sats_per_byte;
     uint64_t const fee_with_change = size_with_change * sats_per_byte;
@@ -1087,11 +1103,16 @@ create_token_burn(token_burn_params const& params) {
     // `out0_size` was snapshot above before moving `remaining_payload`
     // into the transaction; use it here so a partial burn of a
     // post-Leibniz commitment doesn't under-pay the fee.
+    size_t const n_out_no_change = 1 + (emit_op_return ? 1 : 0);
     uint64_t const size_no_change = base_tx_size
+        + count_varint_extra(n_inputs)
+        + count_varint_extra(n_out_no_change)
         + n_inputs * approx_input_size
         + out0_size
         + op_return_output_size;
-    uint64_t const size_with_change = size_no_change + approx_output_size;
+    // The change output can itself push the count across 253.
+    uint64_t const size_with_change = size_no_change + approx_output_size
+        + count_varint_extra(n_out_no_change + 1) - count_varint_extra(n_out_no_change);
 
     uint64_t const fee_no_change = size_no_change * sats_per_byte;
     uint64_t const fee_with_change = size_with_change * sats_per_byte;

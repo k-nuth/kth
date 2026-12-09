@@ -107,7 +107,8 @@ void track_collateral(utxo const& u, hash_digest const& target_category,
 // -- Fee estimation --
 
 uint64_t estimate_fee(size_t num_inputs, size_t outputs_size) {
-    auto const size = base_tx_size + (num_inputs * approx_input_size) + outputs_size;
+    auto const size = base_tx_size + count_varint_extra(num_inputs)
+        + (num_inputs * approx_input_size) + outputs_size;
     return size * sats_per_byte;
 }
 
@@ -221,6 +222,7 @@ tx_template_result build_template(std::vector<utxo> const& available_utxos,
                                   payment_address const& change_address) {
     auto const cost = cost_of(outputs);
     size_t const size_with_change = base_tx_size
+        + count_varint_extra(sel.selected_indices.size())
         + (sel.selected_indices.size() * approx_input_size)
         + cost.size + approx_output_size;
     uint64_t const fee_with_change = size_with_change * sats_per_byte;
@@ -277,7 +279,7 @@ select_utxos(
 
             auto const fee = estimate_fee(result.selected_indices.size(), outputs_size);
             if (result.total_selected_bch >= amount + fee) {
-                result.estimated_size = base_tx_size + (result.selected_indices.size() * approx_input_size) + outputs_size;
+                result.estimated_size = base_tx_size + count_varint_extra(result.selected_indices.size()) + (result.selected_indices.size() * approx_input_size) + outputs_size;
                 return result;
             }
 
@@ -297,7 +299,7 @@ select_utxos(
         // Final check after loop
         auto const fee = estimate_fee(result.selected_indices.size(), outputs_size);
         if (result.total_selected_bch >= amount + fee) {
-            result.estimated_size = base_tx_size + (result.selected_indices.size() * approx_input_size) + outputs_size;
+            result.estimated_size = base_tx_size + count_varint_extra(result.selected_indices.size()) + (result.selected_indices.size() * approx_input_size) + outputs_size;
             return result;
         }
         return std::unexpected(error::insufficient_amount);
@@ -341,7 +343,7 @@ select_utxos_send_all(
         }
 
         // The effective amount is total - fee (caller uses total_selected_bch - fee).
-        result.estimated_size = base_tx_size + (result.selected_indices.size() * approx_input_size) + outputs_size;
+        result.estimated_size = base_tx_size + count_varint_extra(result.selected_indices.size()) + (result.selected_indices.size() * approx_input_size) + outputs_size;
         return result;
     }
 
@@ -387,7 +389,7 @@ select_utxos_send_all(
         return std::unexpected(error::insufficient_amount);
     }
 
-    result.estimated_size = base_tx_size + (result.selected_indices.size() * approx_input_size) + outputs_size;
+    result.estimated_size = base_tx_size + count_varint_extra(result.selected_indices.size()) + (result.selected_indices.size() * approx_input_size) + outputs_size;
     return result;
 }
 
@@ -447,7 +449,7 @@ select_utxos_both(
             auto const& u = available_utxos[i];
 
             auto const bch_inputs_size = num_bch_inputs * approx_input_size;
-            auto const estimated_size = base_tx_size + token_inputs_size + bch_inputs_size + outputs_size;
+            auto const estimated_size = base_tx_size + count_varint_extra(result.selected_indices.size()) + token_inputs_size + bch_inputs_size + outputs_size;
             auto const estimated_fee = estimated_size * sats_per_byte;
             // Reserve token_dust_limit for the token output (dust BCH that must accompany it).
             auto const total_bch_needed = bch_amount + estimated_fee + token_dust_limit;
@@ -464,7 +466,7 @@ select_utxos_both(
 
         // Final fee check
         auto const bch_inputs_size = num_bch_inputs * approx_input_size;
-        auto const estimated_size = base_tx_size + token_inputs_size + bch_inputs_size + outputs_size;
+        auto const estimated_size = base_tx_size + count_varint_extra(result.selected_indices.size()) + token_inputs_size + bch_inputs_size + outputs_size;
         auto const estimated_fee = estimated_size * sats_per_byte;
         auto const total_bch_needed = bch_amount + estimated_fee + token_dust_limit;
 
@@ -519,6 +521,7 @@ select_utxos_both(
         auto const& u = available_utxos[i];
 
         auto const estimated_size = base_tx_size
+            + count_varint_extra(result.selected_indices.size())
             + (result.selected_indices.size() * approx_input_size)
             + outputs_size;
         auto const estimated_fee = estimated_size * sats_per_byte;
@@ -554,6 +557,7 @@ select_utxos_both(
 
     // Final check
     auto const estimated_size = base_tx_size
+        + count_varint_extra(result.selected_indices.size())
         + (result.selected_indices.size() * approx_input_size)
         + outputs_size;
     auto const estimated_fee = estimated_size * sats_per_byte;
@@ -640,6 +644,7 @@ create_token_split_tx_template(
     // Estimate transaction size and fee.
     // First estimate without BCH change output, then add it if there's excess.
     size_t const base_estimated_size = base_tx_size
+        + count_varint_extra(inputs.size())
         + (inputs.size() * split_approx_input_size)
         + (token_amounts.size() * split_approx_output_size_token);
 
@@ -970,6 +975,7 @@ create_token_tx_template(
 
         auto const cost = cost_of(outputs);
         size_t const size_without_change = base_tx_size
+            + count_varint_extra(sel.selected_indices.size())
             + (sel.selected_indices.size() * approx_input_size) + cost.size;
         if (sel.total_selected_bch >= cost.amount + (size_without_change * sats_per_byte)) {
             return build_template(available_utxos, sel, std::move(outputs), change_address);
@@ -1040,6 +1046,7 @@ create_nft_tx_template(
     // change when the selected inputs leave enough.
     auto const needed_bch = [&]() {
         size_t const tx_size = base_tx_size
+            + count_varint_extra(sel.selected_indices.size())
             + (sel.selected_indices.size() * approx_input_size)
             + cost.size;
         return cost.amount + (tx_size * sats_per_byte);
