@@ -252,9 +252,8 @@ up to a tree of 300,001 hashes.
 signatures (NIST FIPS 205) on the device, a batch at a time: the signatures of
 the second scheme of a compound key, in builds with the signatures of two
 schemes (`KTH_WITH_HYBRID_SIGNATURES`, the Conan option `hybrid_signatures`)
-and the CUDA runtime. It verifies `slh_verify` of a message of 32 bytes with an
-empty context, which is how a script signs. There is no Metal runtime for it
-yet.
+and the CUDA or the Metal runtime. It verifies `slh_verify` of a message of 32
+bytes with an empty context, which is how a script signs.
 
 A verification is about 2,200 compressions of SHA-256 and nothing else, with
 no step that depends on another signature, so it is one thread per signature
@@ -272,30 +271,34 @@ Two things shape the kernel:
   the difference of their totals.
 
 A signature is 7,856 bytes to carry, and at this rate that is what limits a
-batch: the host lays out the records in pinned memory with writes that go past
-the cache, several host threads at a time, in parts of 16,384 signatures of
-which four are in flight.
+batch: with CUDA the host lays out the records in pinned memory with writes
+that go past the cache, several host threads at a time, in parts of 16,384
+signatures of which four are in flight. With Metal the records are written in
+the memory the device shares, in parts of 4,096, one being laid out while the
+device verifies the one before.
 
 Results, end to end (layout on the host, upload, kernel, download), 512
 distinct signatures of as many keys, one in eight damaged,
 `kth_infrastructure_bench_slhdsa_gpu`:
 
-| batch | RTX 5070 Ti (CUDA 13.2, sm_120) |
-|---:|---:|
-| 64 | 16,600 /s |
-| 256 | 52,300 /s |
-| 1,024 | 199,000 /s |
-| 4,096 | 633,000 /s |
-| 16,384 | 1,270,000 /s |
-| 65,536 | 2,000,000 /s |
-| 262,144 | 2,990,000 /s |
-| 1,048,576 | 3,340,000 /s |
+| batch | RTX 5070 Ti (CUDA 13.2, sm_120) | Apple M6 (Metal) |
+|---:|---:|---:|
+| 64 | 16,600 /s | 7,330 /s |
+| 256 | 52,300 /s | 28,300 /s |
+| 1,024 | 199,000 /s | 112,000 /s |
+| 4,096 | 633,000 /s | 326,000 /s |
+| 16,384 | 1,270,000 /s | 343,000 /s |
+| 65,536 | 2,000,000 /s | 356,000 /s |
+| 262,144 | 2,990,000 /s | |
+| 1,048,576 | 3,340,000 /s | |
 
 For scale: one Zen 5 core with the SHA extensions verifies 11,150 a second
 (`kth::slhdsa128s::verify`). A batch has a latency floor of about 4 ms, the
 time one thread of the device takes for its compressions, so a batch of 64 is
 where the device overtakes one core. The card drew 218 W at the last row:
-65 uJ a signature.
+65 uJ a signature. One core of the M6 verifies 18,000 a second and a batch on
+its GPU has a floor of about 9 ms, so there the device overtakes one core
+between 64 and 256 signatures.
 
 The signatures have to be distinct to measure this: copies of one signature
 walk the same chains, keep every warp together and verify about a quarter
@@ -306,7 +309,8 @@ In the node these signatures are deferred like the others
 check is final, `kth::slhdsa128s::verify` records it with
 `deferred::record_slhdsa128s` and answers that it holds, and `deferred::end()`
 sends what a worker collected to the device when it is at least
-`gpu_slhdsa128s::min_batch()` signatures (64 by default; the environment
+`gpu_slhdsa128s::min_batch()` signatures (64 by default with CUDA and 256 with
+Metal; the environment
 variable `KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH` sets it, `off` for never).
 A smaller collection, and any collection the device fails on, is verified by
 the function the caller recorded it with, which is the verifier of the CPU:

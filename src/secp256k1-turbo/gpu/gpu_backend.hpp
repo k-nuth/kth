@@ -98,6 +98,10 @@ bool metal_verify(std::size_t n, bool schnorr, fill_fn const& fill, std::uint8_t
 bool metal_field_test(gpu_field_test_in const* in, std::size_t n, gpu_field_test_out* out);
 bool metal_sha256d64(std::uint8_t const* in, std::size_t n, std::uint8_t* out);
 bool metal_merkle_root(std::uint8_t const* hashes, std::size_t n, std::uint8_t* root, bool* mutated);
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+// Verdicts (0 or 1) of n SLH-DSA-SHA2-128s signatures to out[0] .. out[n - 1].
+bool metal_slhdsa128s_verify(size_t n, slhdsa128s_fill_fn const& fill, uint8_t* out);
+#endif
 #endif
 
 } // namespace gpu
