@@ -5,6 +5,7 @@
 #include <test_helpers.hpp>
 
 #include <limits>
+#include <optional>
 #include <string>
 
 #include <kth/domain/wallet/cashtoken_minting.hpp>
@@ -731,7 +732,7 @@ TEST_CASE("create_token_mint accepts commitments above 40 bytes under Leibniz sc
         make_addr(0x22),
         data_chunk(80, 0xAA),           // 40 < 80 ≤ 128
         capability_t::none,
-        800
+        891                             // the dust of this 149-byte output
     });
 
     auto result = create_token_mint(params);
@@ -772,4 +773,307 @@ TEST_CASE("create_token_burn accepts a message at the OP_RETURN standardness bou
 
     auto result = create_token_burn(params);
     REQUIRE(result.has_value());
+}
+
+// ===========================================================================
+// Token outputs carry the dust of their own size
+// ===========================================================================
+//
+// BCHN refuses to relay an output below 3 * (serialized size + 148) satoshis
+// (policy.cpp, GetDustThreshold, at its default dust relay fee). For a P2PKH
+// output with an NFT whose commitment is L bytes, 1 to 128, that is
+// 651 + 3 * L: 798 at 49 bytes, 801 at 50 and 1035 at 128. The figures below
+// were read off a BCHN 29.2.1 node with testmempoolaccept, not computed with
+// the library.
+
+namespace {
+
+uint64_t relay_dust(output const& out) {
+    return uint64_t(3) * (out.serialized_size(true) + 148);
+}
+
+// The error of a call that must have been refused.
+std::error_code refusal(auto const& result) {
+    REQUIRE_FALSE(result.has_value());
+    return result.error();
+}
+
+bool clears_relay_dust(transaction const& tx) {
+    for (auto const& out : tx.outputs()) {
+        if (out.value() < relay_dust(out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // anonymous namespace
+
+TEST_CASE("create_token_genesis refuses a token output below the dust of its size", "[cashtoken_minting]") {
+    auto const genesis = [](size_t commitment, uint64_t satoshis, std::optional<uint64_t> ft = std::nullopt) {
+        token_genesis_params params{.destination = make_addr(0x22)};
+        params.genesis_utxo = make_bch_utxo(parent_tx_a, 0, 100000);
+        params.ft_amount = ft;
+        params.nft = nft_spec{capability_t::none, data_chunk(commitment, 0xAB)};
+        params.satoshis = satoshis;
+        params.script_flags = script_flags::bch_loops;
+        return create_token_genesis(params);
+    };
+
+    // Up to 49 bytes token_dust_limit is the larger of the two.
+    REQUIRE(genesis(49, 800).has_value());
+    REQUIRE(refusal(genesis(49, 799)) == kth::error::insufficient_amount);
+
+    // From 50 bytes the size decides.
+    REQUIRE(refusal(genesis(50, 800)) == kth::error::insufficient_amount);
+    REQUIRE(genesis(50, 801).has_value());
+
+    auto const at_limit = genesis(128, 1035);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[0].value() == 1035);
+    REQUIRE(relay_dust(at_limit->transaction.outputs()[0]) == 1035);
+    REQUIRE(refusal(genesis(128, 1034)) == kth::error::insufficient_amount);
+
+    // A fungible amount in the same output adds its own bytes: nine for the
+    // largest amount, 206 bytes in all.
+    uint64_t const largest = uint64_t(std::numeric_limits<int64_t>::max());
+    auto const both = genesis(128, 1062, largest);
+    REQUIRE(both.has_value());
+    REQUIRE(relay_dust(both->transaction.outputs()[0]) == 1062);
+    REQUIRE(refusal(genesis(128, 1061, largest)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_mint refuses a minted nft below the dust of its size", "[cashtoken_minting]") {
+    auto const mint = [](uint64_t satoshis) {
+        token_mint_params params{};
+        params.minting_utxo = make_nft_utxo(
+            parent_tx_a, 0, category_a, capability_t::minting, data_chunk{0x00}, 1000);
+        params.minting_destination = make_addr(0x11);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.script_flags = script_flags::bch_loops;
+        params.nfts.push_back({make_addr(0x22), data_chunk(128, 0xAB), capability_t::none, satoshis});
+        return create_token_mint(params);
+    };
+
+    auto const at_limit = mint(1035);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[1].value() == 1035);
+    REQUIRE(relay_dust(at_limit->transaction.outputs()[1]) == 1035);
+    REQUIRE(clears_relay_dust(at_limit->transaction));
+
+    REQUIRE(refusal(mint(1034)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_mint refuses a longer minting commitment its utxo cannot carry", "[cashtoken_minting]") {
+    // Output 0 keeps the BCH of the minting UTXO, whatever the commitment.
+    auto const mint = [](uint64_t carrier) {
+        token_mint_params params{};
+        params.minting_utxo = make_nft_utxo(
+            parent_tx_a, 0, category_a, capability_t::minting, data_chunk{0x00}, carrier);
+        params.new_minting_commitment = data_chunk(128, 0xCD);
+        params.minting_destination = make_addr(0x11);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.script_flags = script_flags::bch_loops;
+        params.nfts.push_back({make_addr(0x22), data_chunk{0x01}, capability_t::none, 800});
+        return create_token_mint(params);
+    };
+
+    auto const at_limit = mint(1035);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[0].value() == 1035);
+    REQUIRE(relay_dust(at_limit->transaction.outputs()[0]) == 1035);
+    REQUIRE(clears_relay_dust(at_limit->transaction));
+
+    REQUIRE(refusal(mint(1034)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_mint counts the fungible amount of the minting utxo in its dust", "[cashtoken_minting]") {
+    // A 128-byte commitment beside 100 fungible units: 198 bytes.
+    auto const mint = [](uint64_t carrier) {
+        token_mint_params params{};
+        params.minting_utxo = make_both_utxo(
+            parent_tx_a, 0, category_a, 100, capability_t::minting, data_chunk{0x00}, carrier);
+        params.new_minting_commitment = data_chunk(128, 0xCD);
+        params.minting_destination = make_addr(0x11);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.script_flags = script_flags::bch_loops;
+        params.nfts.push_back({make_addr(0x22), data_chunk{0x01}, capability_t::none, 800});
+        return create_token_mint(params);
+    };
+
+    auto const at_limit = mint(1038);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[0].value() == 1038);
+    REQUIRE(relay_dust(at_limit->transaction.outputs()[0]) == 1038);
+
+    REQUIRE(refusal(mint(1037)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_mint reports a corrupted fungible amount before the dust of the minting utxo", "[cashtoken_minting]") {
+    // A stored amount above INT64_MAX, on a minting UTXO of 500 satoshis.
+    token_mint_params params{};
+    params.minting_utxo = make_both_utxo(
+        parent_tx_a, 0, category_a, uint64_t(std::numeric_limits<int64_t>::max()) + 1,
+        capability_t::minting, data_chunk{0x00}, 500);
+    params.minting_destination = make_addr(0x11);
+    params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+    params.nfts.push_back({make_addr(0x22), data_chunk{0x01}, capability_t::none, 800});
+
+    REQUIRE(refusal(create_token_mint(params)) == kth::error::token_amount_overflow);
+}
+
+TEST_CASE("create_token_transfer refuses a destination nft below the dust of its size", "[cashtoken_minting]") {
+    data_chunk const commitment(128, 0xAB);
+    auto const transfer = [&](uint64_t satoshis) {
+        token_transfer_params params{.destination = make_addr(0x22)};
+        params.token_utxos.push_back(make_nft_utxo(
+            parent_tx_a, 0, category_a, capability_t::none, commitment, 1035));
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.nft = nft_spec{capability_t::none, commitment};
+        params.satoshis = satoshis;
+        return create_token_transfer(params);
+    };
+
+    auto const at_limit = transfer(1035);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[0].value() == 1035);
+    REQUIRE(relay_dust(at_limit->transaction.outputs()[0]) == 1035);
+
+    REQUIRE(refusal(transfer(1034)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_transfer returns each carried nft with the dust of its size", "[cashtoken_minting]") {
+    // Three NFTs of the category go in, with 7 fungible units on the second.
+    // The first is sent; the others and the units come back as token change.
+    data_chunk const sent(3, 0x01);
+    data_chunk const carried_128(128, 0x02);
+    data_chunk const carried_64(64, 0x03);
+
+    // Outputs: destination 800 (72 bytes), fungible change 800 (69 bytes),
+    // carried NFTs 1035 (197 bytes) and 843 (133 bytes). Fee without BCH
+    // change: 10 + 4 * 148 + 72 + 69 + 197 + 133 = 1073.
+    // Inputs: 1000 + 1035 + 843 + the fee UTXO.
+    uint64_t const exact_fee_utxo = 800 + 800 + 1035 + 843 + 1073 - 1000 - 1035 - 843;
+
+    auto const transfer = [&](uint64_t fee_utxo) {
+        token_transfer_params params{.destination = make_addr(0x22)};
+        params.token_utxos.push_back(make_nft_utxo(
+            parent_tx_a, 0, category_a, capability_t::none, sent, 1000));
+        params.token_utxos.push_back(make_both_utxo(
+            parent_tx_a, 1, category_a, 7, capability_t::none, carried_128, 1035));
+        params.token_utxos.push_back(make_nft_utxo(
+            parent_tx_a, 2, category_a, capability_t::none, carried_64, 843));
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, fee_utxo));
+        params.nft = nft_spec{capability_t::none, sent};
+        params.token_change_address = make_addr(0x33);
+        params.satoshis = 800;
+        return create_token_transfer(params);
+    };
+
+    auto const exact = transfer(exact_fee_utxo);
+    REQUIRE(exact.has_value());
+    auto const& outs = exact->transaction.outputs();
+    REQUIRE(outs.size() == 4);
+    REQUIRE(outs[0].value() == 800);
+    REQUIRE(outs[1].value() == 800);                    // fungible change
+    REQUIRE(get_amount(outs[1].token_data().value()) == 7);
+    REQUIRE(outs[2].value() == 1035);
+    REQUIRE(get_nft(outs[2].token_data().value()).commitment == carried_128);
+    REQUIRE(relay_dust(outs[2]) == 1035);
+    REQUIRE(outs[3].value() == 843);
+    REQUIRE(get_nft(outs[3].token_data().value()).commitment == carried_64);
+    REQUIRE(relay_dust(outs[3]) == 843);
+    REQUIRE(clears_relay_dust(exact->transaction));
+
+    // One satoshi less does not pay for the outputs and their fee.
+    REQUIRE(refusal(transfer(exact_fee_utxo - 1)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_burn refuses a remaining nft below the dust of its size", "[cashtoken_minting]") {
+    // Every fungible unit is burned; the NFT with its 128-byte commitment stays.
+    auto const burn = [](uint64_t satoshis) {
+        token_burn_params params{.destination = make_addr(0x22)};
+        params.token_utxo = make_both_utxo(
+            parent_tx_a, 0, category_a, 1000, capability_t::none, data_chunk(128, 0xAB), 1035);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.burn_ft_amount = 1000;
+        params.satoshis = satoshis;
+        return create_token_burn(params);
+    };
+
+    auto const at_limit = burn(1035);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[0].value() == 1035);
+    REQUIRE(relay_dust(at_limit->transaction.outputs()[0]) == 1035);
+
+    REQUIRE(refusal(burn(1034)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_burn counts the fungible amount that remains beside the nft", "[cashtoken_minting]") {
+    // 900 of 1000 units are burned; 100 stay beside the 128-byte NFT: 198 bytes.
+    auto const burn = [](uint64_t satoshis) {
+        token_burn_params params{.destination = make_addr(0x22)};
+        params.token_utxo = make_both_utxo(
+            parent_tx_a, 0, category_a, 1000, capability_t::none, data_chunk(128, 0xAB), 1038);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.burn_ft_amount = 900;
+        params.satoshis = satoshis;
+        return create_token_burn(params);
+    };
+
+    auto const at_limit = burn(1038);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[0].value() == 1038);
+    REQUIRE(relay_dust(at_limit->transaction.outputs()[0]) == 1038);
+
+    REQUIRE(refusal(burn(1037)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_burn holds an output with no token left to bch_dust_limit", "[cashtoken_minting]") {
+    auto const burn = [](uint64_t satoshis) {
+        token_burn_params params{.destination = make_addr(0x22)};
+        params.token_utxo = make_ft_utxo(parent_tx_a, 0, category_a, 1000, 800);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.burn_ft_amount = 1000;
+        params.satoshis = satoshis;
+        return create_token_burn(params);
+    };
+
+    auto const at_limit = burn(546);
+    REQUIRE(at_limit.has_value());
+    REQUIRE(at_limit->transaction.outputs()[0].value() == 546);
+    REQUIRE_FALSE(at_limit->transaction.outputs()[0].token_data().has_value());
+
+    REQUIRE(refusal(burn(545)) == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_nft_collection gives each nft the dust of its size", "[cashtoken_minting]") {
+    nft_collection_params params{.creator_address = make_addr(0x11)};
+    params.genesis_utxo = make_bch_utxo(parent_tx_a, 0, 100000);
+    params.script_flags = script_flags::bch_loops;
+    params.nfts.push_back({data_chunk(49, 0x01), std::nullopt});
+    params.nfts.push_back({data_chunk(50, 0x02), std::nullopt});
+    params.nfts.push_back({data_chunk(128, 0x03), std::nullopt});
+
+    auto const plan = create_nft_collection(params);
+    REQUIRE(plan.has_value());
+    REQUIRE(plan->batches.size() == 1);
+    auto const& requests = plan->batches[0].mint_requests;
+    REQUIRE(requests.size() == 3);
+    REQUIRE(requests[0].satoshis == 800);
+    REQUIRE(requests[1].satoshis == 801);
+    REQUIRE(requests[2].satoshis == 1035);
+
+    // The batch mints as planned, and every output it builds can be relayed.
+    token_mint_params mint{};
+    mint.minting_utxo = make_nft_utxo(
+        parent_tx_a, 0, plan->category_id, capability_t::minting, data_chunk{0x00}, 1000);
+    mint.minting_destination = make_addr(0x11);
+    mint.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+    mint.script_flags = script_flags::bch_loops;
+    mint.nfts = requests;
+    auto const minted = create_token_mint(mint);
+    REQUIRE(minted.has_value());
+    REQUIRE(minted->transaction.outputs()[3].value() == 1035);
+    REQUIRE(clears_relay_dust(minted->transaction));
 }
