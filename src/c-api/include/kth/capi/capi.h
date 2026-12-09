@@ -49,6 +49,7 @@
 #include <kth/capi/domain/message/prefilled_transaction.h>
 #include <kth/capi/domain/message/prefilled_transaction_list.h>
 #include <kth/capi/domain/chain/script.h>
+#include <kth/capi/domain/chain/sighash_cache.h>
 #include <kth/capi/chain/script_flags.h>
 #include <kth/capi/chain/script_pattern.h>
 #include <kth/capi/chain/script_version.h>

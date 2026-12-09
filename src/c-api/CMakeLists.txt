@@ -189,6 +189,7 @@ set(kth_sources
   src/domain/machine/operation.cpp
   src/domain/machine/operation_list.cpp
   src/domain/chain/script.cpp
+  src/domain/chain/sighash_cache.cpp
   src/domain/chain/transaction.cpp
   src/domain/chain/transaction_list.cpp
   src/domain/chain/utxo.cpp
@@ -347,6 +348,7 @@ set(kth_headers
   include/kth/capi/domain/machine/operation_list.h
   include/kth/capi/domain/machine/operation.h
   include/kth/capi/domain/chain/script.h
+  include/kth/capi/domain/chain/sighash_cache.h
   include/kth/capi/chain/script_version.h
   include/kth/capi/domain/message/get_headers.h
   include/kth/capi/domain/message/double_spend_proof.h
@@ -627,6 +629,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
         test/chain/input_point.cpp
         test/chain/output_point.cpp
         test/chain/script.cpp
+        test/chain/sighash_cache.cpp
         test/chain/output.cpp
         test/chain/input.cpp
         test/chain/transaction.cpp

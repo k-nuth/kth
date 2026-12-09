@@ -535,4 +535,48 @@ kth_error_code_t kth_domain_chain_script_verify_simple(kth_transaction_const_t t
 #endif
 }
 
+kth_hash_t kth_domain_chain_script_generate_signature_hash_with_cache(kth_transaction_const_t tx, uint32_t input_index, kth_script_const_t script_code, uint8_t sighash_type, kth_script_flags_t active_flags, uint64_t value, kth_sighash_cache_mut_t shared, kth_size_t* out_size) {
+    KTH_PRECONDITION(tx != nullptr);
+    KTH_PRECONDITION(script_code != nullptr);
+    KTH_PRECONDITION(out_size != nullptr);
+    auto const& tx_cpp = kth::cpp_ref<kth::domain::chain::transaction>(tx);
+    auto const& script_code_cpp = kth::cpp_ref<cpp_t>(script_code);
+    auto const shared_cpp = (shared != nullptr ? &kth::cpp_ref<kth::domain::chain::sighash_cache>(shared) : nullptr);
+    auto const pair_cpp = cpp_t::generate_signature_hash(tx_cpp, input_index, script_code_cpp, sighash_type, active_flags, value, shared_cpp);
+    *out_size = pair_cpp.second;
+    return kth::to_hash_t(pair_cpp.first);
+}
+
+kth_bool_t kth_domain_chain_script_check_signature_with_cache(kth_longhash_t const* signature, uint8_t sighash_type, uint8_t const* public_key, kth_size_t n, kth_script_const_t script_code, kth_transaction_const_t tx, uint32_t input_index, kth_script_flags_t active_flags, uint64_t value, kth_sighash_cache_mut_t shared, kth_size_t* out_size) {
+    KTH_PRECONDITION(signature != nullptr);
+    KTH_PRECONDITION(public_key != nullptr || n == 0);
+    KTH_PRECONDITION(script_code != nullptr);
+    KTH_PRECONDITION(tx != nullptr);
+    KTH_PRECONDITION(out_size != nullptr);
+    auto const signature_cpp = kth::long_hash_to_cpp(signature->hash);
+    auto const public_key_cpp = n != 0 ? kth::data_chunk(public_key, public_key + n) : kth::data_chunk{};
+    auto const& script_code_cpp = kth::cpp_ref<cpp_t>(script_code);
+    auto const& tx_cpp = kth::cpp_ref<kth::domain::chain::transaction>(tx);
+    auto const shared_cpp = (shared != nullptr ? &kth::cpp_ref<kth::domain::chain::sighash_cache>(shared) : nullptr);
+    auto const pair_cpp = cpp_t::check_signature(signature_cpp, sighash_type, public_key_cpp, script_code_cpp, tx_cpp, input_index, active_flags, value, shared_cpp);
+    *out_size = pair_cpp.second;
+    return kth::bool_to_int(pair_cpp.first);
+}
+
+kth_bool_t kth_domain_chain_script_check_signature_with_cache_unsafe(uint8_t const* signature, uint8_t sighash_type, uint8_t const* public_key, kth_size_t n, kth_script_const_t script_code, kth_transaction_const_t tx, uint32_t input_index, kth_script_flags_t active_flags, uint64_t value, kth_sighash_cache_mut_t shared, kth_size_t* out_size) {
+    KTH_PRECONDITION(signature != nullptr);
+    KTH_PRECONDITION(public_key != nullptr || n == 0);
+    KTH_PRECONDITION(script_code != nullptr);
+    KTH_PRECONDITION(tx != nullptr);
+    KTH_PRECONDITION(out_size != nullptr);
+    auto const signature_cpp = kth::long_hash_to_cpp(signature);
+    auto const public_key_cpp = n != 0 ? kth::data_chunk(public_key, public_key + n) : kth::data_chunk{};
+    auto const& script_code_cpp = kth::cpp_ref<cpp_t>(script_code);
+    auto const& tx_cpp = kth::cpp_ref<kth::domain::chain::transaction>(tx);
+    auto const shared_cpp = (shared != nullptr ? &kth::cpp_ref<kth::domain::chain::sighash_cache>(shared) : nullptr);
+    auto const pair_cpp = cpp_t::check_signature(signature_cpp, sighash_type, public_key_cpp, script_code_cpp, tx_cpp, input_index, active_flags, value, shared_cpp);
+    *out_size = pair_cpp.second;
+    return kth::bool_to_int(pair_cpp.first);
+}
+
 } // extern "C"

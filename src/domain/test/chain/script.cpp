@@ -1004,7 +1004,11 @@ TEST_CASE("script checksig single uses one hash", "[script]") {
     static auto const index = 1u;
     static constexpr script_flags_t active_flags = script_flags::no_rules;
     REQUIRE(parse_signature(signature, distinguished, true));
-    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags).first);
+#if defined(KTH_CURRENCY_BCH)
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, max_uint64).first);
+#else
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, script_version::unversioned, max_uint64).first);
+#endif
 }
 
 TEST_CASE("script checksig normal success", "[script]") {
@@ -1029,7 +1033,11 @@ TEST_CASE("script checksig normal success", "[script]") {
     static auto const index = 0u;
     static constexpr script_flags_t active_flags = script_flags::no_rules;
     REQUIRE(parse_signature(signature, distinguished, true));
-    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags).first);
+#if defined(KTH_CURRENCY_BCH)
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, max_uint64).first);
+#else
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, script_version::unversioned, max_uint64).first);
+#endif
 }
 
 TEST_CASE("script create endorsement - single input single output", "[script]") {
@@ -1098,7 +1106,11 @@ TEST_CASE("script generate signature hash - all", "[script]") {
     auto const index = 0u;
     auto const sighash_type = sighash_algorithm::all;
     static constexpr script_flags_t active_flags = script_flags::no_rules;
-    auto const sighash = script::generate_signature_hash(new_tx, index, prevout_script, sighash_type, active_flags);
+#if defined(KTH_CURRENCY_BCH)
+    auto const sighash = script::generate_signature_hash(new_tx, index, prevout_script, sighash_type, active_flags, max_uint64);
+#else
+    auto const sighash = script::generate_signature_hash(new_tx, index, prevout_script, sighash_type, active_flags, script_version::unversioned, max_uint64);
+#endif
     auto const result2 = encode_base16(sighash.first);
     REQUIRE( ! result2.empty());
     auto const expected = "f89572635651b2e4f89778350616989183c98d1a721c911324bf9f17a0cf5bf0";
