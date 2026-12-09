@@ -26,7 +26,8 @@ class block_chain;
 // The node-side contract of the Cap'n Proto RPC backend (schema:
 // kth/rpc/v1/chain.capnp). These are plain values: nothing here mentions Cap'n
 // Proto or KJ, and every function runs on the RPC owner's asio strand. A
-// reader is the only thing the transport calls to touch chain state.
+// reader is the only thing the transport calls to touch chain state: the three
+// reads, and the submission of a transaction to the mempool.
 
 namespace kth::node::capnp_rpc {
 
@@ -38,6 +39,11 @@ enum class status {
     resource_exhausted,
     unavailable,
     internal,
+    // submit_transaction only: why the mempool does not hold the transaction.
+    missing_inputs,
+    already_in_chain,
+    mempool_conflict,
+    rejected,
 };
 
 struct failure {
@@ -69,6 +75,11 @@ struct transaction_data {
     std::optional<confirmed_position> confirmed;
 };
 
+// A transaction the mempool holds after a submission.
+struct submitted_transaction {
+    hash_digest hash;              // internal byte order
+};
+
 // The element order of what block_chain::fetch_transaction returns on success:
 // (transaction, index within its block, block height). It is the order the C API
 // relies on (kth_chain_sync_transaction); `index` and `height` are both size_t, so
@@ -85,6 +96,12 @@ struct reader {
     virtual ::asio::awaitable<result<chain_info>> get_chain_info() = 0;
     virtual ::asio::awaitable<result<block_data>> get_block(hash_digest const& hash) = 0;
     virtual ::asio::awaitable<result<transaction_data>> get_transaction(hash_digest const& hash) = 0;
+    // `wire` is what the client sent: the peer-to-peer serialization of one
+    // transaction, or bytes that are not one (invalid_argument). Answers once
+    // the mempool holds the transaction, also when it already did. Admission
+    // cannot be interrupted once it has begun: a call cancelled after that may
+    // still leave the transaction in the mempool.
+    virtual ::asio::awaitable<result<submitted_transaction>> submit_transaction(data_chunk const& wire) = 0;
 };
 
 // The production reader: the real blockchain APIs. The chain must outlive it.
@@ -94,6 +111,7 @@ struct KND_API chain_reader final : reader {
     ::asio::awaitable<result<chain_info>> get_chain_info() override;
     ::asio::awaitable<result<block_data>> get_block(hash_digest const& hash) override;
     ::asio::awaitable<result<transaction_data>> get_transaction(hash_digest const& hash) override;
+    ::asio::awaitable<result<submitted_transaction>> submit_transaction(data_chunk const& wire) override;
 
 private:
     blockchain::block_chain& chain_;

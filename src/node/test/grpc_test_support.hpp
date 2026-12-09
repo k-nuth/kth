@@ -81,6 +81,12 @@ public:
         return call<v1::GetTransactionResponse>(&v1::NodeService::Stub::GetTransaction, request);
     }
 
+    reply<v1::SubmitTransactionResponse> submit(std::string const& raw_transaction) const {
+        v1::SubmitTransactionRequest request;
+        request.set_raw_transaction(raw_transaction);
+        return call<v1::SubmitTransactionResponse>(&v1::NodeService::Stub::SubmitTransaction, request);
+    }
+
     v1::NodeService::Stub& stub() const { return *stub_; }
 
 private:

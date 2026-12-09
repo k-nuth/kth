@@ -17,11 +17,12 @@ the listener remains **off at runtime by default**.
 | --- | --- | --- | --- |
 | JSON-RPC | `-o '&:rpc=jsonrpc'` | `-DKTH_RPC_BACKEND=jsonrpc` | Implemented; default |
 | None | `-o '&:rpc=none'` | `-DKTH_RPC_BACKEND=none` | No RPC listener or llhttp dependency |
-| gRPC + Protobuf | `-o '&:rpc=grpc'` | `-DKTH_RPC_BACKEND=grpc` | Implemented; typed read-only API, see [grpc.md](grpc.md) |
-| Cap'n Proto RPC | `-o '&:rpc=capnproto'` | `-DKTH_RPC_BACKEND=capnproto` | Implemented; typed read-only API, see [capnproto-rpc.md](capnproto-rpc.md) |
+| gRPC + Protobuf | `-o '&:rpc=grpc'` | `-DKTH_RPC_BACKEND=grpc` | Implemented; typed API (chain reads and transaction submission), see [grpc.md](grpc.md) |
+| Cap'n Proto RPC | `-o '&:rpc=capnproto'` | `-DKTH_RPC_BACKEND=capnproto` | Implemented; typed API (chain reads and transaction submission), see [capnproto-rpc.md](capnproto-rpc.md) |
 
 One backend per binary: selecting another one leaves JSON-RPC out, with every
-method only it offers (mining, `sendrawtransaction`, `help`, ...).
+method only it offers (mining, `help`, ...). Submitting a transaction is the
+one write the other two offer as well.
 
 The former Conan values `rpc=True` and `rpc=False` must be migrated to
 `rpc=jsonrpc` and `rpc=none`. A CMake configuration without the Conan toolchain

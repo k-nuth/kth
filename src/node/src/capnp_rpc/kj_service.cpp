@@ -58,6 +58,10 @@ v1::ErrorCode to_wire(status code) {
         case status::resource_exhausted: return v1::ErrorCode::RESOURCE_EXHAUSTED;
         case status::unavailable:        return v1::ErrorCode::UNAVAILABLE;
         case status::internal:           return v1::ErrorCode::INTERNAL;
+        case status::missing_inputs:     return v1::ErrorCode::MISSING_INPUTS;
+        case status::already_in_chain:   return v1::ErrorCode::ALREADY_IN_CHAIN;
+        case status::mempool_conflict:   return v1::ErrorCode::MEMPOOL_CONFLICT;
+        case status::rejected:           return v1::ErrorCode::REJECTED;
     }
     return v1::ErrorCode::INTERNAL;
 }
@@ -119,6 +123,16 @@ void fill(v1::TransactionResult::Builder out, hash_digest const& hash, reply con
         } else {
             ok.getLocation().setMempool();
         }
+    } else if (auto const* error = std::get_if<failure>(&answer)) {
+        set_error(out.initError(), *error);
+    } else {
+        set_error(out.initError(), unexpected_reply());
+    }
+}
+
+void fill(v1::SubmitTransactionResult::Builder out, reply const& answer) {
+    if (auto const* submitted = std::get_if<submitted_transaction>(&answer)) {
+        set_hash(out.initOk().initHash(hash_size), submitted->hash);
     } else if (auto const* error = std::get_if<failure>(&answer)) {
         set_error(out.initError(), *error);
     } else {
@@ -224,6 +238,15 @@ protected:
             });
     }
 
+    kj::Promise<void> submitTransaction(SubmitTransactionContext context) override {
+        // The bytes are not looked at here: the owner strand decodes them, and
+        // answers invalidArgument for what is not a transaction.
+        return submit(op_kind::submit_transaction, hash_digest{}, context.getParams().getWire(),
+            [context](reply const& answer) mutable {
+                fill(context.getResults().initResult(), answer);
+            });
+    }
+
 private:
     static bool read_hash(capnp::Data::Reader in, hash_digest& out) {
         if (in.size() != hash_size) return false;
@@ -236,10 +259,18 @@ private:
             fmt::format("hash must be exactly 32 bytes, got {}", in.size())};
     }
 
-    // Admit, hand to the owner strand, and wait for the answer without blocking
-    // the KJ loop. `deliver` runs on this thread and writes the results.
     template <typename Deliver>
     kj::Promise<void> submit(op_kind kind, hash_digest const& hash, Deliver deliver) {
+        return submit(kind, hash, capnp::Data::Reader(), kj::mv(deliver));
+    }
+
+    // Admit, hand to the owner strand, and wait for the answer without blocking
+    // the KJ loop. `deliver` runs on this thread and writes the results.
+    // `payload` belongs to the call's parameters and is copied for the owner
+    // only once the call is admitted, so a refused call costs no copy.
+    template <typename Deliver>
+    kj::Promise<void> submit(op_kind kind, hash_digest const& hash, capnp::Data::Reader payload,
+        Deliver deliver) {
         auto const& lim = conn_->shared.lim;
         auto reject = [&](failure const& why) {
             deliver(reply{why});
@@ -263,7 +294,8 @@ private:
         ++conn_->in_flight;
         auto guard = kj::heap<call_guard>(conn_->shared, kj::addRef(*conn_), id);
 
-        if ( ! conn_->shared.post(request_msg{id, kind, hash, kj::mv(paf.fulfiller)})) {
+        if ( ! conn_->shared.post(request_msg{id, kind, hash,
+                data_chunk(payload.begin(), payload.end()), kj::mv(paf.fulfiller)})) {
             // The mailbox holds a request and a cancel per admitted call, but a
             // cancel for a call answered a moment ago can still be in it: then
             // this call is refused rather than queued.

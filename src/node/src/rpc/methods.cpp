@@ -51,6 +51,7 @@
 #include <kth/node/rpc/mining.hpp>
 #include <kth/node/rpc/query.hpp>
 #include <kth/node/rpc/tx_refusal.hpp>
+#include <kth/node/rpc/tx_submission.hpp>
 #include <kth/node/p2p_node.hpp>
 
 namespace kth::node::rpc {
@@ -1041,69 +1042,6 @@ get_block_header(method_context& ctx, request const& req) {
 
 }
 
-// The output `outpoint` names in the confirmed UTXO set at height `tip`, or
-// none when it is not there. "Not resolved" means only that the active versions
-// cannot answer: the older ones are asked with a request of one, and only their
-// miss is absence.
-std::expected<std::optional<blockchain::block_chain::output_info>, rpc_error>
-confirmed_unspent(method_context& ctx, domain::chain::output_point const& outpoint, size_t tip) {
-    auto const unreadable = [] {
-        return kth::fail(make_error(error_code::internal_error,
-            "the UTXO store could not be read"));
-    };
-    auto utxo = ctx.chain.get_utxo(outpoint, tip);
-    if (utxo) {
-        return std::optional{std::move(*utxo)};
-    }
-    if (utxo.error() != database::result_code::not_resolved) {
-        return unreadable();
-    }
-    auto const height = database::to_store_height(tip);
-    if ( ! height) {
-        return kth::fail(make_error(error_code::internal_error,
-            "tip height does not fit the UTXO store"));
-    }
-    auto const& txid = outpoint.hash();
-    std::array<utxoz::lookup_request, 1> const own{utxoz::lookup_request{
-        utxoz::make_outpoint(std::span<uint8_t const, 32>{txid.data(), 32}, outpoint.index()),
-        *height}};
-    auto const resolved = ctx.chain.utxo_resolve(own);
-    if ( ! resolved) {
-        return unreadable();
-    }
-    auto const it = resolved->found.find(own[0].key);
-    if (it == resolved->found.end()) {
-        return std::optional<blockchain::block_chain::output_info>{};
-    }
-    return std::optional{blockchain::block_chain::output_info{
-        it->second.output(), it->second.height(),
-        it->second.median_time_past(), it->second.coinbase()}};
-}
-
-// Whether a block already holds `tx`, as far as the UTXO set can say: one of
-// its outputs is still unspent there. Once every output is spent the set no
-// longer knows the transaction, and it reads as one with missing inputs.
-std::expected<bool, rpc_error> confirmed_with_unspent_output(
-        method_context& ctx, domain::chain::transaction const& tx) {
-    auto const view = ctx.chain.chain_view();
-    if ( ! view || ! view->state) {
-        return kth::fail(make_error(error_code::internal_error,
-            "chain state unavailable"));
-    }
-    auto const hash = tx.hash();
-    for (size_t index = 0; index < tx.outputs().size(); ++index) {
-        auto const utxo = confirmed_unspent(ctx,
-            domain::chain::output_point{hash, uint32_t(index)}, view->connected_tip_height);
-        if ( ! utxo) {
-            return kth::fail(utxo.error());
-        }
-        if (*utxo) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // sendrawtransaction <hexstring> -> the txid once the mempool holds the
 // transaction, also when it already did. A refusal carries the code a
 // broadcaster acts on: -27 when a block already holds it, -25 when its inputs
@@ -1123,49 +1061,36 @@ send_raw_transaction(method_context& ctx, request const& req) {
     if ( ! raw) {
         co_return undecodable();
     }
-    byte_reader reader(*raw);
-    auto tx = domain::chain::transaction::from_data(reader, /*wire*/ true);
-    if ( ! tx || ! reader.is_exhausted()) {
+    auto tx = decode_transaction(*raw);
+    if ( ! tx) {
         co_return undecodable();
     }
 
-    writer txid;
-    txid.value(encode_hash(tx->hash()));
     auto const pooled = std::make_shared<domain::message::transaction>(std::move(*tx));
-    auto const ec = co_await ctx.chain.submit_transaction(pooled);
-    if ( ! ec) {
+    auto const submitted = co_await submit_transaction(ctx.chain, pooled);
+    if (submitted) {
+        writer txid;
+        txid.value(encode_hash(pooled->hash()));
         co_return txid.str();
     }
 
-    auto const refusal = classify_refusal(ec);
-    if (refusal == tx_refusal::unanswered) {
-        co_return kth::fail(make_error(error_code::internal_error, ec.message()));
+    auto const& failure = submitted.error();
+    switch (failure.kind) {
+        case tx_submit_error::unanswered:
+        case tx_submit_error::chain_unreadable:
+            break;
+        case tx_submit_error::pool_conflict:
+            co_return kth::fail(make_error(error_code::verify_rejected,
+                "txn-mempool-conflict (code 18)"));
+        case tx_submit_error::in_chain:
+            co_return kth::fail(make_error(error_code::verify_already_in_chain,
+                "transaction already in block chain"));
+        case tx_submit_error::missing_inputs:
+            co_return kth::fail(make_error(error_code::verify_error, "Missing inputs"));
+        case tx_submit_error::rejected:
+            co_return kth::fail(make_error(error_code::verify_rejected, failure.reason));
     }
-    // Admission reports a pooled transaction sent again as a conflict with its
-    // own spends.
-    if (refusal == tx_refusal::already_pooled ||
-        (refusal == tx_refusal::pool_conflict && ctx.chain.mempool_ref().contains(pooled->hash()))) {
-        co_return txid.str();
-    }
-    if (refusal == tx_refusal::pool_conflict) {
-        co_return kth::fail(make_error(error_code::verify_rejected,
-            "txn-mempool-conflict (code 18)"));
-    }
-    // A confirmed transaction is refused for what it is now: its inputs are
-    // spent, by itself, or it is a coinbase. Whatever the refusal, a block
-    // that holds it is the answer.
-    auto const confirmed = confirmed_with_unspent_output(ctx, *pooled);
-    if ( ! confirmed) {
-        co_return kth::fail(confirmed.error());
-    }
-    if (*confirmed) {
-        co_return kth::fail(make_error(error_code::verify_already_in_chain,
-            "transaction already in block chain"));
-    }
-    if (refusal == tx_refusal::missing_inputs) {
-        co_return kth::fail(make_error(error_code::verify_error, "Missing inputs"));
-    }
-    co_return kth::fail(make_error(error_code::verify_rejected, ec.message()));
+    co_return kth::fail(make_error(error_code::internal_error, failure.reason));
 }
 
 // testmempoolaccept [rawtx] (allowhighfees) -> whether the mempool would admit
@@ -1482,9 +1407,9 @@ get_tx_out(method_context& ctx, request const& req) {
 
     // The confirmed UTXO set at the connected tip.
     auto const tip = view->connected_tip_height;
-    auto const utxo = confirmed_unspent(ctx, outpoint, tip);
+    auto const utxo = confirmed_unspent(ctx.chain, outpoint, tip);
     if ( ! utxo) {
-        co_return kth::fail(utxo.error());
+        co_return kth::fail(make_error(error_code::internal_error, utxo.error()));
     }
     if ( ! *utxo) {
         co_return none.str();

@@ -121,7 +121,7 @@ std::string as_bytes(data_chunk const& data) {
 
 struct harness {
     explicit harness(v1::Network network = v1::NETWORK_MAINNET, transport_options options = {},
-                     size_t max_block_reads = default_max_block_reads)
+                     size_t max_block_reads = default_max_block_reads, bool with_submit = true)
         : chain_pool(1)
     {
         // The pool's single thread is the "chain thread": learn its id by running on it.
@@ -139,8 +139,17 @@ struct harness {
         options.user = "user";
         options.password = "secret";
         options.shutdown_grace = std::chrono::milliseconds(200);
+        // The adapter of a chain's queries has no submission of its own: the
+        // scripted one stands in for the node's, and records where it ran.
+        auto reader = make_chain_reader(chain);
+        if (with_submit) {
+            reader.submit = [this](grpc_rpc::transaction_ptr tx) -> ::asio::awaitable<result<hash_digest>> {
+                chain.note();
+                co_return submit(std::move(tx));
+            };
+        }
         service = std::make_unique<transport>(options,
-            make_chain_handlers(make_chain_reader(chain), network, chain_pool.get_executor(),
+            make_chain_handlers(std::move(reader), network, chain_pool.get_executor(),
                 max_block_reads));
         auto const started = service->start();
         REQUIRE(started.has_value());
@@ -155,6 +164,9 @@ struct harness {
     }
 
     fake_chain chain;
+    std::function<result<hash_digest>(grpc_rpc::transaction_ptr)> submit = [](grpc_rpc::transaction_ptr tx) {
+        return result<hash_digest>(tx->hash());
+    };
     ::asio::thread_pool chain_pool;
     std::thread::id chain_thread;
     std::unique_ptr<transport> service;
@@ -411,4 +423,82 @@ TEST_CASE("grpc GetBlock reads only max_block_reads bodies at once", "[grpc chai
     CHECK(answered.response.raw_block() == as_bytes(body));
     // And the slot is free again.
     CHECK(client(h.port).block(as_bytes(hash)).status.ok());
+}
+
+TEST_CASE("grpc SubmitTransaction hands the decoded transaction to the chain thread and answers its hash", "[grpc chain]") {
+    harness h;
+    auto const coinbase = domain::chain::block::genesis_mainnet().transactions().front();
+    auto const wire = to_data_chunk(coinbase, /*wire*/ true);
+    std::vector<hash_digest> submitted;
+    h.submit = [&](grpc_rpc::transaction_ptr tx) {
+        submitted.push_back(tx->hash());
+        return result<hash_digest>(tx->hash());
+    };
+
+    auto const reply = client(h.port).submit(as_bytes(wire));
+    REQUIRE(reply.status.ok());
+    // Internal byte order, like every hash on this API.
+    CHECK(reply.response.hash() == as_bytes(coinbase.hash()));
+
+    REQUIRE(submitted.size() == 1);
+    CHECK(submitted[0] == coinbase.hash());
+    REQUIRE(h.chain.threads.size() == 1);
+    CHECK(h.chain.threads[0] == h.chain_thread);
+}
+
+TEST_CASE("grpc SubmitTransaction rejects bytes that are not one transaction without touching the chain", "[grpc chain]") {
+    harness h;
+    auto const coinbase = domain::chain::block::genesis_mainnet().transactions().front();
+    auto const wire = as_bytes(to_data_chunk(coinbase, /*wire*/ true));
+
+    for (auto const& bad : {std::string{}, std::string(1, '\0'), std::string(64, '\xff'),
+                            wire.substr(0, wire.size() - 1), wire + std::string(1, '\0'),
+                            encode_base16(to_data_chunk(coinbase, /*wire*/ true))}) {
+        auto const reply = client(h.port).submit(bad);
+        CHECK(reply.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+        CHECK(reply.status.error_message().find("one serialized transaction") != std::string::npos);
+    }
+    CHECK(h.chain.threads.empty());
+}
+
+TEST_CASE("grpc SubmitTransaction tells every refusal apart", "[grpc chain]") {
+    harness h;
+    auto const coinbase = domain::chain::block::genesis_mainnet().transactions().front();
+    auto const wire = as_bytes(to_data_chunk(coinbase, /*wire*/ true));
+    using node::rpc::tx_submit_error;
+
+    auto const refused_as = [&](tx_submit_error kind) {
+        h.submit = [kind](grpc_rpc::transaction_ptr) {
+            return result<hash_digest>(std::unexpected(to_status(node::rpc::tx_submit_failure{kind, "the reason"})));
+        };
+        auto const reply = client(h.port).submit(wire);
+        CHECK(reply.status.error_message().find("the reason") != std::string::npos);
+        return reply.status.error_code();
+    };
+    CHECK(refused_as(tx_submit_error::missing_inputs) == grpc::StatusCode::NOT_FOUND);
+    CHECK(refused_as(tx_submit_error::in_chain) == grpc::StatusCode::ALREADY_EXISTS);
+    CHECK(refused_as(tx_submit_error::pool_conflict) == grpc::StatusCode::ABORTED);
+    CHECK(refused_as(tx_submit_error::rejected) == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(refused_as(tx_submit_error::unanswered) == grpc::StatusCode::UNAVAILABLE);
+    CHECK(refused_as(tx_submit_error::chain_unreadable) == grpc::StatusCode::INTERNAL);
+}
+
+TEST_CASE("grpc SubmitTransaction admits a request of the largest transaction size and refuses a larger one", "[grpc chain]") {
+    harness h;
+    // Not transactions, so the handler's own answer tells them from the
+    // transport's: the first reached the handler, the second never did.
+    auto const largest = client(h.port).submit(std::string(max_tx_size, 'j'));
+    CHECK(largest.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    auto const beyond = client(h.port).submit(std::string(transport_options{}.max_request_bytes + 1, 'j'));
+    CHECK(beyond.status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED);
+    CHECK(h.chain.threads.empty());
+}
+
+TEST_CASE("grpc SubmitTransaction is not offered by a reader that cannot submit", "[grpc chain]") {
+    harness h(v1::NETWORK_MAINNET, {}, default_max_block_reads, /*with_submit*/ false);
+    auto const coinbase = domain::chain::block::genesis_mainnet().transactions().front();
+    auto const reply = client(h.port).submit(as_bytes(to_data_chunk(coinbase, /*wire*/ true)));
+    CHECK(reply.status.error_code() == grpc::StatusCode::UNIMPLEMENTED);
+    // The reads are served all the same.
+    CHECK(client(h.port).chain_info().status.ok());
 }

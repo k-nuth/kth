@@ -28,6 +28,7 @@
 #include <kth/infrastructure/hash_define.hpp>
 #include <kth/node/define.hpp>
 #include <kth/node/grpc_rpc/transport.hpp>
+#include <kth/node/rpc/tx_submission.hpp>
 
 // The typed API (node.proto) on top of the blockchain's own query methods.
 //
@@ -37,9 +38,12 @@
 // transport thread and the chain executor never waits on gRPC. That executor is
 // a pool, not a strand, so the reader uses only what the chain makes safe to
 // read from any thread: the published chain view, the header index and the
-// fetch_* queries. The number of hops in flight is bounded by the transport's
-// max_in_flight, block bodies by max_block_reads, and every hop is owned by the
-// handler awaiting it, which the transport joins before the chain is closed.
+// fetch_* queries. SubmitTransaction decodes its bytes on the transport's thread
+// and hops the same way to enter the chain where every transaction from outside
+// the node does: block_chain::submit_transaction. The number of hops in flight
+// is bounded by the transport's max_in_flight, block bodies by max_block_reads,
+// and every hop is owned by the handler awaiting it, which the transport joins
+// before the chain is closed.
 
 namespace kth::blockchain {
 class block_chain;
@@ -75,6 +79,11 @@ struct chain_reader {
     std::function<result<chain_tip>()> tip;
     std::function<::asio::awaitable<result<confirmed_block>>(hash_digest const&)> block;
     std::function<::asio::awaitable<result<found_transaction>>(hash_digest const&)> transaction;
+    /// Submits a decoded transaction to the mempool and answers with its hash
+    /// once the mempool holds it, also when it already did. Only the reader of
+    /// a real chain has one (make_chain_reader(block_chain&)): without it the
+    /// API does not offer SubmitTransaction.
+    std::function<::asio::awaitable<result<hash_digest>>(transaction_ptr)> submit;
 };
 
 /// The node's network as the API enum.
@@ -86,12 +95,16 @@ KND_API rpc_status to_status(kth::code const& ec, std::string_view what);
 /// Storage error -> API status.
 KND_API rpc_status to_status(database::result_code code, std::string_view what);
 
+/// A submission the mempool does not hold -> API status.
+KND_API rpc_status to_status(rpc::tx_submit_failure const& failed);
+
 /// Exactly 32 bytes become a hash, in the order given (no reversal).
 KND_API result<hash_digest> to_hash(std::string const& bytes, std::string_view field);
 
 /// Adapt any type with the block_chain query methods. A template so the logic
 /// (checking a body against the active chain, falling back to the mempool) is
-/// the code that runs in production and is also what the tests exercise.
+/// the code that runs in production and is also what the tests exercise. It
+/// adapts the reads only: `submit` is left empty.
 template <typename Chain>
 chain_reader make_chain_reader(Chain& chain) {
     chain_reader reader;
@@ -179,16 +192,18 @@ chain_reader make_chain_reader(Chain& chain) {
     return reader;
 }
 
-/// The production reader over a real chain.
+/// The production reader over a real chain: the reads above, and `submit`
+/// through the submission every RPC backend shares (rpc/tx_submission.hpp).
 KND_API chain_reader make_chain_reader(blockchain::block_chain& chain);
 
 /// Block bodies read at once by default: each can be tens of megabytes, read
 /// on the chain's pool, which validation shares.
 inline constexpr size_t default_max_block_reads = 2;
 
-/// Build the three typed handlers. `chain_executor` is where `reader` must run.
+/// Build the typed handlers. `chain_executor` is where `reader` must run.
 /// More than `max_block_reads` GetBlock calls at once are refused with
-/// RESOURCE_EXHAUSTED.
+/// RESOURCE_EXHAUSTED. A reader without `submit` yields no SubmitTransaction
+/// handler, and the transport answers that method UNIMPLEMENTED.
 KND_API handlers make_chain_handlers(chain_reader reader, ::kth::rpc::v1::Network network,
     ::asio::any_io_executor chain_executor, size_t max_block_reads = default_max_block_reads);
 
