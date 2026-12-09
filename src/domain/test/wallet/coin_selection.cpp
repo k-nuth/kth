@@ -1331,6 +1331,142 @@ TEST_CASE("create_tx_template keeps change when above dust", "[coin_selection]")
     REQUIRE(amounts[1] == 574);
 }
 
+namespace {
+
+payment_address address_tagged(uint8_t tag) {
+    return payment_address::from_shorthash(short_hash{{tag}}, payment_address::mainnet_p2kh).value();
+}
+
+} // namespace
+
+TEST_CASE("create_tx_template pays one change output when every share is below dust", "[coin_selection]") {
+    // Input 11294, send 10000, three equal ratios.
+    // Fee for 1 input and 4 outputs = 294, so the change is 1000.
+    // Each third (333, 333, 334) is below 546. Paying one change output
+    // instead costs 226 and leaves 1068, which clears the dust limit.
+    // That output goes to the first change address.
+    std::vector<utxo> utxos = {
+        make_bch_utxo(11294),
+    };
+    auto const first = address_tagged(1);
+    auto const second = address_tagged(2);
+    auto const third = address_tagged(3);
+    std::vector<payment_address> change_addrs = {first, second, third};
+    std::vector<double> ratios = {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0};
+
+    auto result = create_tx_template(
+        utxos, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(amounts.size() == 2);
+    REQUIRE(amounts[0] == 10000);
+    REQUIRE(amounts[1] == 1068);
+    REQUIRE(addrs[1] == first);
+}
+
+TEST_CASE("create_tx_template retries selection when the change output does not fit", "[coin_selection]") {
+    // Send 1550. One change output costs 226, so the inputs must cover 1776.
+    // The destination alone costs 192, so 1742 is enough and 1741 is not.
+    // 1770 and 1742 pay the destination and leave the remainder in the fee.
+    std::vector<payment_address> change_addrs = {test_address()};
+    std::vector<double> ratios = {1.0};
+
+    auto fits_without_change = create_tx_template(
+        {make_bch_utxo(1770)}, 1550, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+    REQUIRE(fits_without_change.has_value());
+    REQUIRE(std::get<3>(*fits_without_change).size() == 1);
+    REQUIRE(std::get<3>(*fits_without_change)[0] == 1550);
+
+    auto exact = create_tx_template(
+        {make_bch_utxo(1742)}, 1550, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+    REQUIRE(exact.has_value());
+    REQUIRE(std::get<3>(*exact).size() == 1);
+    REQUIRE(std::get<3>(*exact)[0] == 1550);
+
+    auto short_by_one = create_tx_template(
+        {make_bch_utxo(1741)}, 1550, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+    REQUIRE_FALSE(short_by_one.has_value());
+    REQUIRE(short_by_one.error() == error::insufficient_amount);
+}
+
+TEST_CASE("create_tx_template pays the first change address at the dust limit", "[coin_selection]") {
+    // Three equal shares of the change are below 546.
+    // One change output costs 226. Input 10772 leaves 546, which is paid
+    // to the first change address. Input 10771 leaves 545, which stays in the fee.
+    auto const first = address_tagged(1);
+    auto const second = address_tagged(2);
+    auto const third = address_tagged(3);
+    std::vector<payment_address> change_addrs = {first, second, third};
+    std::vector<double> ratios = {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0};
+
+    auto at_limit = create_tx_template(
+        {make_bch_utxo(10772)}, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+    REQUIRE(at_limit.has_value());
+    auto const& [tx, indices, addrs, amounts] = *at_limit;
+    REQUIRE(amounts.size() == 2);
+    REQUIRE(amounts[0] == 10000);
+    REQUIRE(amounts[1] == 546);
+    REQUIRE(addrs[1] == first);
+
+    auto below_limit = create_tx_template(
+        {make_bch_utxo(10771)}, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+    REQUIRE(below_limit.has_value());
+    REQUIRE(std::get<3>(*below_limit).size() == 1);
+    REQUIRE(std::get<3>(*below_limit)[0] == 10000);
+}
+
+TEST_CASE("create_tx_template absorbs 545 sats of change and keeps 546", "[coin_selection]") {
+    // One change address. Fee for 1 input and 2 outputs = 226.
+    // 1771 - 1000 - 226 = 545, absorbed. 1772 - 1000 - 226 = 546, kept.
+    std::vector<payment_address> change_addrs = {test_address()};
+    std::vector<double> ratios = {1.0};
+
+    auto absorb = create_tx_template(
+        {make_bch_utxo(1771)}, 1000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+    REQUIRE(absorb.has_value());
+    REQUIRE(std::get<3>(*absorb).size() == 1);
+    REQUIRE(std::get<3>(*absorb)[0] == 1000);
+
+    auto keep = create_tx_template(
+        {make_bch_utxo(1772)}, 1000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+    REQUIRE(keep.has_value());
+    auto const& amounts = std::get<3>(*keep);
+    REQUIRE(amounts.size() == 2);
+    REQUIRE(amounts[0] == 1000);
+    REQUIRE(amounts[1] == 546);
+}
+
+TEST_CASE("create_tx_template drops a sub-dust share and estimates the fee again", "[coin_selection]") {
+    // Two change outputs cost 260. Input 11260 sending 10000 leaves 1000.
+    // Ratios 0.9 and 0.1 pay 900 and 100. The 100 is below 546, so that
+    // output is omitted and the fee is estimated for one change output (226).
+    // The remaining change is 1034, paid to the address that cleared the limit.
+    auto const large = address_tagged(4);
+    auto const small = address_tagged(5);
+    std::vector<payment_address> change_addrs = {large, small};
+    std::vector<double> ratios = {0.9, 0.1};
+
+    auto result = create_tx_template(
+        {make_bch_utxo(11260)}, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::largest_first);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(amounts.size() == 2);
+    REQUIRE(amounts[0] == 10000);
+    REQUIRE(amounts[1] == 1034);
+    REQUIRE(addrs[1] == large);
+}
+
 TEST_CASE("create_tx_template send_all rejects when effective amount is sub-dust", "[coin_selection]") {
     // UTXO of 700 sats. fee = (10 + 148 + 34) * 1 = 192.
     // effective_amount = 700 - 192 = 508 (below bch_dust_limit 546).

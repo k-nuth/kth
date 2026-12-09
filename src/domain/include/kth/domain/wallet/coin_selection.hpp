@@ -267,6 +267,13 @@ create_token_split_tx_template(
 // creates the destination output, and distributes change across
 // the provided change addresses using the given ratios.
 //
+// Selection is retried with fewer change outputs when the inputs cannot
+// pay the fee of the full set, down to the destination alone.
+// A share below bch_dust_limit is omitted and the fee is estimated again.
+// When no share remains and one change output would clear the dust limit,
+// that output is paid to the first change address. Otherwise the change
+// stays in the fee. A last share that does not fit returns invalid_change.
+//
 // Parameters:
 //   - available_utxos: the UTXO set to select from
 //   - amount_to_send: the amount to send (0 = send all)
