@@ -326,7 +326,10 @@ create_token_transfer(token_transfer_params const& params);
 //
 // To burn only an NFT portion from a both-kinds UTXO, set `burn_nft =
 // true`. To burn a fungible amount, set `burn_ft_amount`. An optional
-// `message` is encoded as an OP_RETURN in the transaction.
+// `message` is encoded as an OP_RETURN. The relay cap is 220 bytes, but
+// the null-data encoder carries at most max_null_data_size (80). A
+// message it cannot encode is refused, rather than attached as an empty
+// script.
 // ---------------------------------------------------------------------------
 
 struct KD_API token_burn_params {

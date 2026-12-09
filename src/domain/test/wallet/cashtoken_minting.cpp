@@ -763,13 +763,38 @@ TEST_CASE("create_token_burn rejects a message above the OP_RETURN standardness 
     REQUIRE( ! result.has_value());
 }
 
-TEST_CASE("create_token_burn accepts a message at the OP_RETURN standardness boundary", "[cashtoken_minting]") {
+TEST_CASE("create_token_burn keeps a message of max_null_data_size bytes", "[cashtoken_minting]") {
     token_burn_params params{.destination = make_addr(0x22)};
     params.token_utxo = make_ft_utxo(parent_tx_a, 0, category_a, 1000, 800);
     params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
     params.burn_ft_amount = 1000;
-    params.message = std::string(max_op_return_payload_size, 'X');
+    params.message = std::string(max_null_data_size, 'X');
 
     auto result = create_token_burn(params);
     REQUIRE(result.has_value());
+    bool found = false;
+    for (auto const& out : result->transaction.outputs()) {
+        if (out.value() != 0) continue;
+        auto const ops = out.script().operations();
+        REQUIRE(ops.size() == 2);
+        REQUIRE(ops.back().data().size() == max_null_data_size);
+        found = true;
+    }
+    REQUIRE(found);
+}
+
+TEST_CASE("create_token_burn rejects a message the null-data encoder drops", "[cashtoken_minting]") {
+    // 81 is one past the encoder. 220 is the relay cap, which the encoder
+    // still cannot carry, so it must not come back as an empty script.
+    for (auto const n : {max_null_data_size + 1, max_op_return_payload_size}) {
+        token_burn_params params{.destination = make_addr(0x22)};
+        params.token_utxo = make_ft_utxo(parent_tx_a, 0, category_a, 1000, 800);
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, 50000));
+        params.burn_ft_amount = 1000;
+        params.message = std::string(n, 'X');
+
+        auto result = create_token_burn(params);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error() == kth::error::operation_failed);
+    }
 }
