@@ -12,8 +12,8 @@
 //
 // It runs on the device the other kernels of this library use. A build has it
 // when it has both the signatures of two schemes (KTH_WITH_HYBRID_SIGNATURES)
-// and the CUDA runtime; in any other build, and when no device is found,
-// available() is false and verify() does nothing.
+// and the CUDA or the Metal runtime; in any other build, and when no device is
+// found, available() is false and verify() does nothing.
 
 #ifndef KTH_SECP256K1_TURBO_GPU_SLHDSA128S_HPP
 #define KTH_SECP256K1_TURBO_GPU_SLHDSA128S_HPP

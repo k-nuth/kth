@@ -9,8 +9,8 @@
 #include <cstring>
 #include <limits>
 
-#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_CUDA)
-#define KTH_SECP256K1_TURBO_SLHDSA_ON_CUDA 1
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && (defined(KTH_SECP256K1_TURBO_HAVE_CUDA) || defined(KTH_SECP256K1_TURBO_HAVE_METAL))
+#define KTH_SECP256K1_TURBO_SLHDSA_ON_DEVICE 1
 
 #include <algorithm>
 #include <cstdint>
@@ -29,7 +29,7 @@
 
 namespace secp256k1_turbo::gpu_slhdsa128s {
 
-#if defined(KTH_SECP256K1_TURBO_SLHDSA_ON_CUDA)
+#if defined(KTH_SECP256K1_TURBO_SLHDSA_ON_DEVICE)
 namespace {
 
 // Fewer records than this are not worth a thread of their own: a record is
@@ -82,10 +82,22 @@ constexpr std::size_t disabled = std::numeric_limits<std::size_t>::max();
 // Not set: the default, when there is a device.
 constexpr std::size_t by_device = disabled - 1;
 
-// One core verifies a signature in some 90 microseconds and a launch lasts
-// about 4 milliseconds: from 64 signatures on the device is ahead of the core
-// that would otherwise verify them (see the README for the measurements).
-constexpr std::size_t default_min_batch = 64;
+// The batch from which the device is ahead of the core that would otherwise
+// verify it (see the README for the measurements). With CUDA one core takes
+// some 90 microseconds a signature and a launch lasts about 4 milliseconds.
+// With Metal a core takes some 55 and a launch about 9 milliseconds.
+constexpr size_t cuda_min_batch = 64;
+constexpr size_t metal_min_batch = 256;
+
+size_t device_min_batch() {
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_CUDA)
+    if (gpu::cuda_available()) return cuda_min_batch;
+#endif
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_METAL)
+    if (gpu::metal_available()) return metal_min_batch;
+#endif
+    return 0;
+}
 
 std::size_t initial_min_batch() {
     char const* s = std::getenv("KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH");
@@ -102,16 +114,21 @@ std::atomic<std::size_t> min_batch_value{initial_min_batch()};
 } // namespace
 
 bool available() {
-#if defined(KTH_SECP256K1_TURBO_SLHDSA_ON_CUDA)
-    return gpu::cuda_available();
-#else
-    return false;
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_CUDA)
+    if (gpu::cuda_available()) return true;
 #endif
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_METAL)
+    if (gpu::metal_available()) return true;
+#endif
+    return false;
 }
 
 std::string device_name() {
-#if defined(KTH_SECP256K1_TURBO_SLHDSA_ON_CUDA)
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_CUDA)
     if (gpu::cuda_available()) return gpu::cuda_device_name();
+#endif
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA) && defined(KTH_SECP256K1_TURBO_HAVE_METAL)
+    if (gpu::metal_available()) return gpu::metal_device_name();
 #endif
     return {};
 }
@@ -120,7 +137,7 @@ std::size_t min_batch() {
     std::size_t const n = min_batch_value.load(std::memory_order_relaxed);
     if (n == disabled) return 0;
     if (n != by_device) return n;
-    return available() ? default_min_batch : 0;
+    return device_min_batch();
 }
 
 void set_min_batch(std::size_t n) {
@@ -128,8 +145,8 @@ void set_min_batch(std::size_t n) {
 }
 
 bool verify(std::span<signature_input const> inputs, std::span<std::uint8_t> results) {
-#if defined(KTH_SECP256K1_TURBO_SLHDSA_ON_CUDA)
-    if (results.size() < inputs.size() || !gpu::cuda_available()) return false;
+#if defined(KTH_SECP256K1_TURBO_SLHDSA_ON_DEVICE)
+    if (results.size() < inputs.size() || !available()) return false;
     std::size_t threads = host_threads();
     if (threads == 0) threads = std::min<std::size_t>(8, std::max<std::size_t>(1, std::thread::hardware_concurrency() / 2));
 
@@ -154,7 +171,13 @@ bool verify(std::span<signature_input const> inputs, std::span<std::uint8_t> res
         lay_out(inputs.data() + begin, dst, std::min(share, count));
         for (std::thread& t : pool) t.join();
     };
-    return gpu::cuda_slhdsa128s_verify(inputs.size(), fill, results.data());
+#if defined(KTH_SECP256K1_TURBO_HAVE_CUDA)
+    if (gpu::cuda_available()) return gpu::cuda_slhdsa128s_verify(inputs.size(), fill, results.data());
+#endif
+#if defined(KTH_SECP256K1_TURBO_HAVE_METAL)
+    if (gpu::metal_available()) return gpu::metal_slhdsa128s_verify(inputs.size(), fill, results.data());
+#endif
+    return false;
 #else
     (void)inputs; (void)results;
     return false;

@@ -49,16 +49,16 @@ are chipnet's here.
 A signature of the second scheme of a compound key, SLH-DSA-SHA2-128s, takes
 about 2,200 compressions of SHA-256 to verify: some 90 microseconds on one
 core with the SHA extensions. A build with the feature and the CUDA runtime
-(`hybrid_signatures=True` and `secp256k1_gpu=cuda`) has a library function
+(`hybrid_signatures=True` and `secp256k1_gpu=cuda` or `secp256k1_gpu=metal`) has a library function
 that verifies them a batch at a time on the GPU,
 `secp256k1_turbo::gpu_slhdsa128s::verify`: 3.3 million a second on an
-RTX 5070 Ti.
+RTX 5070 Ti, 356,000 on the GPU of an Apple M6.
 
 A node built that way and with `signature_verification=secp256k1_turbo` uses
 it when it validates a block: each validation thread collects the signatures
 of its transactions and verifies them together when it is done with them. A
-collection of fewer than 64 goes to the CPU, where one core is faster than a
-launch of the device; `KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH` in the
+collection of fewer than 64 (256 with Metal) goes to the CPU, where one core is
+faster than a launch of the device; `KTH_SECP256K1_TURBO_GPU_SLHDSA_MIN_BATCH` in the
 environment sets another number, and `off` keeps every one on the CPU. So
 does a node with no device, or whose device fails. A transaction that is not
 in a block yet is verified on the CPU, as before.

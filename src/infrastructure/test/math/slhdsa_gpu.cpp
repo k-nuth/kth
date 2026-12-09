@@ -23,6 +23,7 @@
 #include <kth/infrastructure/math/slhdsa.hpp>
 #include <kth/infrastructure/utility/data.hpp>
 
+#include <secp256k1_turbo/batch_verify.hpp>
 #include <secp256k1_turbo/gpu_slhdsa128s.hpp>
 
 #include "gpu_backend.hpp"
@@ -224,6 +225,14 @@ TEST_CASE("slhdsa128s gpu: no verdicts without a device", "[slhdsa][gpu]") {
     REQUIRE(gpu_slhdsa128s::device_name().empty());
 }
 
+TEST_CASE("slhdsa128s gpu: a device that verifies ECDSA verifies SLH-DSA too", "[slhdsa][gpu]") {
+    using secp256k1_turbo::backend;
+    auto const device = secp256k1_turbo::backend_available(backend::cuda)
+                     || secp256k1_turbo::backend_available(backend::metal);
+    if ( ! device) SKIP("no device");
+    REQUIRE(gpu_slhdsa128s::available());
+}
+
 TEST_CASE("slhdsa128s gpu: the device gives the verdicts of this library's verifier", "[slhdsa][gpu]") {
     if ( ! gpu_slhdsa128s::available()) SKIP("no device");
 
@@ -247,7 +256,9 @@ TEST_CASE("slhdsa128s gpu: the device gives the verdicts of this library's verif
 
     // Batches that fill no part, one part and several: an input says where a
     // signature is, so many of them can name the same one.
-    for (auto const count : {size_t(1), size_t(2), size_t(127), size_t(1000), size_t(16384), size_t(16385), size_t(50000)}) {
+    // The sizes around 4,096 and 16,384 are the parts of the two runtimes.
+    for (auto const count : {size_t(1), size_t(2), size_t(127), size_t(1000), size_t(4096), size_t(4097),
+                             size_t(16384), size_t(16385), size_t(50000)}) {
         INFO("batch of " << count);
         std::vector<gpu_slhdsa128s::signature_input> inputs(count);
         for (size_t i = 0; i < count; ++i) {

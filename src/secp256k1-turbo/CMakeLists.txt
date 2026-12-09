@@ -104,14 +104,25 @@ endif()
 if (APPLE AND KTH_SECP256K1_TURBO_GPU MATCHES "^(auto|metal)$")
     enable_language(OBJCXX)
     set(KTH_SECP256K1_TURBO_METAL_INC ${CMAKE_CURRENT_BINARY_DIR}/kernel_metal_source.inc)
+    # The kernel of SLH-DSA goes into the same source, after the core it
+    # needs, when the signatures of two schemes are built.
+    set(KTH_SECP256K1_TURBO_METAL_EXTRA "")
+    set(KTH_SECP256K1_TURBO_METAL_EXTRA_DEPENDS "")
+    if (KTH_WITH_HYBRID_SIGNATURES)
+        set(KTH_SECP256K1_TURBO_METAL_EXTRA
+            -DEXTRA_CORE=${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_slhdsa.h
+            -DEXTRA_ENTRY=${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_slhdsa_metal.metal)
+        set(KTH_SECP256K1_TURBO_METAL_EXTRA_DEPENDS gpu/kernel_slhdsa.h gpu/kernel_slhdsa_metal.metal)
+    endif()
     add_custom_command(
         OUTPUT ${KTH_SECP256K1_TURBO_METAL_INC}
         COMMAND ${CMAKE_COMMAND}
             -DCORE=${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_core.h
             -DENTRY=${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel_metal.metal
+            ${KTH_SECP256K1_TURBO_METAL_EXTRA}
             -DOUT=${KTH_SECP256K1_TURBO_METAL_INC}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/embed.cmake
-        DEPENDS gpu/kernel_core.h gpu/kernel_metal.metal gpu/embed.cmake
+        DEPENDS gpu/kernel_core.h gpu/kernel_metal.metal gpu/embed.cmake ${KTH_SECP256K1_TURBO_METAL_EXTRA_DEPENDS}
         COMMENT "Embedding the Metal kernel source")
     target_sources(${PROJECT_NAME} PRIVATE gpu/gpu_metal.mm ${KTH_SECP256K1_TURBO_METAL_INC})
     set_source_files_properties(gpu/gpu_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
