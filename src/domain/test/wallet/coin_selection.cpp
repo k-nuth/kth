@@ -1157,6 +1157,43 @@ TEST_CASE("create_tx_template rejects change ratios summing above 1.0", "[coin_s
     REQUIRE(result.error() == error::invalid_change);
 }
 
+TEST_CASE("create_tx_template refuses a change share that wraps", "[coin_selection]") {
+    // One input of 100000, send 10000. Fee for 4 outputs is 294, so the
+    // change is 89706. Shares of 0.6 and 0.4005 truncate to 53823 and 35927,
+    // which already sum to 89750. The last share would wrap to
+    // 18446744073709551572.
+    std::vector<utxo> utxos = { make_bch_utxo(100000) };
+    std::vector<payment_address> change_addrs = {test_address(), test_address(), test_address()};
+    std::vector<double> ratios = {0.6, 0.4005, 0.0};
+
+    auto result = create_tx_template(
+        utxos, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::manual);
+
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == error::invalid_change);
+}
+
+TEST_CASE("create_tx_template still accepts ratios inside the tolerance that fit", "[coin_selection]") {
+    std::vector<utxo> utxos = { make_bch_utxo(100000) };
+    std::vector<payment_address> change_addrs = {test_address(), test_address(), test_address()};
+    std::vector<double> ratios = {0.6, 0.4, 0.0};
+
+    auto result = create_tx_template(
+        utxos, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::manual);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(amounts[0] == 10000);
+    uint64_t change = 0;
+    for (size_t i = 1; i < amounts.size(); ++i) {
+        change += amounts[i];
+        REQUIRE(amounts[i] < 100000);
+    }
+    REQUIRE(change < 100000);
+}
+
 TEST_CASE("create_tx_template rejects change ratios summing below 1.0", "[coin_selection]") {
     std::vector<utxo> utxos = {
         make_bch_utxo(100000),
