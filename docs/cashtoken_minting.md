@@ -206,9 +206,12 @@ Outputs:
   the caller asks for `mutable`/`minting` explicitly.
 - **Last output (optional)** — BCH change.
 
-The `minting_utxo`'s BCH carrier must itself be ≥ `token_dust_limit`
-(800 sats); otherwise output 0 would be below dust and the TX wouldn't
-relay.
+The `minting_utxo`'s BCH carrier must itself be at least the dust of
+output 0, `token_dust_for` of the preserved token: 800 sats with a
+commitment of up to 49 bytes, more with a longer one (1035 at 128),
+counted with `new_minting_commitment` when it is set. Otherwise output 0
+would be below dust and the TX wouldn't relay. Output 0 carries exactly
+the carrier's BCH; fee UTXOs do not add to it.
 
 
 ## `create_token_transfer`
@@ -568,7 +571,7 @@ Errors returned from this API come from `kth::error::*`:
 
 | Error                         | Cause                                                          |
 |-------------------------------|----------------------------------------------------------------|
-| `insufficient_amount`         | Not enough BCH to cover outputs + fee                          |
+| `insufficient_amount`         | Not enough BCH to cover outputs + fee, or `satoshis` (or the minting UTXO's BCH) below the dust of the output that carries it |
 | `empty_utxo_list`             | Required `token_utxos` list is empty                           |
 | `invalid_change`              | Token change required but no `token_change_address` provided, or a resolved change address is default-constructed |
 | `operation_failed`            | Malformed request: missing/bad destination, invalid `capability` byte, missing payload, OP_RETURN > 220 B, etc. |

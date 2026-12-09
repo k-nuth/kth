@@ -265,7 +265,7 @@ create_token_genesis(token_genesis_params const& params) {
     }();
 
     // Enforce the BCH dust policy on the token-carrying output.
-    if (params.satoshis < token_dust_limit) {
+    if (params.satoshis < token_dust_for(token_data)) {
         return std::unexpected(kth::error::insufficient_amount);
     }
 
@@ -414,13 +414,6 @@ create_token_mint(token_mint_params const& params) {
         return std::unexpected(kth::error::token_invalid_category);
     }
 
-    // The minting NFT's BCH carrier must itself clear the token dust
-    // floor; otherwise output 0 (the preserved minting NFT) would be
-    // below dust and the transaction would not relay.
-    if (params.minting_utxo.amount() < token_dust_limit) {
-        return std::unexpected(kth::error::insufficient_amount);
-    }
-
     // Preserve the minting NFT in output 0. If the caller provided a new
     // commitment (e.g. the category uses the commitment as a counter),
     // use it; otherwise keep the current one. The fungible side of a
@@ -456,6 +449,13 @@ create_token_mint(token_mint_params const& params) {
             preserved_capability,
             preserved_commitment
         );
+    }
+
+    // The minting NFT's BCH carrier must itself clear the dust of output
+    // 0 (the preserved minting NFT, with its new commitment when one is
+    // given); otherwise the transaction would not relay.
+    if (params.minting_utxo.amount() < token_dust_for(preserved_token)) {
+        return std::unexpected(kth::error::insufficient_amount);
     }
 
     // Gather all inputs. The minting UTXO MUST be input 0 so that the
@@ -513,11 +513,14 @@ create_token_mint(token_mint_params const& params) {
 
     // The preserved minting output re-uses the incoming BCH value of the
     // minting UTXO (keeps the carrier dust stable); each minted NFT
-    // output needs its own BCH value above the token dust limit.
+    // output needs its own BCH value, at least the dust of that output.
     uint64_t const minting_carrier_bch = params.minting_utxo.amount();
     uint64_t total_mint_bch = 0;
     for (auto const& req : params.nfts) {
-        if (req.satoshis < token_dust_limit) {
+        chain::token_data_t const minted = chain::make_non_fungible(
+            category_id, req.capability, req.commitment
+        );
+        if (req.satoshis < token_dust_for(minted)) {
             return std::unexpected(kth::error::insufficient_amount);
         }
         total_mint_bch += req.satoshis;
@@ -709,7 +712,10 @@ create_token_transfer(token_transfer_params const& params) {
     }
 
     // Dust check on the destination output.
-    if (params.satoshis < token_dust_limit) {
+    chain::token_data_t const destination_token = want_ft
+        ? chain::make_fungible(category_id, *params.ft_amount)
+        : chain::make_non_fungible(category_id, params.nft->capability, params.nft->commitment);
+    if (params.satoshis < token_dust_for(destination_token)) {
         return std::unexpected(kth::error::insufficient_amount);
     }
 
@@ -754,12 +760,6 @@ create_token_transfer(token_transfer_params const& params) {
         total_input_bch += u.amount();
     }
 
-    uint64_t const per_token_output_sats = token_dust_limit;
-    uint64_t const outputs_bch_non_change =
-        params.satoshis                                                    // destination
-        + (emit_ft_change ? per_token_output_sats : 0)
-        + n_carried_nft_outs * per_token_output_sats;
-
     size_t const n_inputs = params.token_utxos.size() + params.fee_utxos.size();
 
     // Estimate the actual serialised size of each token-bearing output
@@ -778,13 +778,19 @@ create_token_transfer(token_transfer_params const& params) {
         dest_output_size = p2pkh_output_size(chain::token_data_opt{sample});
     }
 
+    // Each token change output carries the dust of its own size: a
+    // carried NFT with a commitment of 50 bytes or more needs more than
+    // token_dust_limit.
     uint64_t ft_change_output_size = 0;
+    uint64_t ft_change_sats = 0;
     if (emit_ft_change) {
         chain::token_data_t const sample = chain::make_fungible(category_id, ft_change);
         ft_change_output_size = p2pkh_output_size(chain::token_data_opt{sample});
+        ft_change_sats = token_dust_for(sample);
     }
 
     uint64_t carried_nft_output_size = 0;
+    uint64_t carried_nft_sats = 0;
     for (auto const& nft : carried_nfts) {
         chain::token_data_t const sample = chain::make_non_fungible(
             category_id, nft.capability, nft.commitment
@@ -792,7 +798,13 @@ create_token_transfer(token_transfer_params const& params) {
         carried_nft_output_size += p2pkh_output_size(
             chain::token_data_opt{sample}
         );
+        carried_nft_sats += token_dust_for(sample);
     }
+
+    uint64_t const outputs_bch_non_change =
+        params.satoshis                                                    // destination
+        + ft_change_sats
+        + carried_nft_sats;
 
     uint64_t const size_no_change = base_tx_size
         + n_inputs * approx_input_size
@@ -865,7 +877,7 @@ create_token_transfer(token_transfer_params const& params) {
     // FT change goes to the token change address, as a pure FT output.
     if (emit_ft_change) {
         outputs.emplace_back(
-            per_token_output_sats,
+            ft_change_sats,
             p2pkh(*token_change_addr),
             chain::token_data_opt{chain::make_fungible(category_id, ft_change)}
         );
@@ -874,14 +886,16 @@ create_token_transfer(token_transfer_params const& params) {
     // Each carried NFT becomes its own output so the change outputs are
     // "clean" (one NFT per output, matching wallet conventions).
     for (auto const& nft : carried_nfts) {
+        chain::token_data_t token = chain::make_non_fungible(
+            category_id,
+            nft.capability,
+            nft.commitment
+        );
+        uint64_t const dust = token_dust_for(token);
         outputs.emplace_back(
-            per_token_output_sats,
+            dust,
             p2pkh(*token_change_addr),
-            chain::token_data_opt{chain::make_non_fungible(
-                category_id,
-                nft.capability,
-                nft.commitment
-            )}
+            chain::token_data_opt{std::move(token)}
         );
     }
 
@@ -991,10 +1005,6 @@ create_token_burn(token_burn_params const& params) {
         return chain::script{chain::script::to_pay_public_key_hash_pattern(addr.hash20())};
     };
 
-    if (params.satoshis < (remaining_ft > 0 || keep_nft ? token_dust_limit : bch_dust_limit)) {
-        return std::unexpected(kth::error::insufficient_amount);
-    }
-
     chain::token_data_opt remaining_payload{};
     if (remaining_ft > 0 && keep_nft) {
         remaining_payload = chain::make_both(
@@ -1011,6 +1021,14 @@ create_token_burn(token_burn_params const& params) {
             chain::get_nft(td).capability,
             chain::get_nft(td).commitment
         );
+    }
+
+    // Output 0 needs the dust of what it still carries.
+    uint64_t const min_satoshis = remaining_payload.has_value()
+        ? token_dust_for(*remaining_payload)
+        : bch_dust_limit;
+    if (params.satoshis < min_satoshis) {
+        return std::unexpected(kth::error::insufficient_amount);
     }
 
     // Snapshot the output-0 size before we move `remaining_payload`
@@ -1201,7 +1219,8 @@ create_nft_collection(nft_collection_params const& params) {
                 params.nfts[j].destination.value_or(params.creator_address),
                 params.nfts[j].commitment,
                 chain::capability_t::none,   // minted NFTs are immutable
-                token_dust_limit);
+                token_dust_for(chain::make_non_fungible(
+                    genesis->category_id, chain::capability_t::none, params.nfts[j].commitment)));
         }
         batches.push_back(std::move(batch));
     }
