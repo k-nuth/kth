@@ -81,3 +81,24 @@ This compares the request and repair paths for one small block with
 deliberate misses. Native high-bandwidth announcements already skip the
 `getdata` request, so the timings should not be read as a comparison of
 unsolicited announcement latency.
+
+## Native Knuth experiment
+
+Enable `node.experimental_block_relay = true` on both BCH nodes. The
+setting defaults to false. The private `kthgraphene` and `kthgrepair`
+protocol is negotiated over TCP on peers with a local high-bandwidth
+compact block slot. Keep `node.compact_blocks_high_bandwidth` enabled.
+Other peers keep their normal announcements.
+
+A receiver provides its mempool size at negotiation. The sending node
+uses it to budget for Bloom false positives, with additional cells for
+estimated missing transactions. A sketch larger than the corresponding
+short ID list is bypassed. Sketch reconstruction tests the header before
+scanning the mempool, limits the number of transactions and sketch cells,
+and requests missing bodies in one bounded repair message. If the sketch
+fails, or repair times out, the node asks for a BIP152 compact block.
+Ordinary block download is available if that request fails.
+
+The native protocol uses salted SipHash fingerprints and its own wire
+format. Run both nodes from this branch. The rebuilt block goes through
+normal admission after the header and Merkle checks.

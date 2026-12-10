@@ -5,6 +5,7 @@
 #include <kth/blockchain/detail/block_chain_internal.hpp>
 
 #include <kth/node/full_node.hpp>
+#include <kth/node/sync/experimental_relay.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -210,13 +211,22 @@ full_node::~full_node() {
             });
     }
 #endif
+#if defined(KTH_CURRENCY_BCH) && ! defined(__EMSCRIPTEN__)
+    if (node_settings_.experimental_block_relay) {
+        sync::register_experimental_relay(network_, chain_);
+        network_.enable_experimental_block_relay();
+    }
+#endif
     // Each newly connected tip, owed to every peer by the sync coordinator, is
     // announced by the peer's own service; to a high-bandwidth compact block
     // peer with the cmpctblock all of them share.
     network_.set_tip_announcement_handler(
         [this](peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced) {
             return sync::announce_tip(chain_.headers(), peer, tip, last_announced,
-                [this](hash_digest const& hash) { return compact_tips_.get(hash); });
+                [this](hash_digest const& hash) { return compact_tips_.get(hash); },
+                [this](peer_session& session, hash_digest const& hash) {
+                    return sync::announce_experimental_block(chain_, session, hash);
+                });
         });
     // The fee filter (BIP133) each peer's service sends on its schedule: the
     // mempool's minimum, rounded as BCHN rounds it, never below the relay

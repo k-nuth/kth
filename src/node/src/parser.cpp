@@ -340,6 +340,10 @@ void add_settings(CLI::App& app, configuration& cfg) {
 #endif
     app.add_option("--node.refresh_transactions",           cfg.node.refresh_transactions);
     app.add_option("--node.compact_blocks_high_bandwidth",  cfg.node.compact_blocks_high_bandwidth);
+#if defined(KTH_CURRENCY_BCH) && ! defined(__EMSCRIPTEN__)
+    app.add_option("--node.experimental_block_relay", cfg.node.experimental_block_relay,
+        "Enable the experimental Graphene block relay on supporting peers.");
+#endif
     app.add_option("--node.ds_proofs",                      cfg.node.ds_proofs_enabled);
 #if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)
     app.add_option("--node.compact_filters",                cfg.node.compact_filters,

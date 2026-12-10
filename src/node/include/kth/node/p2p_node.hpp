@@ -383,6 +383,7 @@ public:
     /// node.compact_blocks_high_bandwidth. Off, every peer is asked for low
     /// bandwidth (sendcmpct(0, 1)). Set before run().
     void set_compact_high_bandwidth(bool enabled);
+    void enable_experimental_block_relay() { experimental_block_relay_ = true; }
 
     // Manual connections
     // -------------------------------------------------------------------------
@@ -805,6 +806,7 @@ private:
     sync::compact_block_receiver* compact_blocks_{nullptr};
 
     bool compact_high_bandwidth_{true};
+    bool experimental_block_relay_{false};
 
     // Peers choose what goes in here, so it is bounded and its membership test
     // is constant time. Beyond the bound new hashes are refused and the refusal

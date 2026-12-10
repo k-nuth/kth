@@ -37,6 +37,11 @@
 #include <asio/as_tuple.hpp>
 #include <asio/use_awaitable.hpp>
 
+namespace kth::node::sync {
+struct relay_peer;
+struct relay_fallback;
+}
+
 namespace kth::network {
 
 using kth::awaitable_expected;
@@ -196,6 +201,14 @@ public:
             domain::message::serialize(version_.load(), message, protocol_magic_));
     }
 
+    /// Queue a data reply from the read strand without waiting on the peer.
+    template <typename Message>
+    [[nodiscard]]
+    bool try_send_data(Message const& message) {
+        return !stopped() && data_outbound_.try_send(
+            domain::message::serialize(version_.load(), message, protocol_magic_));
+    }
+
     /// Send raw bytes to the peer as control traffic.
     ::asio::awaitable<code> send_raw(data_chunk data);
 
@@ -206,6 +219,10 @@ public:
     }
 
     bool is_websocket() const;
+
+    /// Native experimental relay state stays on the peer strand.
+    std::shared_ptr<node::sync::relay_peer>& experimental_relay() { return experimental_relay_; }
+    std::shared_ptr<node::sync::relay_fallback>& experimental_fallback() { return experimental_fallback_; }
 
 
     // -------------------------------------------------------------------------
@@ -660,6 +677,8 @@ private:
 
     // BIP152: the high-bandwidth flag of the peer's last sendcmpct, version 1
     std::atomic<bool> prefers_compact_blocks_{false};
+    std::shared_ptr<node::sync::relay_peer> experimental_relay_;
+    std::shared_ptr<node::sync::relay_fallback> experimental_fallback_;
 
     // Buffers (only accessed from read_loop, no synchronization needed)
     data_chunk heading_buffer_;

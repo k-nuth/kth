@@ -1,0 +1,57 @@
+// Copyright (c) 2016-present Knuth Project developers.
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef KTH_NODE_SYNC_EXPERIMENTAL_RELAY_HPP
+#define KTH_NODE_SYNC_EXPERIMENTAL_RELAY_HPP
+
+#include <span>
+#include <string_view>
+
+#include <asio/awaitable.hpp>
+
+#include <kth/infrastructure/utility/byte_reader.hpp>
+#include <kth/infrastructure/utility/byte_writer.hpp>
+#include <kth/network/define.hpp>
+
+namespace kth::blockchain { class block_chain; }
+namespace kth::network { class peer_session; struct raw_message; }
+namespace kth::node { class p2p_node; }
+
+namespace kth::node::sync {
+
+constexpr size_t relay_max_payload = 8 * 1024 * 1024;
+
+template <bool Repair = false>
+struct graph_command {
+    static constexpr std::string_view command = Repair ? "kthgrepair" : "kthgraphene";
+    data_chunk payload;
+
+    static expect<graph_command> from_data(byte_reader& reader, uint32_t) {
+        if (reader.remaining_size() == 0 || reader.remaining_size() > relay_max_payload) {
+            return std::unexpected(error::invalid_compact_block);
+        }
+        auto const body = reader.read_remaining_bytes();
+        return graph_command{data_chunk(body->begin(), body->end())};
+    }
+
+    size_t serialized_size(uint32_t) const noexcept { return payload.size(); }
+    expect<void> to_data(byte_writer& writer, uint32_t) const noexcept {
+        return writer.write_bytes(payload);
+    }
+};
+
+using relay_command = graph_command<>;
+using repair_command = graph_command<true>;
+
+inline relay_command relay_hello() { return {{0, 1}}; }
+relay_command begin_relay_negotiation(network::peer_session& peer);
+
+void observe_relay_fallback(network::peer_session& peer, network::raw_message const& raw);
+KN_API void register_experimental_relay(p2p_node& network, blockchain::block_chain& chain);
+::asio::awaitable<bool> announce_experimental_block(blockchain::block_chain& chain,
+    network::peer_session& peer, hash_digest const& tip);
+
+} // namespace kth::node::sync
+
+#endif // KTH_NODE_SYNC_EXPERIMENTAL_RELAY_HPP
