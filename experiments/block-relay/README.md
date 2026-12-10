@@ -96,15 +96,18 @@ over TCP on peers with a local high-bandwidth compact block slot. Keep
 announcements.
 
 The sender transmits transaction announcements as incremental,
-generation-scoped offers for negotiated peers. The recipient uses the same
-transaction relay as for an ordinary `inv` to fetch missing bodies. The recipient acknowledges slots when it has pinned the
-transaction bodies, including bodies admitted after the offer. Pinning is
-bounded to 8 MiB of serialized transactions per peer and the window can
-hold up to 200,000 slots. The native format chooses between a bitmap and
-CompactSize-encoded gaps, includes bodies outside the acknowledged set,
-and declines the experimental format when the selection alone would cost
-more than BIP152 short IDs. At rollover, a late block referencing a released
-generation falls back to BIP152.
+generation-scoped offers for negotiated peers, in batches of at most 5,000
+transaction IDs on the existing announcement schedule. The recipient uses
+the same transaction relay as for an ordinary `inv` to fetch missing bodies.
+It acknowledges slots as it pins the transaction bodies, including those
+admitted after the offer. Pinning is bounded to 32 MiB of serialized
+transactions per peer. The window can hold up to 200,000 slots. The native format chooses between a bitmap and
+CompactSize-encoded gaps. It includes bodies outside the acknowledged set
+when the complete announcement is at most 16 KiB larger than its
+coinbase-only BIP152 equivalent. This fixed experimental margin bounds the
+cost of sending a transaction the receiver may already have from another
+peer. At rollover, a late block referencing a released generation falls
+back to BIP152.
 
 This native protocol is distinct from the original Python replay. It uses
 the node's existing wire transaction serialization and sends the rebuilt

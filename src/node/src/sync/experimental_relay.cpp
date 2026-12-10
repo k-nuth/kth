@@ -19,6 +19,7 @@
 #include <kth/domain/message/block.hpp>
 #include <kth/domain/message/header.hpp>
 #include <kth/domain/message/get_data.hpp>
+#include <kth/infrastructure/message/message_tools.hpp>
 #include <kth/infrastructure/utility/pseudo_random.hpp>
 #include <kth/node/detail/header_ingest.hpp>
 #include <kth/node/p2p_node.hpp>
@@ -173,8 +174,12 @@ constexpr uint8_t block_announcement = 3;
 constexpr uint8_t bitmap_selection = 0;
 constexpr uint8_t gap_selection = 1;
 constexpr size_t max_inventory_slots = 200'000;
-constexpr size_t max_offer_slots = 5'000;
-constexpr size_t max_retained_bytes = 8 * 1024 * 1024;
+constexpr size_t max_retained_bytes = 32 * 1024 * 1024;
+
+// Without a bandwidth estimate, limit how much extra data we speculate on.
+constexpr size_t extra_bytes_over_compact = 16 * 1024;
+constexpr size_t short_id_bytes = 6;
+constexpr size_t shared_fields_size = 1 + 4 + 8 + 4 + 4 + 1;
 
 constexpr size_t bitmap_size(size_t count) { return (count + 7) / 8; }
 
@@ -212,7 +217,7 @@ void acknowledge_offer(blockchain::block_chain& chain, network::peer_session& pe
     auto const generation = reader.read_little_endian<uint64_t>();
     auto const offset = reader.read_little_endian<uint32_t>();
     auto const count = reader.read_little_endian<uint32_t>();
-    if (!generation || !offset || !count || *count == 0 || *count > max_offer_slots
+    if (!generation || !offset || !count || *count == 0 || *count > relay_inventory_batch_size
             || *offset > max_inventory_slots - *count
             || reader.remaining_size() != size_t(*count) * hash_size) {
         return;
@@ -257,7 +262,7 @@ void record_ack(relay_peer& state, byte_reader& reader) {
     auto const offset = reader.read_little_endian<uint32_t>();
     auto const count = reader.read_little_endian<uint32_t>();
     if (!generation || *generation != state.offered_generation || !offset || !count
-            || *count > max_offer_slots || *offset > state.offered.size()
+            || *count > relay_inventory_batch_size || *offset > state.offered.size()
             || *count > state.offered.size() - *offset) {
         return;
     }
@@ -370,7 +375,7 @@ void acknowledge_relay_admissions(network::peer_session& peer,
     std::ranges::sort(slots);
     for (auto first = slots.begin(); first != slots.end();) {
         auto const offset = *first;
-        auto const last = std::lower_bound(first, slots.end(), offset + max_offer_slots);
+        auto const last = std::lower_bound(first, slots.end(), offset + relay_inventory_batch_size);
         auto const count = *(last - 1) - offset + 1;
         data_chunk bitmap(bitmap_size(count));
         for (auto cursor = first; cursor != last; ++cursor) {
@@ -388,12 +393,16 @@ void acknowledge_relay_admissions(network::peer_session& peer,
     }
 }
 
+bool relay_inventory_negotiated(network::peer_session& peer) {
+    auto const& state = peer.experimental_relay();
+    return state && state->negotiated && peer.prefers_compact_blocks();
+}
+
 bool offer_relay_inventory(network::peer_session& peer, std::span<hash_digest const> txids) {
-    auto const& handle = peer.experimental_relay();
-    if (!handle || !handle->negotiated || !peer.prefers_compact_blocks() || txids.empty() || txids.size() > max_offer_slots) {
+    if (!relay_inventory_negotiated(peer) || txids.empty() || txids.size() > relay_inventory_batch_size) {
         return false;
     }
-    auto& state = *handle;
+    auto& state = *peer.experimental_relay();
     auto const reset = txids.size() > max_inventory_slots - state.offered.size();
     auto const generation = reset ? pseudo_random::generate<uint64_t>() : state.offered_generation;
     auto const offset = reset ? 0u : static_cast<uint32_t>(state.offered.size());
@@ -433,7 +442,7 @@ hash_list transactions_in_relay_offer(network::peer_session& peer, network::raw_
         return {};
     }
     auto const count = reader.read_little_endian<uint32_t>();
-    if (!count || *count > max_offer_slots || reader.remaining_size() != size_t(*count) * hash_size) {
+    if (!count || *count > relay_inventory_batch_size || reader.remaining_size() != size_t(*count) * hash_size) {
         return {};
     }
     hash_list txids;
@@ -508,42 +517,59 @@ void register_experimental_relay(p2p_node& network, blockchain::block_chain& cha
         co_return false;
     }
 
+    auto const short_ids = transactions.size() - 1;
+    auto const short_ids_size = short_id_bytes * short_ids;
+    // The common header and coinbase cancel out. BIP152 also sends its
+    // nonce, two CompactSize counts and the coinbase's differential index.
+    auto const compact_fields_size = 8 + infrastructure::message::variable_uint_size(short_ids) + 2;
+    auto const payload_budget = compact_fields_size + short_ids_size + extra_bytes_over_compact;
+    size_t body_size = shared_fields_size;
     std::vector<uint32_t> positions;
-    positions.reserve(transactions.size() - 1);
+    positions.reserve(short_ids);
     std::vector<transaction const*> inline_tx{&transactions.front()};
+    uint32_t slots = 0;
     for (auto const& tx : std::span{transactions}.subspan(1)) {
         auto const found = state.acknowledged.find(tx.hash());
         if (found == state.acknowledged.end()) {
+            auto const length = tx.serialized_size(true);
+            if (length > payload_budget - body_size) {
+                co_return false;
+            }
+            body_size += length;
             inline_tx.push_back(&tx);
         } else {
+            slots = std::max(slots, found->second + 1);
             positions.push_back(found->second);
         }
     }
     if (positions.empty()) {
         co_return false;
     }
-    std::ranges::sort(positions);
-    auto const slots = positions.back() + 1;
+
     auto const dense_size = bitmap_size(slots);
+    // Each gap costs at least one byte. Dense inventories can build the
+    // bitmap directly, without sorting the positions of all block entries.
     data_chunk gaps;
-    uint32_t next = 0;
-    for (auto const position : positions) {
-        auto const gap = position - next;
-        next = position + 1;
-        if (gap < 253) {
-            gaps.push_back(static_cast<uint8_t>(gap));
-        } else {
+    if (positions.size() < dense_size) {
+        std::ranges::sort(positions);
+        gaps.reserve(positions.size());
+        uint32_t next = 0;
+        for (auto const position : positions) {
+            auto const gap = position - next;
+            next = position + 1;
             auto const start = gaps.size();
-            gaps.resize(start + (gap <= 0xffff ? 3 : 5));
+            gaps.resize(start + infrastructure::message::variable_uint_size(gap));
             byte_writer writer(std::span{gaps}.subspan(start));
             (void)writer.write_variable_little_endian(gap);
-        }
-        if (gaps.size() >= dense_size) {
-            break;
+            if (gaps.size() >= dense_size) {
+                break;
+            }
         }
     }
-    bool const use_gaps = gaps.size() < dense_size;
-    if (std::min(dense_size, gaps.size()) + 17 >= 6 * (transactions.size() - 1)) {
+    bool const use_gaps = !gaps.empty() && gaps.size() < dense_size;
+    auto const selection_size = use_gaps ? gaps.size() : dense_size;
+    if (selection_size + shared_fields_size > short_ids_size + compact_fields_size
+            || selection_size > payload_budget - body_size) {
         co_return false;
     }
 

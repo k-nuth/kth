@@ -787,7 +787,11 @@ void message_dispatcher::set_tx_announcement_handler(detail::tx_announcement_sou
 
 ::asio::awaitable<void> message_dispatcher::announce_transactions(peer_session& peer,
                                                                  detail::tx_announcement_schedule& schedule) {
-    auto const limit = tx_announcement_.limit();
+    auto const limit =
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+        sync::relay_inventory_negotiated(peer) ? sync::relay_inventory_batch_size :
+#endif
+        tx_announcement_.limit();
     std::vector<hash_digest> announced;
     // Batches of the order until one announcement's worth, or its end.
     while (announced.size() < limit) {

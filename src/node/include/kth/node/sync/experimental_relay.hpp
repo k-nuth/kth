@@ -20,6 +20,7 @@ namespace kth::node { class p2p_node; }
 
 namespace kth::node::sync {
 
+constexpr size_t relay_inventory_batch_size = 5'000;
 constexpr size_t relay_max_payload = 8 * 1024 * 1024;
 
 struct relay_command {
@@ -48,6 +49,7 @@ KN_API void register_experimental_relay(p2p_node& network, blockchain::block_cha
 ::asio::awaitable<bool> announce_experimental_block(blockchain::block_chain& chain,
     network::peer_session& peer, hash_digest const& tip);
 
+[[nodiscard]] bool relay_inventory_negotiated(network::peer_session& peer);
 [[nodiscard]] bool offer_relay_inventory(network::peer_session& peer, std::span<hash_digest const> txids);
 hash_list transactions_in_relay_offer(network::peer_session& peer, network::raw_message const& raw);
 void acknowledge_relay_admissions(network::peer_session& peer,

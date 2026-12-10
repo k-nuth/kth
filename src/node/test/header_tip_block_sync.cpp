@@ -3213,8 +3213,12 @@ TEST_CASE("integrated: opted-in Knuth sends a native experimental tip to a suppo
             co_return uint64_t{1000};
         });
     run.network.set_tip_announcement_handler(
-        [&fixture](network::peer_session& session, hash_digest const& hash, std::optional<hash_digest>& last) {
-            return announce_tip(fixture.chain().headers(), session, hash, last, {},
+        [&fixture, &blk](network::peer_session& session, hash_digest const& hash, std::optional<hash_digest>& last) {
+            return announce_tip(fixture.chain().headers(), session, hash, last,
+                [&blk](hash_digest const&) -> ::asio::awaitable<domain::message::compact_block::const_ptr> {
+                    co_return std::make_shared<domain::message::compact_block const>(
+                        domain::message::compact_block::factory_from_block(blk));
+                },
                 [&fixture](network::peer_session& receiver, hash_digest const& tip) {
                     return announce_experimental_block(fixture.chain(), receiver, tip);
                 });
@@ -3245,6 +3249,8 @@ TEST_CASE("integrated: opted-in Knuth sends a native experimental tip to a suppo
     for (auto const& tx : std::span{blk.transactions()}.subspan(1)) {
         txids.push_back(tx.hash());
     }
+    // A dense bitmap also works when acknowledged slots are not in block order.
+    std::ranges::reverse(std::span{txids}.first(txids.size() - 1));
     auto offered = ::asio::co_spawn(peer.session->get_executor(), [&]() -> ::asio::awaitable<bool> {
         co_return offer_relay_inventory(*peer.session, txids);
     }, ::asio::use_future);
@@ -3259,7 +3265,15 @@ TEST_CASE("integrated: opted-in Knuth sends a native experimental tip to a suppo
     CHECK(inventory_reader.read_little_endian<uint32_t>() == 0u);
     CHECK(inventory_reader.read_little_endian<uint32_t>() == tx_count);
     data_chunk accepted((tx_count + 7) / 8, 0xff);
-    accepted.back() = 0x07; // Three accepted slots in the final byte, one inline tx.
+    bool use_compact = false;
+    SECTION("one unacknowledged transaction fits inline") {
+        accepted.back() = 0x07;
+    }
+    SECTION("too many unacknowledged bytes fall back to BIP152") {
+        std::ranges::fill(accepted, 0);
+        accepted.front() = 1;
+        use_compact = true;
+    }
     relay_command ack{data_chunk(1 + 8 + 4 + 4 + accepted.size())};
     byte_writer verified(ack.payload);
     REQUIRE(verified.write_byte(2));
@@ -3276,6 +3290,11 @@ TEST_CASE("integrated: opted-in Knuth sends a native experimental tip to a suppo
     REQUIRE(next_sent(peer, relay_command::command));
 
     peer.session->announce_tip(blk.hash());
+    if (use_compact) {
+        REQUIRE(next_sent(peer, domain::message::compact_block::command));
+        CHECK(run.stop_with({peer.session}, std::chrono::seconds(120)));
+        return;
+    }
     auto const note = next_sent(peer, relay_command::command);
     REQUIRE(note);
     byte_reader reader(note->payload);
