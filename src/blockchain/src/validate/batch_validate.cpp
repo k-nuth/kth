@@ -79,6 +79,7 @@ struct db_prevout {
 // Flags are the per-height consensus flags for the block the tx belongs to.
 struct verify_task {
     transaction const* tx;
+    hash_digest const* txid;
     domain::script_flags_t flags;
     size_t height;   // for diagnostics and per-block SigChecks accounting
 };
@@ -572,7 +573,9 @@ code validate_block_batch(
             return refuse(i, error::coinbase_shape);
         }
 
-        for (auto const& tx : blocks[i]->transactions()) {
+        auto const& transactions = blocks[i]->transactions();
+        for (size_t tx_index = 0; tx_index < transactions.size(); ++tx_index) {
+            auto const& tx = transactions[tx_index];
             if (tx.is_coinbase()) {
 #if defined(KTH_CURRENCY_BCH)
                 if (auto const ec = tx.validate_tokens(block_flags[i]); ec) {
@@ -706,7 +709,7 @@ code validate_block_batch(
 
             // One script-verification unit per transaction (all its inputs share
             // one signature-checker context).
-            tasks.push_back(verify_task{&tx, block_flags[i], height});
+            tasks.push_back(verify_task{&tx, &txids[i][tx_index], block_flags[i], height});
         }
 
         auto const reward = block::subsidy(ticks, height, settings.retarget) + block_fees;
@@ -737,6 +740,18 @@ code validate_block_batch(
     std::vector<code> task_errors(tasks.size(), error::success);
     // Total SigChecks per transaction; each worker writes its own slot (no contention).
     std::vector<size_t> task_sigchecks(tasks.size(), 0);
+
+#if defined(KTH_CURRENCY_BCH)
+    // Historical validation has no use for the current mempool. Near the tip,
+    // only the script result can be reused: the serial phase above always
+    // resolves the block's own inputs and applies its contextual rules.
+    auto const tip = chain.chain_view();
+    auto const try_mempool = tip && blocks.front()->header().previous_block_hash() == tip->tip_hash
+        && chain.mempool_ref().size() != 0;
+#else
+    constexpr bool try_mempool = false;
+#endif
+    std::vector<uint8_t> reused_scripts(try_mempool ? tasks.size() : 0);
 
     // The lowest height a failure has been seen at. A worker skips the tasks
     // of HIGHER blocks once this is set — none of them can be the attributed
@@ -804,6 +819,15 @@ code validate_block_batch(
                 break;
             }
             judged_end = t + workers;
+            if (try_mempool) {
+                auto const entry = chain.get_mempool_transaction(*task.txid);
+                if (entry && entry->script_context && entry->script_context->flags == task.flags
+                    && entry->script_context->prevouts == task.tx->utxos_hash()) {
+                    task_sigchecks[t] = entry->sigchecks;
+                    reused_scripts[t] = 1;
+                    continue;
+                }
+            }
             auto const res = validate_input::verify_transaction(*task.tx, task.flags);
             if (res.first != error::success) {
                 record_failure(t, res.first);
@@ -833,6 +857,9 @@ code validate_block_batch(
                 if (task.height > failed_height.load(std::memory_order_acquire)) {
                     omitted = true;
                     break;
+                }
+                if (try_mempool && reused_scripts[t]) {
+                    continue;
                 }
                 if (task_errors[t] != error::success) {
                     reproduced = true;
@@ -923,6 +950,10 @@ code validate_block_batch(
     if (auto const ec = enforce_sigcheck_limits(
             entries, block_sigcheck_limit, block_tx_sigcheck_limit, over_limit); ec) {
         return refuse(over_limit, ec);
+    }
+    if (try_mempool && spdlog::should_log(spdlog::level::debug)) {
+        auto const reused = std::ranges::count(reused_scripts, uint8_t{1});
+        spdlog::debug("[batch_validate] reused mempool script checks for {}/{} transactions", reused, tasks.size());
     }
     return error::success;
 }

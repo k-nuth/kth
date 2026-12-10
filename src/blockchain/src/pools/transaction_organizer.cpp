@@ -217,9 +217,9 @@ bool transaction_organizer::stop() {
         co_return error::service_stopped;
     }
 
-    auto const sigchecks = co_await validate_attempt(tx);
-    if ( ! sigchecks) {
-        co_return sigchecks.error();
+    auto const scripts = co_await validate_attempt(tx);
+    if ( ! scripts) {
+        co_return scripts.error();
     }
 
     //#########################################################################
@@ -229,12 +229,18 @@ bool transaction_organizer::stop() {
     auto const seen = first_seen.value_or(uint64_t(
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count()));
-    auto const committed = chain_.commit_validated_transaction(mempool_entry{
+    mempool_entry entry{
         tx,
         tx->fees(),
         uint32_t(tx->serialized_size(true)),
-        uint32_t(*sigchecks),
-        seen}, published);
+        uint32_t(scripts->sigchecks),
+        seen};
+#if defined(KTH_CURRENCY_BCH)
+    if (scripts->flags) {
+        entry.script_context = mempool_script_context{*scripts->flags, tx->utxos_hash()};
+    }
+#endif
+    auto const committed = chain_.commit_validated_transaction(std::move(entry), published);
     if (committed) co_return committed;
     //#########################################################################
 
@@ -246,8 +252,10 @@ bool transaction_organizer::stop() {
 
 // The checks admission makes before it records a transaction, shared by
 // organize() and test_accept() so the two cannot drift apart. On success it
-// yields the transaction's sigchecks. The caller holds the admission token.
-awaitable_expected<size_t> transaction_organizer::validate_attempt(transaction_const_ptr tx) {
+// yields the transaction's SigChecks and the flags used to execute its scripts.
+// The caller holds the admission token.
+awaitable_expected<transaction_organizer::admission_scripts>
+transaction_organizer::validate_attempt(transaction_const_ptr tx) {
     // Checks that are independent of chain state.
     auto ec = co_await validator_.check(tx);
 
@@ -265,8 +273,9 @@ awaitable_expected<size_t> transaction_organizer::validate_attempt(transaction_c
     // block populator, and mempool eviction — including mempool_v2's internal
     // has_room_for drop — never needs it). So erase it on every exit after it
     // was created. All erases run while this admission owns the validator token.
-    auto const erase_tx_validation = [this, tx] {
-        chain_.transaction_validations().erase(tx->hash());
+    auto const txid = tx->hash();
+    auto const erase_tx_validation = [this, &txid] {
+        chain_.transaction_validations().erase(txid);
     };
 
     // Checks that are dependent on chain state and prevouts.
@@ -315,9 +324,17 @@ awaitable_expected<size_t> transaction_organizer::validate_attempt(transaction_c
         co_return std::unexpected(ec);
     }
 
-    // Validation is over and nothing reads the entry any more.
+    admission_scripts scripts{*connected, std::nullopt};
+#if defined(KTH_CURRENCY_BCH)
+    // connect() reads this same per-transaction state under the admission token.
+    chain_.transaction_validations().visit(txid, [&](auto const& validation) {
+        if (validation.state) {
+            scripts.flags = validation.state->enabled_flags();
+        }
+    });
+#endif
     erase_tx_validation();
-    co_return *connected;
+    co_return scripts;
 }
 
 // Test acceptance sequence.
@@ -354,9 +371,9 @@ awaitable_expected<size_t> transaction_organizer::test_accept(transaction_const_
         }
     }
 
-    auto const sigchecks = co_await validate_attempt(tx);
-    if ( ! sigchecks) {
-        co_return sigchecks;
+    auto const scripts = co_await validate_attempt(tx);
+    if ( ! scripts) {
+        co_return std::unexpected(scripts.error());
     }
 
     // What admission refuses only when it records the transaction, a step a
@@ -366,12 +383,12 @@ awaitable_expected<size_t> transaction_organizer::test_accept(transaction_const_
         tx,
         tx->fees(),
         uint32_t(tx->serialized_size(true)),
-        uint32_t(*sigchecks),
+        uint32_t(scripts->sigchecks),
         /*time_seen*/ 0});
     if (refused) {
         co_return std::unexpected(refused);
     }
-    co_return sigchecks;
+    co_return scripts->sigchecks;
 }
 
 // Subscription.

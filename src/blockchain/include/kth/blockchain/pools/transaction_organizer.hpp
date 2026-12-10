@@ -89,8 +89,13 @@ protected:
     uint64_t price(transaction_const_ptr tx) const;
 
 private:
+    struct admission_scripts {
+        size_t sigchecks;
+        std::optional<domain::script_flags_t> flags;
+    };
+
     ::asio::awaitable<code> organize_attempt(transaction_const_ptr tx, std::optional<uint64_t> first_seen);
-    awaitable_expected<size_t> validate_attempt(transaction_const_ptr tx);
+    awaitable_expected<admission_scripts> validate_attempt(transaction_const_ptr tx);
 
     // Subscription.
     void notify(transaction_const_ptr tx);
