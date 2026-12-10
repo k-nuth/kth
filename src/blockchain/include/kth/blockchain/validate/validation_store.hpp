@@ -15,18 +15,17 @@
 namespace kth::blockchain {
 
 /// Validator-owned side store of transient per-object validation state, keyed
-/// by object hash. Generic over the value type (block_validation,
-/// transaction_validation, ...); the value carries no consensus/wire identity,
+/// by object hash. Generic over the value type (block_validation); the value
+/// carries no consensus/wire identity,
 /// only the validator's working annotations for one object. It must be
 /// default-constructible because the store materializes a default entry the
 /// first time an object is written.
 ///
 /// The surface is visitation-only: mutate/visit apply a callable to the entry
 /// and never hand out a reference or pointer to it. No internal
-/// synchronization: the owning validator must serialize access. Transaction
-/// admission (including validation-only calls) holds the organizer's channel
-/// token across validation and cleanup. Block validation has its own serialized
-/// path; the stores do not rely on a shared mutex held across suspension.
+/// synchronization: the owning validator must serialize access. Block
+/// validation has its own serialized path; the store does not rely on a shared
+/// mutex held across suspension.
 template <std::default_initializable Validation>
 struct validation_store {
     /// Apply `fn` (taking `Validation&`) to the entry for `hash`, creating a

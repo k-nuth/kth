@@ -51,7 +51,6 @@
 #include <kth/blockchain/populate/populate_chain_state.hpp>
 #include <kth/blockchain/settings.hpp>
 #include <kth/blockchain/validate/block_validation.hpp>
-#include <kth/blockchain/validate/transaction_validation.hpp>
 
 #include <asio/any_io_executor.hpp>
 #include <asio/awaitable.hpp>
@@ -824,11 +823,6 @@ struct KB_API block_chain {
     /// member so the domain value type carries only consensus/wire data.
     block_validation_store& block_validations() const;
 
-    /// Validator-owned side store for transient per-transaction validation
-    /// state, keyed by transaction hash. Replaces the old mutable
-    /// `transaction::validation` member.
-    transaction_validation_store& transaction_validations() const;
-
     /// The unconfirmed-transaction mempool. Owned here; the organizers admit to
     /// it (tx accept) and evict from it (block connect / reorg).
     // A block was connected: drop the transactions it confirmed and any pooled
@@ -1366,7 +1360,6 @@ private:
     // Must be declared before block_organizer_: the organizer's block_pool is
     // constructed with a reference to this store.
     mutable block_validation_store block_validations_;
-    mutable transaction_validation_store transaction_validations_;
 
     blockchain::mempool mempool_;
     // The size limit's state. Read and written only under validation_mutex_,

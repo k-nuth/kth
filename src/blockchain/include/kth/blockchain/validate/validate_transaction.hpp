@@ -17,12 +17,8 @@
 #include <kth/infrastructure/handlers.hpp>
 
 #include <asio/any_io_executor.hpp>
-#include <asio/awaitable.hpp>
-
 
 namespace kth::blockchain {
-
-using kth::awaitable_expected;
 
 // Forward declaration
 struct block_chain;
@@ -36,20 +32,26 @@ struct KB_API validate_transaction {
     void start();
     void stop();
 
+    /// Checks that are independent of chain state.
     [[nodiscard]]
-    ::asio::awaitable<code> check(transaction_const_ptr tx) const;
+    code check(domain::chain::transaction const& tx) const;
 
+    /// Populates the previous outputs of `tx` and runs the checks that depend
+    /// on them and on `state`, the chain state of the next block. Called by
+    /// the one task that sequences transactions, never concurrently.
     [[nodiscard]]
-    ::asio::awaitable<code> accept(transaction_const_ptr tx) const;
+    code accept(domain::chain::transaction const& tx, domain::chain::chain_state const& state) const;
 
     /// Local Knuth policy, called only after consensus validation succeeds.
     [[nodiscard]]
     code check_standardness(transaction_const_ptr const& tx) const;
 
-    // Runs script validation across all inputs; on success yields the tx's
-    // total sigchecks (BCH), which the organizer caches in the mempool entry.
+    /// Script validation of one input whose previous output accept() already
+    /// populated; on success yields the input's sigchecks (BCH). Inputs are
+    /// independent, so several tasks may verify inputs of one transaction at
+    /// the same time.
     [[nodiscard]]
-    awaitable_expected<size_t> connect(transaction_const_ptr tx) const;
+    std::expected<size_t, code> connect_input(domain::chain::transaction const& tx, size_t input_index, domain::script_flags_t flags) const;
 
 protected:
     inline
@@ -58,9 +60,6 @@ protected:
     }
 
 private:
-    // Yields this bucket's sigchecks total, or the first script/validation error.
-    std::expected<size_t, code> connect_inputs_sync(transaction_const_ptr tx, domain::script_flags_t flags, size_t bucket, size_t buckets) const;
-
     // These are thread safe.
     std::atomic<bool> stopped_;
     bool const retarget_;
@@ -68,11 +67,8 @@ private:
 #if defined(KTH_CURRENCY_BCH)
     domain::policy::transaction_standardness_parameters standardness_;
 #endif
-    block_chain const& chain_;
-    executor_type executor_;
-    size_t threads_;
 
-    // Caller must not invoke accept/connect concurrently.
+    // Caller must not invoke accept concurrently.
     populate_transaction transaction_populator_;
 };
 
