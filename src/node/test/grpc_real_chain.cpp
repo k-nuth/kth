@@ -2,9 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-// GetBlock/GetChainInfo against a REAL block_chain (header index, flat-file block
-// store, UTXO-Z) holding real regtest blocks, through the production adapter
-// make_chain_reader(block_chain&). Nothing about the chain is faked.
+// GetBlock/GetChainInfo/SubmitTransaction against a REAL block_chain (header
+// index, flat-file block store, UTXO-Z, mempool) holding real regtest blocks,
+// through the production adapter make_chain_reader(block_chain&). Nothing about
+// the chain is faked.
 
 #include <test_helpers.hpp>
 
@@ -27,6 +28,11 @@ std::string bytes_of(hash_digest const& hash) {
 
 std::string wire_of(domain::chain::block const& block) {
     auto const wire = to_data_chunk(block);
+    return std::string(reinterpret_cast<char const*>(wire.data()), wire.size());
+}
+
+std::string wire_of(domain::chain::transaction const& tx) {
+    auto const wire = to_data_chunk(tx, /*wire*/ true);
     return std::string(reinterpret_cast<char const*>(wire.data()), wire.size());
 }
 
@@ -98,6 +104,112 @@ TEST_CASE("grpc GetBlock serves real connected blocks and refuses everything els
     CHECK(c.block(bytes_of(header_only.hash())).status.error_code() == grpc::StatusCode::NOT_FOUND);
     CHECK(c.block(bytes_of(side.hash())).status.error_code() == grpc::StatusCode::NOT_FOUND);
     CHECK(c.block(bytes_of(null_hash)).status.error_code() == grpc::StatusCode::NOT_FOUND);
+
+    service.stop();
+    service.join();
+}
+
+TEST_CASE("grpc SubmitTransaction admits to the real mempool and says why a transaction is not admitted", "[grpc real]") {
+    test::chain_fixture fixture("grpc_real_submit");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    auto& chain = fixture.chain();
+
+    auto connect = [&](std::vector<domain::chain::block> const& blocks, uint32_t start_height) {
+        auto const added = fixture.organizer().add_headers(headers_of(blocks));
+        REQUIRE(added.headers_added == blocks.size());
+        persist_headers(fixture, blocks, start_height);
+        connect_bodies(fixture, blocks, start_height);
+    };
+
+    // A hundred connected blocks, so the coinbase of block 1 has matured.
+    constexpr uint32_t trunk_len = 100;
+    auto const base_time = uint32_t(zulu_time()) - (trunk_len + 30) * block_spacing;
+    auto const block_time = [&](uint32_t height) { return base_time + height * block_spacing; };
+    std::vector<domain::chain::block> trunk;
+    auto prev = domain::chain::block::genesis_regtest().hash();
+    for (uint32_t h = 1; h <= trunk_len; ++h) {
+        trunk.push_back(test::mine_block(prev, h, block_time(h), 0, {}, 0));
+        prev = trunk.back().hash();
+    }
+    connect(trunk, 1);
+    REQUIRE(chain.chain_view()->connected_tip_height == trunk_len);
+
+    transport_options options;
+    options.port = 0;
+    options.user = "user";
+    options.password = "secret";
+    options.shutdown_grace = std::chrono::milliseconds(200);
+    transport service(options, make_chain_handlers(make_chain_reader(chain),
+        v1::NETWORK_REGTEST, chain.executor()));
+    auto const port = service.start();
+    REQUIRE(port.has_value());
+    client c(*port);
+    auto const submit = [&](domain::chain::transaction const& tx) { return c.submit(wire_of(tx)); };
+    auto const code_of = [&](domain::chain::transaction const& tx) { return submit(tx).status.error_code(); };
+    auto const& mempool = chain.mempool_ref();
+    auto const flags = chain.chain_settings().enabled_flags();
+
+    // Two spends of the same matured coinbase.
+    auto const& coinbase = trunk.front().transactions().front();
+    auto const funds = coinbase.outputs()[0].value();
+    auto const payment = test::spend_p2pkh(coinbase, 0, funds - 1000, flags);
+    auto const rival = test::spend_p2pkh(coinbase, 0, funds - 2000, flags);
+    REQUIRE(payment.hash() != rival.hash());
+
+    // Bytes that are not exactly one transaction never reach the mempool.
+    CHECK(c.submit("").status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(c.submit(wire_of(payment) + std::string(1, '\0')).status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(mempool.size() == 0);
+
+    // A spend of an output neither the chain nor the mempool holds.
+    hash_digest unknown{};
+    unknown[0] = 0x01;
+    domain::chain::input::list ins;
+    ins.emplace_back(domain::chain::output_point{unknown, 0}, domain::chain::script{}, 0xffffffffu);
+    domain::chain::output::list outs;
+    outs.emplace_back(1000u, test::miner_script(), domain::chain::token_data_opt{});
+    outs.emplace_back(1000u, test::miner_script(), domain::chain::token_data_opt{});
+    domain::chain::transaction const orphan{2u, 0u, std::move(ins), std::move(outs)};
+    CHECK(code_of(orphan) == grpc::StatusCode::NOT_FOUND);
+    CHECK(mempool.size() == 0);
+
+    // Admitted, with its hash; and the hash again for the transaction the
+    // mempool already holds.
+    auto const first = submit(payment);
+    REQUIRE(first.status.ok());
+    CHECK(first.response.hash() == bytes_of(payment.hash()));
+    CHECK(mempool.contains(payment.hash()));
+    auto const again = submit(payment);
+    REQUIRE(again.status.ok());
+    CHECK(again.response.hash() == bytes_of(payment.hash()));
+    CHECK(mempool.size() == 1);
+
+    // Another spend of a coin a pooled transaction spends.
+    CHECK(code_of(rival) == grpc::StatusCode::ABORTED);
+    CHECK(mempool.size() == 1);
+    CHECK_FALSE(mempool.contains(rival.hash()));
+
+    // A transaction the node refuses on its merits: a spend of a coinbase that
+    // has not matured, and a coinbase.
+    auto const& young = trunk.back().transactions().front();
+    auto const premature = submit(test::spend_p2pkh(young, 0, young.outputs()[0].value() - 1000, flags));
+    CHECK(premature.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(premature.status.error_message().find(code(error::coinbase_maturity).message()) != std::string::npos);
+    CHECK(code_of(test::coinbase_tx(trunk_len + 3, 7, 1000)) == grpc::StatusCode::FAILED_PRECONDITION);
+    CHECK(mempool.size() == 1);
+
+    // A block confirms the payment. Its output is unspent: the chain holds it.
+    std::vector<domain::chain::block> const confirming{
+        test::mine_block(prev, trunk_len + 1, block_time(trunk_len + 1), 0, {payment}, 0)};
+    connect(confirming, trunk_len + 1);
+    REQUIRE(chain.chain_view()->connected_tip_height == trunk_len + 1);
+    CHECK(code_of(payment) == grpc::StatusCode::ALREADY_EXISTS);
+    CHECK(code_of(payment) == grpc::StatusCode::ALREADY_EXISTS);
+    // The rival's coin is spent now, and no block holds the rival.
+    CHECK(code_of(rival) == grpc::StatusCode::NOT_FOUND);
+    // A coinbase a block holds is in the chain all the same.
+    CHECK(code_of(trunk[1].transactions().front()) == grpc::StatusCode::ALREADY_EXISTS);
 
     service.stop();
     service.join();

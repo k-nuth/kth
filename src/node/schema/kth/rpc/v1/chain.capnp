@@ -7,7 +7,8 @@
 using Cxx = import "/capnp/c++.capnp";
 $Cxx.namespace("kth::rpc::v1");
 
-# Read-only chain API, version 1.
+# Chain API, version 1: reads of the chain and the mempool, and the submission
+# of a transaction to the mempool.
 #
 # This is Cap'n Proto RPC: clients obtain the bootstrap `Gateway`, call `login`
 # with the node's rpc.user/rpc.password (or the generated cookie), and use the
@@ -37,6 +38,21 @@ enum ErrorCode {
   # The credentials were wrong.
   internal @5;
   # The node failed in a way that is not the caller's fault.
+
+  # The rest are answers of submitTransaction only: the transaction was
+  # understood, and the mempool does not hold it.
+  missingInputs @6;
+  # An input is not an unspent output this node knows: it never existed, its
+  # transaction has not reached this node, or it is already spent by a
+  # confirmed transaction. Also the answer for a confirmed transaction whose
+  # outputs are all spent, which the node can no longer tell apart.
+  alreadyInChain @7;
+  # A block of the active chain already holds the transaction.
+  mempoolConflict @8;
+  # The mempool holds a different transaction that spends one of its inputs.
+  rejected @9;
+  # The transaction is invalid, or against this node's policy; `message` says
+  # which rule.
 }
 
 struct Error {
@@ -103,6 +119,18 @@ struct TransactionResult {
   }
 }
 
+struct SubmittedTransaction {
+  hash @0 :Hash;
+  # Hash of the transaction, which the mempool now holds.
+}
+
+struct SubmitTransactionResult {
+  union {
+    ok @0 :SubmittedTransaction;
+    error @1 :Error;
+  }
+}
+
 interface Chain $Cxx.allowCancellation {
   # Dropping a call, or closing the connection, cancels the node-side work.
   getChainInfo @0 () -> (result :ChainInfoResult);
@@ -113,6 +141,17 @@ interface Chain $Cxx.allowCancellation {
   getTransaction @2 (hash :Hash) -> (result :TransactionResult);
   # Currently answers from the mempool; confirmed lookup by hash is reported as
   # notFound until the node has a transaction index (see docs/capnproto-rpc.md).
+
+  submitTransaction @3 (wire :Data) -> (result :SubmitTransactionResult);
+  # Validates a transaction and admits it to the mempool, from where it is
+  # relayed and mined. `wire` is exactly one transaction in its peer-to-peer
+  # wire serialization, not hexadecimal; anything else is invalidArgument.
+  # Answers `ok` once the mempool holds the transaction, also when it already
+  # did, so sending it again is safe. Otherwise the error says why not:
+  # missingInputs, alreadyInChain, mempoolConflict or rejected are verdicts on
+  # the transaction; unavailable (the node is stopping, or the call was
+  # cancelled) and resourceExhausted say nothing about it, and it can be sent
+  # again. Dropping the call does not undo an admission already under way.
 }
 
 struct LoginResult {

@@ -2,7 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-// Read-only node query API, served when the node is built with rpc=grpc.
+// Node API, served when the node is built with rpc=grpc: queries of the chain
+// and the mempool, and the submission of a transaction to the mempool.
 //
 // HASH BYTE ORDER. Every `bytes ... hash` field on this API is exactly 32 bytes
 // in the node's internal (wire) order: the bytes SHA-256d produces, which is also
@@ -13,20 +14,37 @@
 // 000000000019d668...8ce26f. A request whose hash is not exactly 32 bytes is
 // rejected with INVALID_ARGUMENT; the server never reverses, pads or truncates.
 //
-// BLOCKS AND TRANSACTIONS are returned in their consensus wire serialization,
-// not re-encoded: parse them with any wire-compatible decoder.
+// BLOCKS AND TRANSACTIONS travel in their consensus wire serialization, not
+// re-encoded and not as hexadecimal: parse and produce them with any
+// wire-compatible codec.
 //
 // STATUS CODES (grpc::StatusCode), the same for every method:
 //   OK                  success.
-//   INVALID_ARGUMENT    malformed request (for instance a hash that is not 32 bytes).
+//   INVALID_ARGUMENT    malformed request (for instance a hash that is not 32
+//                       bytes, or bytes that are not one transaction).
 //   NOT_FOUND           the node does not have the object.
-//   RESOURCE_EXHAUSTED  the server is at its in-flight limit (retry later), or the
-//                       result is larger than the server's response limit.
+//   RESOURCE_EXHAUSTED  the server is at its in-flight limit (retry later), the
+//                       request is larger than the server's request limit, or the
+//                       result is larger than its response limit.
 //   UNAUTHENTICATED     missing or wrong `authorization` metadata.
 //   UNAVAILABLE         the node is shutting down or its chain is not serving.
 //   ABORTED             the chain tip moved while the answer was assembled; retry.
 //   CANCELLED           the client (or the server, on shutdown) cancelled the call.
 //   INTERNAL            the chain reported an unexpected failure; the message says which.
+//
+// SubmitTransaction also answers with a verdict on the transaction itself. It
+// was understood, and the mempool does not hold it:
+//   NOT_FOUND            an input is not an unspent output this node knows: it
+//                        never existed, its transaction has not reached this
+//                        node, or it is already spent by a confirmed transaction.
+//   ALREADY_EXISTS       a block of the active chain already holds the transaction.
+//   ABORTED              the mempool holds a different transaction that spends
+//                        one of its inputs. Sending the same bytes again cannot
+//                        succeed while that one is there.
+//   FAILED_PRECONDITION  the transaction is invalid, or against this node's
+//                        policy; the message says which rule.
+// UNAVAILABLE, CANCELLED and RESOURCE_EXHAUSTED say nothing about the
+// transaction: it can be sent again.
 //
 // Compatibility: fields are only ever added; numbers are never reused. The
 // package is versioned in its name (v1).
@@ -47,6 +65,12 @@ service NodeService {
   // yet: until it does, only the mempool is searched, and NOT_FOUND says so in
   // its message.
   rpc GetTransaction(GetTransactionRequest) returns (GetTransactionResponse);
+
+  // Validate a transaction and admit it to the mempool, from where it is
+  // relayed and mined. Answers OK with its hash once the mempool holds it, also
+  // when it already did, so sending it again is safe. Cancelling the call does
+  // not undo an admission already under way.
+  rpc SubmitTransaction(SubmitTransactionRequest) returns (SubmitTransactionResponse);
 }
 
 enum Network {
@@ -100,6 +124,18 @@ message GetTransactionResponse {
   // Present when the transaction is confirmed; absent when it is only in the
   // mempool.
   Confirmation confirmation = 2;
+}
+
+message SubmitTransactionRequest {
+  // Exactly one transaction in consensus wire serialization, with nothing after
+  // it. Not hexadecimal.
+  bytes raw_transaction = 1;
+}
+
+message SubmitTransactionResponse {
+  // Hash of the transaction, which the mempool now holds: 32 bytes, internal
+  // byte order (see the file comment).
+  bytes hash = 1;
 }
 
 message Confirmation {
