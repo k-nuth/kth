@@ -3,7 +3,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <kth/node/p2p_node.hpp>
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
 #include <kth/node/sync/experimental_relay.hpp>
+#endif
 
 #include <kth/node/detail/block_announcements.hpp>
 #include <kth/node/detail/outbound_connections.hpp>
@@ -790,7 +792,9 @@ void message_dispatcher::set_tx_announcement_handler(detail::tx_announcement_sou
     // Batches of the order until one announcement's worth, or its end.
     while (announced.size() < limit) {
         auto const batch = co_await tx_announcement_.admitted_after(schedule.cursor(), limit);
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
         sync::acknowledge_relay_admissions(peer, batch.entries);
+#endif
         auto const complete = batch.entries.size() < limit;
         schedule.take(batch, complete, peer.tx_inventory(), limit, announced);
         if (complete) {
@@ -813,9 +817,12 @@ void message_dispatcher::set_tx_announcement_handler(detail::tx_announcement_sou
     }
     spdlog::trace("[dispatcher] Announcing {} transaction(s) to [{}]", inv->inventories().size(),
         peer.authority());
-    if (!sync::offer_relay_inventory(peer, announced)) {
-        (void)co_await peer.send(*inv);
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+    if (sync::offer_relay_inventory(peer, announced)) {
+        co_return;
     }
+#endif
+    (void)co_await peer.send(*inv);
 }
 
 void message_dispatcher::register_handler(std::string_view command, message_handler_fn handler) {
@@ -1016,7 +1023,9 @@ bool p2p_node::observe_block_message(peer_session::ptr const& peer, raw_message 
         return true;
     }
     if (command == domain::message::compact_block::command) {
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
         sync::observe_relay_fallback(*peer, raw);
+#endif
         // BIP152 announcement. Once the node is caught up it rebuilds the
         // block from its mempool, and the header then stays out of the
         // ingest: it would open a download of the block being rebuilt. One
@@ -1788,11 +1797,13 @@ select_channel<peer_notification>& p2p_node::peer_events() {
             continue;
         }
 
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
         // A shared-inventory offer carries the usual transaction announcements
         // in the same frame. The served handler records its generation and ACK.
         if (command == sync::relay_command::command) {
             announce_transactions_from_peer(peer, sync::transactions_in_relay_offer(*peer, raw), relay_backlog);
         }
+#endif
 
         // Dispatch message through handlers
         bool should_continue = co_await dispatcher_.dispatch(*peer, raw);
@@ -2259,9 +2270,11 @@ void p2p_node::wake_status_task() noexcept {
                             bool const high_bandwidth = compact_high_bandwidth_
                                 && co_await manager_.take_compact_slot(peer, max_high_bandwidth_compact_peers);
                             co_await peer->send(domain::message::send_compact(high_bandwidth, 1));
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
                             if (experimental_block_relay_ && high_bandwidth && !peer->is_websocket()) {
                                 co_await peer->send(sync::begin_relay_negotiation(*peer));
                             }
+#endif
                         }
 
                         // Send success response to caller

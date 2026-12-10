@@ -57,7 +57,9 @@
 #include <kth/node/detail/header_ingest.hpp>
 #include <kth/node/detail/p2p_node_test_seam.hpp>
 #include <kth/node/sync/compact_blocks.hpp>
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
 #include <kth/node/sync/experimental_relay.hpp>
+#endif
 #include <kth/node/sync/tip_announcement.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sync/orchestrator.hpp>
@@ -3082,6 +3084,7 @@ TEST_CASE("integrated: the bodies past the checkpoint are asked for after a swit
     CHECK(fixture.organizer().header_tip_hash() == heavy.back().hash());
 }
 
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
 TEST_CASE("integrated: experimental relay negotiates and admits a block on its normal path",
           "[header_tip][integration][experimental_relay]") {
     bool corrupt = false;
@@ -3298,3 +3301,4 @@ TEST_CASE("integrated: opted-in Knuth sends a native experimental tip to a suppo
 
     CHECK(run.stop_with({peer.session}, std::chrono::seconds(120)));
 }
+#endif

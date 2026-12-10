@@ -168,7 +168,6 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     src/sync/reorg.cpp
     src/sync/tip_announcement.cpp
     src/sync/compact_blocks.cpp
-    src/sync/experimental_relay.cpp
 
     # Mining helpers shared by the JSON-RPC server and other template consumers.
     src/mining/job_store.cpp
@@ -379,6 +378,11 @@ endif()
 
 # Serving wallets that load a bloom filter (BIP37). An optional feature: built
 # only when asked for (docs/optional-features.md).
+if(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+  target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+  target_sources(${PROJECT_NAME} PRIVATE src/sync/experimental_relay.cpp)
+endif()
+
 if(KTH_WITH_BLOOM_FILTERS AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_WITH_BLOOM_FILTERS)
   target_sources(${PROJECT_NAME} PRIVATE

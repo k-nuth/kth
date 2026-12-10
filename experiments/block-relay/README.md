@@ -86,7 +86,10 @@ unsolicited announcement latency.
 
 ## Native Knuth experiment
 
-Enable `node.experimental_block_relay = true` on both BCH nodes. The
+Build both native BCH nodes with the Conan option
+`-o '&:experimental_block_relay=True'` (CMake
+`-DKTH_WITH_EXPERIMENTAL_BLOCK_RELAY=ON`). The build option defaults to
+`False`. Then enable `node.experimental_block_relay = true` on both nodes. The
 setting defaults to false. The private `kthinvrelay` protocol is negotiated
 over TCP on peers with a local high-bandwidth compact block slot. Keep
 `node.compact_blocks_high_bandwidth` enabled. Other peers keep their normal
