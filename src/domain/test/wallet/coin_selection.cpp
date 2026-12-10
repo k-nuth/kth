@@ -1193,6 +1193,25 @@ TEST_CASE("create_tx_template still accepts ratios inside the tolerance that fit
     REQUIRE(amounts[2] == 35882);
 }
 
+TEST_CASE("create_tx_template accepts earlier shares that take the whole change", "[coin_selection]") {
+    // Change of 89706. Shares of 0.5 and 0.5 are 44853 each and take all of
+    // it, which leaves 0 for the last share. That is not a wrap.
+    std::vector<utxo> utxos = { make_bch_utxo(100000) };
+    std::vector<payment_address> change_addrs = {test_address(), test_address(), test_address()};
+    std::vector<double> ratios = {0.5, 0.5, 0.0};
+
+    auto result = create_tx_template(
+        utxos, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::manual);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(amounts.size() == 3);
+    REQUIRE(amounts[0] == 10000);
+    REQUIRE(amounts[1] == 44853);
+    REQUIRE(amounts[2] == 44853);
+}
+
 TEST_CASE("create_tx_template rejects change ratios summing below 1.0", "[coin_selection]") {
     std::vector<utxo> utxos = {
         make_bch_utxo(100000),
