@@ -8,11 +8,12 @@ from struct import Struct
 from time import perf_counter
 
 from wire import (
-    FULL_BLOCK, MAX_TRANSACTIONS, Reader, RelayError, encode_transactions,
+    FULL_BLOCK, MAX_TRANSACTIONS, Reader, RelayError, add_transport_arguments, encode_transactions,
     hash256, receive, receive_fallback, run_and_print, run_loopback, send,
     serve_fallback, u32, verify_reconstruction,
 )
 
+READY = 0
 HELLO = 1
 ANNOUNCE = 2
 GET_TRANSACTIONS = 3
@@ -174,8 +175,10 @@ def provide_missing(sock, header, payload, by_id):
                 hash256(header) + encode_transactions([by_id[i] for i in identifiers]))
 
 
-def protocol(header, block, mempool, args):
+def endpoints(header, block, mempool, args):
     def sender(sock):
+        # Complete stream setup before starting the timed request.
+        send(sock, READY)
         kind, payload = receive(sock)
         reader = Reader(payload)
         if kind != HELLO:
@@ -213,6 +216,9 @@ def protocol(header, block, mempool, args):
         }
 
     def receiver(sock):
+        if receive(sock) != (READY, b""):
+            raise RelayError("expected ready indication")
+        ready = perf_counter()
         hint_bytes = send(sock, HELLO, u32(len(mempool)))
         kind, payload = receive(sock)
         started = perf_counter()
@@ -238,15 +244,21 @@ def protocol(header, block, mempool, args):
                 path = "repair" if missing else "graphene"
         else:
             raise RelayError("unexpected block message")
+        elapsed = perf_counter()
         return {
             "block": txs,
+            "ready_to_verified_ms": round(1000 * (elapsed - ready), 2),
             "path": path,
             "hint_bytes": hint_bytes,
             "repair_request_bytes": request_bytes,
-            "receiver_ms": round(1000 * (perf_counter() - started), 2),
+            "receiver_ms": round(1000 * (elapsed - started), 2),
         }
 
-    return run_loopback(sender, receiver)
+    return sender, receiver
+
+
+def protocol(header, block, mempool, args):
+    return run_loopback(*endpoints(header, block, mempool, args))
 
 
 def arguments():
@@ -258,6 +270,7 @@ def arguments():
     parser.add_argument("--rows", type=int, default=0, help="override rows per IBLT partition")
     parser.add_argument("--force-sketch", action="store_true", help="send the sketch even if larger than the block")
     parser.add_argument("--fixture", help="JSON file with header, block and mempool")
+    add_transport_arguments(parser)
     args = parser.parse_args()
     if not 0 <= args.rows <= MAX_ROWS or not 0 <= args.estimated_missing <= MAX_TRANSACTIONS:
         parser.error("IBLT budget out of range")
@@ -265,4 +278,4 @@ def arguments():
 
 
 if __name__ == "__main__":
-    run_and_print(protocol, arguments())
+    run_and_print(endpoints, arguments())

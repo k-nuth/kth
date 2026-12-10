@@ -1,9 +1,11 @@
 import unittest
+
+from chipnet_replay import compact_size, parse_block
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from relay import decode_sketch, make_sketch, protocol
-from wire import RelayError, synthetic_fixture
+from wire import Reader, RelayError, hash256, synthetic_fixture
 
 
 class GrapheneRelayTests(unittest.TestCase):
@@ -48,6 +50,21 @@ class GrapheneRelayTests(unittest.TestCase):
         for malformed in (payload[:-1], payload + b"\x00"):
             with self.subTest(length=len(malformed)), self.assertRaises(RelayError):
                 decode_sketch(malformed, mempool)
+
+
+class ChipnetReplayTests(unittest.TestCase):
+    def test_raw_block_framing(self):
+        tx = bytes.fromhex("0100000001") + bytes(32) + bytes.fromhex("ffffffff0100ffffffff01")
+        tx += bytes(8) + bytes.fromhex("015100000000")
+        header = bytes(36) + hash256(tx) + bytes(12)
+        raw = header + bytes([1]) + tx
+        self.assertEqual(parse_block(raw), (header, [tx]))
+        with self.assertRaises(RelayError):
+            parse_block(raw[:-1])
+
+    def test_noncanonical_compactsize(self):
+        with self.assertRaisesRegex(RelayError, "noncanonical"):
+            compact_size(Reader(bytes.fromhex("fd0100")))
 
 
 if __name__ == "__main__":

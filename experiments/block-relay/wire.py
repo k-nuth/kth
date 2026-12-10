@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 import socket
 import struct
+import sys
 from time import perf_counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -209,19 +210,48 @@ def fixture_from_file(filename):
     return header, block, mempool
 
 
-def run_and_print(protocol, args):
+def run_and_print(endpoints, args):
     if args.fixture:
         header, block, mempool = fixture_from_file(args.fixture)
     else:
         header, block, mempool = synthetic_fixture(args.transactions, args.mempool, args.missing)
-    started = perf_counter()
-    sender, receiver = protocol(header, block, mempool, args)
-    if receiver.pop("block") != block:
-        raise RelayError("relay reconstructed a different block")
-    print(json.dumps({
-        "transactions": len(block) - 1,
-        "bip152_short_id_bytes": 6 * (len(block) - 1),
-        "session_ms": round(1000 * (perf_counter() - started), 2),
-        **sender,
-        **receiver,
-    }, indent=2))
+    send_block, receive_block = endpoints(header, block, mempool, args)
+    if args.listen:
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", args.listen))
+            listener.listen(1)
+            print(f"Listening on 127.0.0.1:{args.listen}", file=sys.stderr, flush=True)
+            listener.settimeout(30)
+            for _ in range(args.repeat):
+                sock, _ = listener.accept()
+                with sock:
+                    sock.settimeout(30)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    print(json.dumps(send_block(sock), indent=2), flush=True)
+        return
+    for _ in range(args.repeat):
+        started = perf_counter()
+        if args.connect:
+            with socket.create_connection(("127.0.0.1", args.connect), timeout=30) as sock:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                receiver = receive_block(sock)
+            sender = {}
+        else:
+            sender, receiver = run_loopback(send_block, receive_block)
+        if receiver.pop("block") != block:
+            raise RelayError("relay reconstructed a different block")
+        print(json.dumps({
+            "transactions": len(block) - 1,
+            "bip152_short_id_bytes": 6 * (len(block) - 1),
+            "session_ms": round(1000 * (perf_counter() - started), 2),
+            **sender,
+            **receiver,
+        }, indent=2), flush=True)
+
+
+def add_transport_arguments(parser):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--listen", type=int, metavar="PORT", help="send on a loopback TCP port")
+    mode.add_argument("--connect", type=int, metavar="PORT", help="receive on a loopback TCP port")
+    parser.add_argument("--repeat", type=int, default=1, choices=range(1, 101), metavar="N")
