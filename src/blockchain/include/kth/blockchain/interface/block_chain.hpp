@@ -1222,6 +1222,10 @@ struct KB_API block_chain {
 private:
     using handle = database::data_base::handle;
 
+    friend struct transaction_organizer;
+    [[nodiscard]] code commit_validated_transaction(mempool_entry entry, chain_view_ptr const& expected,
+        std::optional<mempool_script_context> script_context);
+
     // Read the block stored at `pos`, which the index names `hash` at `height`,
     // on the chain's pool. Values only: nothing of the index is read after the
     // caller captured them.

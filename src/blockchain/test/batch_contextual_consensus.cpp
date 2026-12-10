@@ -22,8 +22,10 @@
 #include <kth/blockchain/utxo_builder.hpp>
 #include <kth/blockchain/validate/batch_validate.hpp>
 #include <kth/blockchain/validate/validate_header.hpp>
+#include <kth/blockchain/validate/validate_input.hpp>
 #include <kth/infrastructure/utility/timer.hpp>
 
+#include "../src/validate/batch_diagnostics.hpp"
 #include "regtest_miner.hpp"
 #include "reorg_chain_fixture.hpp"
 
@@ -191,6 +193,130 @@ void store_outputs(chain_fixture& fixture, std::vector<block_const_ptr> const& b
 }
 
 } // namespace
+
+TEST_CASE("batch validation reuses only matching mempool script checks", "[batch_contextual_consensus][mempool_script_checks]") {
+    constexpr auto network = domain::config::network::regtest;
+    blockchain::settings settings(network);
+    chain_fixture fixture("batch_mempool_scripts", settings);
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    auto& node = fixture.chain();
+    batch_chain batch;
+    domain::message::header::list headers;
+    chain::header::list persisted_headers;
+    std::vector<uint64_t> sizes;
+    for (auto const& block : batch.blocks) {
+        headers.push_back(block->header());
+        persisted_headers.push_back(block->header());
+        sizes.push_back(block->serialized_size(0));
+    }
+    REQUIRE(fixture.organizer().add_headers(headers).headers_added == batch.blocks.size());
+    REQUIRE_FALSE(node.organize_headers_batch(persisted_headers, 1));
+    auto const parent_height = uint32_t(batch.blocks.size());
+    auto const parent_index = node.headers().find(batch.blocks.back()->hash());
+    auto states = blockchain::abla_states_for_batch(node, settings, network, 1, sizes, parent_index);
+    REQUIRE(states);
+    store_outputs(fixture, batch.blocks, 1, network, true);
+    REQUIRE(node.publish_transition(database::transition_heights{
+        .last_block_height = parent_height, .utxo_built_height = parent_height},
+        blockchain::abla_records_for(1, *states)) == database::result_code::success);
+    REQUIRE(node.begin_transition());
+    auto const published = node.publish_chain_view(parent_height);
+    node.end_transition();
+    REQUIRE_FALSE(published);
+
+    auto const& funding = batch.coinbase_one();
+    constexpr uint64_t fee = 1000;
+    auto const spend = signed_spend(funding,
+        {chain::output(funding.outputs()[0].value() - fee, miner_script(), {})}, settings.enabled_flags());
+    auto const tx = std::make_shared<domain::message::transaction const>(spend);
+    // Keep the signature but change the amount it commits to.
+    auto const invalid = std::make_shared<domain::message::transaction const>(
+        chain::transaction(spend.version(), spend.locktime(), chain::input::list(spend.inputs()),
+            {chain::output(funding.outputs()[0].value() - fee - 1, miner_script(), {})}));
+    auto const rejected = ::asio::co_spawn(node.executor(), node.submit_transaction(invalid), ::asio::use_future).get();
+    REQUIRE(rejected);
+    CHECK_FALSE(node.mempool_ref().contains(invalid->hash()));
+
+    auto const admitted = ::asio::co_spawn(node.executor(), node.submit_transaction(tx), ::asio::use_future).get();
+    REQUIRE_FALSE(admitted);
+    auto const flags = node.chain_view()->state->enabled_flags();
+    auto const& pool = node.mempool_ref();
+    REQUIRE(pool.verified_script_checks(tx->hash(), *tx, flags) == 1);
+    CHECK_FALSE(pool.verified_script_checks(tx->hash(), *tx, flags ^ domain::machine::script_flags::bch_tokens));
+
+    auto wrong_prevouts = spend;
+    wrong_prevouts.inputs()[0].previous_output().validation.cache =
+        chain::output(funding.outputs()[0].value() - 1, miner_script(), {});
+    CHECK_FALSE(pool.verified_script_checks(tx->hash(), wrong_prevouts, flags));
+
+    auto const original = blockchain::mempool_script_context::capture(*tx, flags);
+    REQUIRE(original);
+    CHECK(original->inline_size == 34);
+    auto other_script = miner_script().bytes();
+    other_script.back() ^= 1;
+    wrong_prevouts.inputs()[0].previous_output().validation.cache =
+        chain::output(funding.outputs()[0].value(), chain::script(std::move(other_script), false), {});
+    CHECK_FALSE(pool.verified_script_checks(tx->hash(), wrong_prevouts, flags));
+
+    // One byte beyond the inline limit must use the complete digest.
+    auto larger = miner_script().bytes();
+    larger.push_back(0x51);
+    wrong_prevouts.inputs()[0].previous_output().validation.cache =
+        chain::output(funding.outputs()[0].value(), chain::script(std::move(larger), false), {});
+    auto const hashed = blockchain::mempool_script_context::capture(wrong_prevouts, flags);
+    REQUIRE(hashed);
+    CHECK(hashed->inline_size == 0);
+    CHECK_FALSE(pool.verified_script_checks(tx->hash(), wrong_prevouts, flags));
+    auto const digest = wrong_prevouts.utxos_hash();
+    CHECK(std::equal(digest.begin(), digest.end(), hashed->prevouts.begin()));
+
+    batch.append({spend}, fee);
+    REQUIRE(fixture.organizer().add_headers({batch.blocks.back()->header()}).headers_added == 1);
+    std::vector<block_const_ptr> const next{batch.blocks.back()};
+    std::vector<hash_list> const txids{next.front()->to_hashes()};
+    auto const validate = [&] {
+        auto const result = blockchain::detail::validate_block_batch(node, settings, network,
+            next, txids, parent_height + 1, nullptr);
+        REQUIRE(result.has_value());
+        return *result;
+    };
+    CHECK(validate() == 1u);
+
+    // A public copy and re-insertion cannot carry admission's proof. An
+    // artificial policy count must not affect consensus verification.
+    auto cached = node.get_mempool_transaction(tx->hash());
+    REQUIRE(cached);
+    cached->sigchecks = max_tx_sigchecks + 1;
+    auto& mutable_pool = node.mempool_ref();
+    REQUIRE(mutable_pool.remove_with_descendants(tx->hash()).size() == 1);
+    REQUIRE(mutable_pool.add(std::move(*cached)));
+    CHECK_FALSE(pool.verified_script_checks(tx->hash(), *tx, flags));
+    CHECK(validate() == 0u);
+    REQUIRE(mutable_pool.remove_with_descendants(tx->hash()).size() == 1);
+    REQUIRE_FALSE(::asio::co_spawn(node.executor(), node.submit_transaction(tx), ::asio::use_future).get());
+    REQUIRE(pool.verified_script_checks(tx->hash(), *tx, flags) == 1);
+
+    auto const& next_header = next.front()->header();
+    auto const check_sibling = [&](chain::transaction const& sibling_spend, uint64_t claimed_fees) {
+        auto candidate = std::make_shared<domain::message::block const>(mine_block(
+            next_header.previous_block_hash(), parent_height + 1, next_header.timestamp(),
+            1, {sibling_spend}, claimed_fees));
+        REQUIRE(node.headers().add(candidate->hash(), candidate->header()).inserted);
+        return blockchain::validate_block_batch(node, settings, network, {candidate}, parent_height + 1);
+    };
+    CHECK(check_sibling(spend, fee + 1) == error::coinbase_value_limit);
+
+    auto const unsigned_spend = chain::transaction(spend.version(), spend.locktime(),
+        {chain::input(spend.inputs()[0].previous_output(), chain::script{}, 0xffffffff)},
+        chain::output::list(spend.outputs()));
+    REQUIRE(unsigned_spend.hash() != tx->hash());
+    unsigned_spend.inputs()[0].previous_output().validation.cache = funding.outputs()[0];
+    auto const expected = blockchain::validate_input::verify_transaction(
+        unsigned_spend, flags).first;
+    REQUIRE(expected);
+    CHECK(check_sibling(unsigned_spend, fee) == expected);
+}
 
 TEST_CASE("batch contextual consensus: transaction versions before and after Descartes (BCHN: Upgrade 9)",
           "[batch_contextual_consensus][tx_version]") {

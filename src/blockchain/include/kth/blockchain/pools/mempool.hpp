@@ -5,6 +5,7 @@
 #ifndef KTH_BLOCKCHAIN_POOLS_MEMPOOL_HPP
 #define KTH_BLOCKCHAIN_POOLS_MEMPOOL_HPP
 
+#include <array>
 #include <atomic>
 #include <concepts>
 #include <cstddef>
@@ -24,6 +25,18 @@
 #include <kth/blockchain/pools/mempool_stats.hpp>
 
 namespace kth::blockchain {
+
+struct mempool_script_context {
+    domain::script_flags_t flags;
+    // One P2PKH output fits in 34 bytes including value and script length.
+    // Zero length tags a digest, distinct from any inline wire encoding.
+    std::array<uint8_t, 34> prevouts{};
+    uint8_t inline_size{};
+
+    static std::optional<mempool_script_context> capture(
+        domain::chain::transaction const& tx, domain::script_flags_t flags);
+    bool operator==(mempool_script_context const&) const = default;
+};
 
 // One unconfirmed transaction plus the policy metadata computed at admission.
 // Holds the tx by shared_ptr (== BCHN CTransactionRef): the pool owns it, and
@@ -115,6 +128,11 @@ struct mempool {
     // Copy a pooled entry (tx + policy metadata) by id, or nullopt if absent.
     std::optional<mempool_entry> entry(hash_digest const& txid) const;
 
+    // Read the SigChecks from admission if the flags and the block's spent
+    // outputs (amounts, scripts and CashTokens) match in input order.
+    [[nodiscard]] std::optional<uint32_t> verified_script_checks(hash_digest const& txid,
+        domain::chain::transaction const& tx, domain::script_flags_t flags) const;
+
     // Read-only graph queries over the pool (mirror BCHN CTxMemPool). `parents`
     // / `children` are the direct in-mempool adjacency (== BCHN depends /
     // spentby); `ancestors` / `descendants` are their transitive closures. All
@@ -174,7 +192,16 @@ private:
     std::vector<hash_digest> parents_of(hash_digest const& txid) const;
     std::vector<hash_digest> children_of(hash_digest const& txid) const;
 
-    mempool_map<hash_digest, mempool_entry, salted_txid_hasher> pool_;
+    friend struct block_chain;
+    // Only the chain's admission commit can attach a script result. Public
+    // entry copies and public add() never carry it.
+    struct pooled_entry : mempool_entry {
+        std::optional<mempool_script_context> script_context;
+    };
+
+    bool add(mempool_entry entry, std::optional<mempool_script_context> context);
+
+    mempool_map<hash_digest, pooled_entry, salted_txid_hasher> pool_;
     mempool_map<outpoint_key, hash_digest, salted_outpoint_hasher> spent_by_;
     mempool_stats stats_;
     std::atomic<uint64_t> generation_{0};

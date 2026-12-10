@@ -2,7 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <kth/blockchain/validate/batch_validate.hpp>
+#include "batch_diagnostics.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +79,7 @@ struct db_prevout {
 // Flags are the per-height consensus flags for the block the tx belongs to.
 struct verify_task {
     transaction const* tx;
+    hash_digest const* txid;
     domain::script_flags_t flags;
     size_t height;   // for diagnostics and per-block SigChecks accounting
 };
@@ -169,26 +170,35 @@ code validate_block_batch(
     std::span<hash_list const> txids,
     size_t start_height,
     batch_rejection& rejection,
-    [[maybe_unused]] database::header_abla_record const* unpublished_parent) {
+    database::header_abla_record const* unpublished_parent) {
+    auto const result = detail::validate_block_batch(chain, settings, network, blocks,
+        txids, start_height, unpublished_parent);
+    if ( ! result) {
+        rejection.block = result.error().block;
+        return result.error().reason;
+    }
+    return error::success;
+}
 
+std::expected<size_t, detail::batch_validation_failure> detail::validate_block_batch(
+    block_chain& chain,
+    settings const& settings,
+    domain::config::network network,
+    std::vector<block_const_ptr> const& blocks,
+    std::span<hash_list const> txids,
+    size_t start_height,
+    [[maybe_unused]] database::header_abla_record const* unpublished_parent) {
     if (blocks.empty()) {
-        return error::success;
+        return 0u;
     }
 
-    // Every refusal leaves through one of these two, so the report cannot drift
-    // from the verdict. `refuse` names the block; `fault` is for a failure that
-    // is not any block's — a store that did not answer, a state that could not
-    // be derived — and names none.
-    auto const refuse = [&rejection](size_t block, code ec) {
-        rejection.block = block;
-        return ec;
+    auto const refuse = [](size_t block, code ec) {
+        return std::unexpected(batch_validation_failure{ec, block});
     };
-    auto const fault = [&rejection](code ec) {
-        rejection.block.reset();
-        return ec;
+    auto const fault = [](code ec) {
+        return std::unexpected(batch_validation_failure{ec, std::nullopt});
     };
 
-    // Headers-first sync has already checked the headers, but not the bodies.
     // Reject malformed transactions and block structure before resolving any
     // prevouts or scheduling script verification.
     if (txids.size() != blocks.size()) {
@@ -572,7 +582,9 @@ code validate_block_batch(
             return refuse(i, error::coinbase_shape);
         }
 
-        for (auto const& tx : blocks[i]->transactions()) {
+        auto const& transactions = blocks[i]->transactions();
+        for (size_t tx_index = 0; tx_index < transactions.size(); ++tx_index) {
+            auto const& tx = transactions[tx_index];
             if (tx.is_coinbase()) {
 #if defined(KTH_CURRENCY_BCH)
                 if (auto const ec = tx.validate_tokens(block_flags[i]); ec) {
@@ -706,7 +718,7 @@ code validate_block_batch(
 
             // One script-verification unit per transaction (all its inputs share
             // one signature-checker context).
-            tasks.push_back(verify_task{&tx, block_flags[i], height});
+            tasks.push_back(verify_task{&tx, &txids[i][tx_index], block_flags[i], height});
         }
 
         auto const reward = block::subsidy(ticks, height, settings.retarget) + block_fees;
@@ -723,7 +735,7 @@ code validate_block_batch(
     // limits in Phase 3 below.
     // -----------------------------------------------------------------------
     if (tasks.empty()) {
-        return error::success;
+        return 0u;
     }
 
     // One in the browser node: the Worker owns validation and no native thread
@@ -737,6 +749,22 @@ code validate_block_batch(
     std::vector<code> task_errors(tasks.size(), error::success);
     // Total SigChecks per transaction; each worker writes its own slot (no contention).
     std::vector<size_t> task_sigchecks(tasks.size(), 0);
+
+#if defined(KTH_CURRENCY_BCH)
+    // Reuse is for a new block at the live tip. A header can already be
+    // accepted when its body arrives, so allow it to be one ahead of the
+    // connected tip. The serial phase always checks the block's own inputs.
+    auto const tip = chain.chain_view();
+    auto const header_tip = chain.headers().active_tip_height();
+    auto const try_mempool = blocks.size() == 1 && tip && header_tip >= 0
+        && size_t(header_tip) <= start_height
+        && blocks.front()->header().previous_block_hash() == tip->tip_hash
+        && chain.synchronization(*tip, header_tip).fresh
+        && chain.mempool_ref().size() != 0;
+#else
+    constexpr bool try_mempool = false;
+#endif
+    std::vector<uint8_t> reused_scripts(try_mempool ? tasks.size() : 0);
 
     // The lowest height a failure has been seen at. A worker skips the tasks
     // of HIGHER blocks once this is set — none of them can be the attributed
@@ -804,6 +832,13 @@ code validate_block_batch(
                 break;
             }
             judged_end = t + workers;
+            if (try_mempool) {
+                if (auto const sigchecks = chain.mempool_ref().verified_script_checks(*task.txid, *task.tx, task.flags)) {
+                    task_sigchecks[t] = *sigchecks;
+                    reused_scripts[t] = 1;
+                    continue;
+                }
+            }
             auto const res = validate_input::verify_transaction(*task.tx, task.flags);
             if (res.first != error::success) {
                 record_failure(t, res.first);
@@ -833,6 +868,9 @@ code validate_block_batch(
                 if (task.height > failed_height.load(std::memory_order_acquire)) {
                     omitted = true;
                     break;
+                }
+                if (try_mempool && reused_scripts[t]) {
+                    continue;
                 }
                 if (task_errors[t] != error::success) {
                     reproduced = true;
@@ -912,8 +950,10 @@ code validate_block_batch(
     // DoS-optimal, which is acceptable on the IBD path.)
     // -----------------------------------------------------------------------
     std::vector<sigcheck_entry> entries;
+    size_t reused = 0;
     entries.reserve(tasks.size());
     for (size_t t = 0; t < tasks.size(); ++t) {
+        reused += try_mempool && reused_scripts[t];
         entries.push_back(sigcheck_entry{
             tasks[t].height - start_height,
             t,   // one task is one transaction
@@ -924,7 +964,10 @@ code validate_block_batch(
             entries, block_sigcheck_limit, block_tx_sigcheck_limit, over_limit); ec) {
         return refuse(over_limit, ec);
     }
-    return error::success;
+    if (try_mempool) {
+        spdlog::debug("[batch_validate] reused mempool script checks for {}/{} transactions", reused, tasks.size());
+    }
+    return reused;
 }
 
 std::expected<parsed_block_batch, batch_parse_failure>
