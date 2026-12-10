@@ -7,7 +7,7 @@ from secrets import token_bytes
 from time import perf_counter
 
 from wire import (
-    FULL_BLOCK, MAX_TRANSACTIONS, Reader, RelayError, encode_transactions,
+    FULL_BLOCK, MAX_TRANSACTIONS, Reader, RelayError, add_transport_arguments, encode_transactions,
     hash256, receive, receive_fallback, run_and_print, run_loopback, send,
     serve_fallback, u32, verify_reconstruction,
 )
@@ -160,10 +160,9 @@ def inventory_offer(txids):
     return generation, slots, generation + u32(len(slots)) + b"".join(slots)
 
 
-def protocol(header, block, mempool, args):
-    generation, slots, offer = inventory_offer(args.inventory)
-
+def endpoints(header, block, mempool, args):
     def sender(sock):
+        generation, slots, offer = inventory_offer(args.inventory)
         offer_bytes = send(sock, OFFER, offer)
         kind, ack = receive(sock)
         if kind != ACK:
@@ -199,6 +198,7 @@ def protocol(header, block, mempool, args):
         if kind != OFFER:
             raise RelayError("expected inventory offer")
         ack, retained, retained_bytes, count = acknowledge(offer, mempool, args.retain_bytes)
+        ready = perf_counter()
         ack_bytes = send(sock, ACK, ack)
         kind, payload = receive(sock)
         started = perf_counter()
@@ -222,15 +222,21 @@ def protocol(header, block, mempool, args):
                 path = "inventory"
         else:
             raise RelayError("unexpected block message")
+        elapsed = perf_counter()
         return {
             "block": txs,
+            "ready_to_verified_ms": round(1000 * (elapsed - ready), 2),
             "path": path,
             "ack_bytes": ack_bytes,
             "retained_bytes": retained_bytes,
-            "receiver_ms": round(1000 * (perf_counter() - started), 2),
+            "receiver_ms": round(1000 * (elapsed - started), 2),
         }
 
-    return run_loopback(sender, receiver)
+    return sender, receiver
+
+
+def protocol(header, block, mempool, args):
+    return run_loopback(*endpoints(header, block, mempool, args))
 
 
 def setup_inventory(args, block):
@@ -259,6 +265,7 @@ def arguments():
     parser.add_argument("--retain-bytes", type=int, default=MAX_RETAINED_BYTES)
     parser.add_argument("--unannounced", type=int, default=0, help="synthetic block transactions absent from the offer")
     parser.add_argument("--reset", action="store_true", help="discard the acknowledged generation before the block")
+    add_transport_arguments(parser)
     args = parser.parse_args()
     if not 0 <= args.retain_bytes <= MAX_RETAINED_BYTES:
         parser.error("--retain-bytes must be between zero and the retention limit")
@@ -268,4 +275,4 @@ def arguments():
 
 
 if __name__ == "__main__":
-    run_and_print(protocol, arguments(), setup_inventory)
+    run_and_print(endpoints, arguments(), setup_inventory)

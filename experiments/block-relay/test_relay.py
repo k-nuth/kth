@@ -1,4 +1,6 @@
 import unittest
+
+from chipnet_replay import compact_size, parse_block
 from types import SimpleNamespace
 
 from relay import acknowledge, inventory_offer, make_announcement, protocol, reconstruct
@@ -57,6 +59,21 @@ class InventoryRelayTests(unittest.TestCase):
         damaged_header = payload[:36] + bytes([payload[36] ^ 1]) + payload[37:]
         with self.assertRaisesRegex(RelayError, "Merkle"):
             reconstruct(damaged_header, generation, count, retained)
+
+
+class ChipnetReplayTests(unittest.TestCase):
+    def test_raw_block_framing(self):
+        tx = bytes.fromhex("0100000001") + bytes(32) + bytes.fromhex("ffffffff0100ffffffff01")
+        tx += bytes(8) + bytes.fromhex("015100000000")
+        header = bytes(36) + hash256(tx) + bytes(12)
+        raw = header + bytes([1]) + tx
+        self.assertEqual(parse_block(raw), (header, [tx]))
+        with self.assertRaises(RelayError):
+            parse_block(raw[:-1])
+
+    def test_noncanonical_compactsize(self):
+        with self.assertRaisesRegex(RelayError, "noncanonical"):
+            compact_size(Reader(bytes.fromhex("fd0100")))
 
 
 if __name__ == "__main__":
