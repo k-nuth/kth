@@ -25,6 +25,11 @@
 
 namespace kth::blockchain {
 
+struct mempool_script_context {
+    domain::script_flags_t flags;
+    hash_digest prevouts;
+};
+
 // One unconfirmed transaction plus the policy metadata computed at admission.
 // Holds the tx by shared_ptr (== BCHN CTransactionRef): the pool owns it, and
 // prevout resolution / queries copy the shared_ptr out (a refcount bump), never
@@ -39,6 +44,10 @@ struct mempool_entry {
     // it admits a relayed or submitted transaction, increasing. Zero for one
     // pooled otherwise (a mempool loaded from disk), which is never announced.
     uint64_t entry_id{0};
+    // Set only by successful script execution at admission. Its SigChecks are
+    // in `sigchecks`; the prevouts digest commits to the spent outputs in input
+    // order, including their amounts, scripts and CashTokens data.
+    std::optional<mempool_script_context> script_context{};
 };
 
 // Aggregate figures over the whole pool (== the BCHN getmempoolinfo fields KTH
