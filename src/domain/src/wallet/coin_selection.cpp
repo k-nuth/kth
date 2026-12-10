@@ -778,15 +778,14 @@ create_tx_template(
     // BCH cost (token_dust_limit each) is not deducted from the change
     // calculation, producing an invalid transaction.
     // See: https://github.com/k-nuth/kth/issues/206
-    auto selection = send_all
-        ? select_utxos_send_all(available_utxos, outputs_size, bch_id)
-        : select_utxos(available_utxos, amount_to_send, outputs_size, bch_id, coin_selection_strategy::clean);
-
     // Inputs that cannot pay the change outputs may still pay the
     // destination alone. The change is planned below from what was selected.
-    if ( !selection && !send_all) {
-        selection = select_utxos(available_utxos, amount_to_send, approx_output_size, bch_id, coin_selection_strategy::clean);
-    }
+    auto const selection = send_all
+        ? select_utxos_send_all(available_utxos, outputs_size, bch_id)
+        : select_utxos(available_utxos, amount_to_send, outputs_size, bch_id, coin_selection_strategy::clean)
+            .or_else([&](std::error_code) {
+                return select_utxos(available_utxos, amount_to_send, approx_output_size, bch_id, coin_selection_strategy::clean);
+            });
 
     if ( !selection) {
         return std::unexpected(selection.error());
