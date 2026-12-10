@@ -714,134 +714,6 @@ std::vector<double> make_change_ratios(size_t change_count) {
     return ratios;
 }
 
-namespace {
-
-struct planned_change {
-    payment_address address;
-    uint64_t amount;
-};
-
-struct change_candidate {
-    payment_address address;
-    double ratio;
-};
-
-// Fee of one destination output plus `n_change` change outputs.
-// base_tx_size already holds the one-byte compact sizes.
-uint64_t fee_for_change(size_t input_count, size_t n_change) {
-    return (base_tx_size
-        + input_count * approx_input_size
-        + (n_change + 1) * approx_output_size) * sats_per_byte;
-}
-
-// Change outputs for the BCH left after `amount_to_send`.
-//
-// The fee counts only outputs this plan keeps. A share below bch_dust_limit
-// is dropped and the fee is estimated again, so those satoshis are not left
-// on an output the transaction does not create. Addresses come off the end
-// while the selected inputs cannot pay the fee. When no share stays at or
-// above the dust limit, one output goes to the first change address if that
-// output clears the limit. The last share is what the earlier shares did not
-// take. If those shares already exceed the change, the result is invalid_change.
-std::expected<std::vector<planned_change>, std::error_code> plan_change(
-    uint64_t selected_bch,
-    size_t input_count,
-    uint64_t amount_to_send,
-    std::vector<payment_address> const& change_addresses,
-    std::vector<double> const& change_ratios
-) {
-    std::vector<change_candidate> active;
-    active.reserve(change_addresses.size());
-    for (size_t i = 0; i < change_addresses.size(); ++i) {
-        active.push_back(change_candidate{change_addresses[i], change_ratios[i]});
-    }
-
-    while (true) {
-        uint64_t fee = fee_for_change(input_count, active.size());
-        while (selected_bch < amount_to_send + fee) {
-            if (active.empty()) {
-                return std::unexpected(error::insufficient_amount);
-            }
-            active.pop_back();
-            fee = fee_for_change(input_count, active.size());
-        }
-        if (active.empty()) {
-            return std::vector<planned_change>{};
-        }
-
-        uint64_t const total_change = selected_bch - amount_to_send - fee;
-        if (active.size() == 1) {
-            if (total_change < bch_dust_limit) {
-                return std::vector<planned_change>{};
-            }
-            return std::vector<planned_change>{
-                planned_change{active.front().address, total_change}
-            };
-        }
-
-        double ratio_sum = 0.0;
-        for (auto const& candidate : active) {
-            ratio_sum += candidate.ratio;
-        }
-
-        struct drafted_share {
-            change_candidate candidate;
-            uint64_t amount;
-        };
-        std::vector<drafted_share> kept;
-        if (ratio_sum > 0.0) {
-            uint64_t accumulated = 0;
-            for (size_t i = 0; i < active.size(); ++i) {
-                uint64_t change_amount = uint64_t(total_change * (active[i].ratio / ratio_sum));
-                if (i + 1 == active.size()) {
-                    if (accumulated > total_change) {
-                        return std::unexpected(error::invalid_change);
-                    }
-                    change_amount = total_change - accumulated;
-                }
-                if (change_amount >= bch_dust_limit) {
-                    kept.push_back(drafted_share{active[i], change_amount});
-                }
-                accumulated += change_amount;
-            }
-        }
-
-        if (kept.size() == active.size()) {
-            std::vector<planned_change> planned;
-            planned.reserve(kept.size());
-            for (auto const& share : kept) {
-                planned.push_back(planned_change{share.candidate.address, share.amount});
-            }
-            return planned;
-        }
-        if ( !kept.empty()) {
-            // Estimate the fee again for the shares that cleared the dust limit.
-            active.clear();
-            active.reserve(kept.size());
-            for (auto const& share : kept) {
-                active.push_back(share.candidate);
-            }
-            continue;
-        }
-
-        // No proportional share stayed payable. One output to the first
-        // change address if that output clears the dust limit.
-        uint64_t const one_fee = fee_for_change(input_count, 1);
-        if (selected_bch < amount_to_send + one_fee) {
-            return std::vector<planned_change>{};
-        }
-        uint64_t const one_change = selected_bch - amount_to_send - one_fee;
-        if (one_change < bch_dust_limit) {
-            return std::vector<planned_change>{};
-        }
-        return std::vector<planned_change>{
-            planned_change{change_addresses.front(), one_change}
-        };
-    }
-}
-
-} // namespace
-
 std::expected<tx_template_result, std::error_code>
 create_tx_template(
     std::vector<chain::utxo> available_utxos,
@@ -896,32 +768,28 @@ create_tx_template(
             [](chain::utxo const& a, chain::utxo const& b) { return a.amount() > b.amount(); });
     }
 
+    // In send_all mode, only the destination output is created (no change).
+    size_t const output_count = send_all ? 1 : change_addresses.size() + 1;
+    size_t const outputs_size = output_count * approx_output_size;
+
     // Select UTXOs for BCH only, using clean mode (never touches token UTXOs).
     // WARNING: if category is changed from bch_id to a token, or if strategy
     // is changed to mixed, collateral token outputs will be created but their
     // BCH cost (token_dust_limit each) is not deducted from the change
     // calculation, producing an invalid transaction.
     // See: https://github.com/k-nuth/kth/issues/206
-    //
-    // Send-all pays one destination output. A send that also asked for change
-    // is retried with one fewer change output when the inputs cannot pay that
-    // fee, down to the destination alone.
-    size_t fee_outputs = send_all ? 0 : change_addresses.size();
-    std::expected<coin_selection_result, std::error_code> selection{
-        std::unexpected(error::insufficient_amount)};
-    while (true) {
-        size_t const output_count = fee_outputs + 1;
-        size_t const outputs_size = output_count * approx_output_size;
-        selection = send_all
-            ? select_utxos_send_all(available_utxos, outputs_size, bch_id)
-            : select_utxos(available_utxos, amount_to_send, outputs_size, bch_id, coin_selection_strategy::clean);
-        if (selection) {
-            break;
-        }
-        if (send_all || fee_outputs == 0) {
-            return std::unexpected(selection.error());
-        }
-        --fee_outputs;
+    auto selection = send_all
+        ? select_utxos_send_all(available_utxos, outputs_size, bch_id)
+        : select_utxos(available_utxos, amount_to_send, outputs_size, bch_id, coin_selection_strategy::clean);
+
+    // Inputs that cannot pay the change outputs may still pay the
+    // destination alone. The change is planned below from what was selected.
+    if ( !selection && !send_all) {
+        selection = select_utxos(available_utxos, amount_to_send, approx_output_size, bch_id, coin_selection_strategy::clean);
+    }
+
+    if ( !selection) {
+        return std::unexpected(selection.error());
     }
 
     auto const& sel = *selection;
@@ -960,22 +828,63 @@ create_tx_template(
     output_addresses.push_back(destination_address);
     output_amounts.push_back(effective_amount);
 
-    // Change outputs (only when not send_all). The fee is the one plan_change
-    // computes for the outputs it keeps, not the fee selection assumed.
+    // Change outputs (only when not send_all).
     if ( !send_all) {
-        auto const planned = plan_change(
-            sel.total_selected_bch,
-            sel.selected_indices.size(),
-            amount_to_send,
-            change_addresses,
-            change_ratios);
-        if ( !planned) {
-            return std::unexpected(planned.error());
+        // Fee of the destination plus `n_change` change outputs.
+        auto const fee_with = [&](size_t n_change) -> uint64_t {
+            return (base_tx_size
+                + sel.selected_indices.size() * approx_input_size
+                + (n_change + 1) * approx_output_size) * sats_per_byte;
+        };
+        uint64_t const total_bch = sel.total_selected_bch;
+
+        // Shares of the change left once every change output is paid for.
+        // A share below bch_dust_limit is not paid.
+        std::vector<std::pair<payment_address, uint64_t>> kept;
+        if (total_bch >= amount_to_send + fee_with(change_addresses.size())) {
+            uint64_t const total_change = total_bch - amount_to_send - fee_with(change_addresses.size());
+            uint64_t accumulated = 0;
+            for (size_t i = 0; i < change_addresses.size(); ++i) {
+                uint64_t change_amount = uint64_t(total_change * change_ratios[i]);
+                // Assign truncation remainder to the last change output.
+                // Ratios may sum to 1.001, so the earlier shares can already
+                // exceed total_change. The subtraction would wrap.
+                if (i == change_addresses.size() - 1) {
+                    if (accumulated > total_change) {
+                        return std::unexpected(error::invalid_change);
+                    }
+                    change_amount = total_change - accumulated;
+                }
+                if (change_amount >= bch_dust_limit) {
+                    kept.emplace_back(change_addresses[i], change_amount);
+                }
+                accumulated += change_amount;
+            }
         }
-        for (auto const& change : *planned) {
-            outputs.push_back(make_bch_output(change.amount, change.address));
-            output_addresses.push_back(change.address);
-            output_amounts.push_back(change.amount);
+
+        if (kept.empty()) {
+            // No share reached the dust limit. One output to the first change
+            // address when it does; otherwise the change stays in the fee.
+            if (total_bch >= amount_to_send + fee_with(1) + bch_dust_limit) {
+                kept.emplace_back(change_addresses[0], total_bch - amount_to_send - fee_with(1));
+            }
+        } else {
+            // The fee is estimated again for the outputs that are paid. The
+            // last of them takes what the others do not, as it takes the
+            // truncation remainder: the shares that were not paid and the fee
+            // of their outputs.
+            uint64_t const change = total_bch - amount_to_send - fee_with(kept.size());
+            uint64_t others = 0;
+            for (size_t i = 0; i + 1 < kept.size(); ++i) {
+                others += kept[i].second;
+            }
+            kept.back().second = change - others;
+        }
+
+        for (auto const& [address, amount] : kept) {
+            outputs.push_back(make_bch_output(amount, address));
+            output_addresses.push_back(address);
+            output_amounts.push_back(amount);
         }
     }
 
