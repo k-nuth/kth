@@ -6,6 +6,7 @@
 #define KTH_NODE_SYNC_EXPERIMENTAL_RELAY_HPP
 
 #include <span>
+#include <vector>
 #include <string_view>
 
 #include <asio/awaitable.hpp>
@@ -42,7 +43,16 @@ struct relay_command {
 };
 
 inline relay_command relay_hello() { return {{0, 1}}; }
-relay_command begin_relay_negotiation(network::peer_session& peer);
+inline relay_command template_relay_hello() { return {{0, 2}}; }
+constexpr size_t max_relay_template_transactions = 199'999;
+
+struct relay_template_job {
+    hash_digest parent;
+    std::vector<transaction_const_ptr> transactions;
+};
+
+::asio::awaitable<void> preannounce_relay_template(p2p_node& network, relay_template_job const& job);
+relay_command begin_relay_negotiation(network::peer_session& peer, bool templates);
 
 void observe_relay_fallback(network::peer_session& peer, network::raw_message const& raw);
 KN_API void register_experimental_relay(p2p_node& network, blockchain::block_chain& chain);

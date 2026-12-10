@@ -8,6 +8,7 @@
 #include <kth/node/sv2/feature.hpp>
 
 #include <chrono>
+#include <functional>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -125,7 +126,8 @@ struct template_provider {
     // `work_changes` is this provider's subscription to the node's
     // mining::work_changes: each ring has every client's tip read again.
     template_provider(sv2_settings const& settings, ::asio::any_io_executor executor,
-        blockchain::block_chain& chain, mining::doorbell& work_changes);
+        blockchain::block_chain& chain, mining::doorbell& work_changes,
+        std::function<void(blockchain::mining_template const&)> publish_template = {});
 
     // Bind the listener and serve connections until stop(). Intended to be
     // co_spawned. Returns on a bind error, or once every connection has ended
@@ -161,6 +163,7 @@ private:
     // on each ring of work_changes_; owner_ serializes every use.
     mining::work_bell work_;
     mining::doorbell& work_changes_;
+    std::function<void(blockchain::mining_template const&)> publish_template_;
 };
 
 } // namespace kth::node::sv2

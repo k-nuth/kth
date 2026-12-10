@@ -209,6 +209,9 @@ get_block_template_light(method_context& ctx, request const& /*req*/) {
         co_return kth::fail(from_code(tmpl.error()));
     }
 
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+    if (ctx.network) ctx.network->publish_relay_template(*tmpl);
+#endif
     auto const job_id = ctx.jobs.add(tmpl->selection.txs);
 #if defined(KTH_CURRENCY_BCH)
     // The template's parent fixes its branch even if the active tip changes.
@@ -323,6 +326,9 @@ get_block_template(method_context& ctx, request const& req) {
         co_return kth::fail(from_code(tmpl.error()));
     }
 
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+    if (ctx.network) ctx.network->publish_relay_template(*tmpl);
+#endif
 #if defined(KTH_CURRENCY_BCH)
     auto const progress = progress_for(ctx.chain, tmpl->previous_block_hash, tmpl->height);
     if (!progress) co_return kth::fail(progress.error());

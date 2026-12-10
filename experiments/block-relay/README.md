@@ -113,3 +113,26 @@ This native protocol is distinct from the original Python replay. It uses
 the node's existing wire transaction serialization and sends the rebuilt
 block through the usual admission path after checking the header and Merkle
 root. Both versions in an experiment should run the same branch.
+
+### Preannounced mining templates
+
+Set `node.experimental_template_relay = true` on both nodes, using the same
+experimental Conan build and high-bandwidth compact slots. It also enables
+shared-inventory fallback. The setting is off by default. It shares the
+selection from getblocktemplate, getblocktemplatelight and the Stratum V2
+Template Provider with peers that negotiate template relay.
+
+The offer identifies the parent and the transaction selection without the
+coinbase. It reuses acknowledged inventory slots and lists full IDs for
+transactions outside that inventory. The recipient prepares the CTOR order
+and the coinbase's Merkle branch. It acknowledges only a complete selection.
+It retains one incoming template per connection, bounded to 32 MiB of
+serialized transactions. If a body is missing, ordinary transaction relay
+continues independently.
+
+For a connected block that matches an acknowledged selection, the sender
+relays the header, coinbase and template ID. The receiver checks the header
+and folds the coinbase into the prepared Merkle branch before submitting the
+full block for the node's normal validation. A changed selection or an
+unacknowledged offer uses shared inventory or BIP152. Peers with the original
+inventory feature can still negotiate that feature on its own.

@@ -3089,8 +3089,11 @@ TEST_CASE("integrated: experimental relay negotiates and admits a block on its n
           "[header_tip][integration][experimental_relay]") {
     bool corrupt = false;
     bool gaps = false;
+    bool prepared = false;
     SECTION("bitmap selects an acknowledged transaction") {}
     SECTION("gaps select an acknowledged transaction") { gaps = true; }
+    SECTION("a prepared template admits the block with just its header and coinbase") { prepared = true; }
+    SECTION("an unknown prepared template falls back to BIP152") { prepared = true; corrupt = true; }
     SECTION("an unreconstructible announcement falls back to BIP152") { corrupt = true; }
 
     captured_log log;
@@ -3105,7 +3108,7 @@ TEST_CASE("integrated: experimental relay negotiates and admits a block on its n
     node_run run(fixture, "experimental_relay", node_header_walk_timing, submissions.get());
     compact_receiver native(fixture, run.network);
     register_experimental_relay(run.network, fixture.chain());
-    run.network.enable_experimental_block_relay();
+    run.network.enable_experimental_block_relay(true);
     run.network.set_fee_filter_handler(
         [](network::peer_session&) -> ::asio::awaitable<std::optional<uint64_t>> {
             co_return uint64_t{1000};
@@ -3115,7 +3118,7 @@ TEST_CASE("integrated: experimental relay negotiates and admits a block on its n
     constexpr auto version = domain::message::version::level::invalid_cb_no_ban;
     std::vector<std::string> handshake_commands;
     REQUIRE(handshake(peer, 0x116620, version, &handshake_commands));
-    CHECK(std::ranges::count(handshake_commands, relay_command::command) == 1);
+    CHECK(std::ranges::count(handshake_commands, relay_command::command) == 2);
     auto const send = [&](auto const& packet) {
         auto const bytes = domain::message::serialize(version, packet, 0xdab5bffa);
         ::asio::write(peer.client, ::asio::buffer(bytes));
@@ -3142,18 +3145,47 @@ TEST_CASE("integrated: experimental relay negotiates and admits a block on its n
     CHECK(ack->payload.back() == 1);
 
     auto const& coinbase = blk.transactions().front();
-    relay_command announce{data_chunk(1 + 80 + 4 + 8 + 4 + 4 + 2 + coinbase.serialized_size(true))};
-    byte_writer encoded(announce.payload);
-    REQUIRE(encoded.write_byte(3));
-    REQUIRE(blk.header().to_data(encoded, true));
-    REQUIRE(encoded.write_little_endian(uint32_t{2}));
-    REQUIRE(encoded.write_little_endian(corrupt ? generation + 1 : generation));
-    REQUIRE(encoded.write_little_endian(uint32_t{1}));
-    REQUIRE(encoded.write_little_endian(uint32_t{1}));
-    REQUIRE(encoded.write_byte(gaps ? 1 : 0));
-    REQUIRE(encoded.write_byte(gaps ? 0 : 1));
-    REQUIRE(coinbase.to_data(encoded, true));
-    send(announce);
+    if (prepared) {
+        send(template_relay_hello());
+        constexpr uint64_t template_id = 60;
+        relay_command prepare{data_chunk(1 + 8 + hash_size + 4 + 8 + 4 + 1)};
+        byte_writer candidate(prepare.payload);
+        REQUIRE(candidate.write_byte(4));
+        REQUIRE(candidate.write_little_endian(template_id));
+        REQUIRE(candidate.write_bytes(blk.header().previous_block_hash()));
+        REQUIRE(candidate.write_little_endian(uint32_t{1}));
+        REQUIRE(candidate.write_little_endian(generation));
+        REQUIRE(candidate.write_little_endian(uint32_t{1}));
+        REQUIRE(candidate.write_byte(1));
+        send(prepare);
+        auto const ready = next_sent(peer, relay_command::command);
+        REQUIRE(ready);
+        byte_reader note(ready->payload);
+        CHECK(note.read_byte() == uint8_t{5});
+        CHECK(note.read_little_endian<uint64_t>() == template_id);
+        REQUIRE(note.remaining_size() == 0);
+
+        relay_command solved{data_chunk(1 + 80 + 8 + coinbase.serialized_size(true))};
+        byte_writer encoded(solved.payload);
+        REQUIRE(encoded.write_byte(6));
+        REQUIRE(blk.header().to_data(encoded, true));
+        REQUIRE(encoded.write_little_endian(corrupt ? template_id + 1 : template_id));
+        REQUIRE(coinbase.to_data(encoded, true));
+        send(solved);
+    } else {
+        relay_command announce{data_chunk(1 + 80 + 4 + 8 + 4 + 4 + 2 + coinbase.serialized_size(true))};
+        byte_writer encoded(announce.payload);
+        REQUIRE(encoded.write_byte(3));
+        REQUIRE(blk.header().to_data(encoded, true));
+        REQUIRE(encoded.write_little_endian(uint32_t{2}));
+        REQUIRE(encoded.write_little_endian(corrupt ? generation + 1 : generation));
+        REQUIRE(encoded.write_little_endian(uint32_t{1}));
+        REQUIRE(encoded.write_little_endian(uint32_t{1}));
+        REQUIRE(encoded.write_byte(gaps ? 1 : 0));
+        REQUIRE(encoded.write_byte(gaps ? 0 : 1));
+        REQUIRE(coinbase.to_data(encoded, true));
+        send(announce);
+    }
 
     if (corrupt) {
         auto const request = next_sent(peer, domain::message::get_data::command);

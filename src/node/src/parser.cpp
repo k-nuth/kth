@@ -343,6 +343,8 @@ void add_settings(CLI::App& app, configuration& cfg) {
 #if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
     app.add_option("--node.experimental_block_relay", cfg.node.experimental_block_relay,
         "Enable the experimental shared-inventory block relay on supporting peers.");
+    app.add_option("--node.experimental_template_relay", cfg.node.experimental_template_relay,
+        "Preannounce mining templates to supporting peers and enable shared-inventory fallback.");
 #endif
     app.add_option("--node.ds_proofs",                      cfg.node.ds_proofs_enabled);
 #if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)

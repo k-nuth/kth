@@ -22,6 +22,7 @@
 #include <kth/infrastructure/message/message_tools.hpp>
 #include <kth/infrastructure/utility/pseudo_random.hpp>
 #include <kth/node/detail/header_ingest.hpp>
+#include <kth/node/mining/block_submit.hpp>
 #include <kth/node/p2p_node.hpp>
 
 namespace kth::node::sync {
@@ -171,6 +172,12 @@ namespace {
 constexpr uint8_t inventory_offer = 1;
 constexpr uint8_t inventory_ack = 2;
 constexpr uint8_t block_announcement = 3;
+constexpr uint8_t template_offer = 4;
+constexpr uint8_t template_ack = 5;
+constexpr uint8_t template_block = 6;
+constexpr size_t max_template_unconfirmed = 8'192;
+constexpr auto template_retry = std::chrono::seconds(2);
+constexpr auto template_offer_interval = std::chrono::milliseconds(250);
 constexpr uint8_t bitmap_selection = 0;
 constexpr uint8_t gap_selection = 1;
 constexpr size_t max_inventory_slots = 200'000;
@@ -196,8 +203,28 @@ bool valid_bitmap(byte_span bitmap, size_t count) {
 }
 } // namespace
 
+struct relay_template {
+    uint64_t id;
+    hash_digest parent;
+    size_t count;
+    hash_list branch;
+};
+
 struct relay_peer {
     bool negotiated{false};
+    bool templates_enabled{false};
+    bool templates_negotiated{false};
+    struct incoming_template {
+        relay_template announcement;
+        std::vector<transaction_const_ptr> transactions;
+    };
+    std::optional<incoming_template> incoming;
+    std::shared_ptr<relay_template const> outgoing;
+    bool template_acknowledged{false};
+    std::chrono::steady_clock::time_point last_offer{};
+    std::chrono::steady_clock::time_point next_incoming_offer{};
+    std::optional<hash_digest> received_template_tip;
+
     using index_type = std::unordered_map<hash_digest, uint32_t, blockchain::salted_txid_hasher>;
 
     uint64_t offered_generation = pseudo_random::generate<uint64_t>();
@@ -206,11 +233,167 @@ struct relay_peer {
 
     index_type awaiting_body{0, {pseudo_random::generate<uint64_t>(), pseudo_random::generate<uint64_t>()}};
     std::optional<uint64_t> retained_generation;
-    std::vector<std::shared_ptr<transaction const>> retained;
+    std::vector<transaction_const_ptr> retained;
     size_t retained_bytes = 0;
 };
 
 namespace {
+
+void send_template_offer(network::peer_session& peer, relay_peer& state,
+    std::shared_ptr<relay_template const> const& candidate, hash_list const& txids) {
+    auto const now = std::chrono::steady_clock::now();
+    if (now - state.last_offer < template_offer_interval
+            || (state.outgoing && state.outgoing->parent == candidate->parent
+                && state.outgoing->count == candidate->count && state.outgoing->branch == candidate->branch
+                && (state.template_acknowledged || now - state.last_offer < template_retry))) {
+        return;
+    }
+    data_chunk bitmap(bitmap_size(state.offered.size()));
+    hash_list unconfirmed;
+    size_t slots = 0;
+    for (auto const& txid : txids) {
+        auto const found = state.acknowledged.find(txid);
+        if (found != state.acknowledged.end()) {
+            select(bitmap, found->second);
+            slots = std::max(slots, size_t(found->second) + 1);
+        } else {
+            if (unconfirmed.size() == max_template_unconfirmed) {
+                return;
+            }
+            unconfirmed.push_back(txid);
+        }
+    }
+
+    encoder offer(template_offer);
+    offer.number(candidate->id);
+    offer.bytes(candidate->parent);
+    offer.number(static_cast<uint32_t>(txids.size()));
+    offer.number(state.offered_generation);
+    offer.number(static_cast<uint32_t>(slots));
+    offer.bytes(byte_span(bitmap).first(bitmap_size(slots)));
+    for (auto const& txid : unconfirmed) {
+        offer.bytes(txid);
+    }
+    if (peer.try_send_data(std::move(offer).finish())) {
+        state.outgoing = candidate;
+        state.template_acknowledged = false;
+        state.last_offer = now;
+    }
+}
+
+void receive_template_offer(blockchain::block_chain& chain, network::peer_session& peer,
+    relay_peer& state, byte_reader& reader) {
+    auto const now = std::chrono::steady_clock::now();
+    if (now < state.next_incoming_offer) {
+        return;
+    }
+    state.next_incoming_offer = now + template_offer_interval;
+    auto const id = reader.read_little_endian<uint64_t>();
+    auto const parent = reader.read_array<hash_size>();
+    auto const count = reader.read_little_endian<uint32_t>();
+    auto const generation = reader.read_little_endian<uint64_t>();
+    auto const slots = reader.read_little_endian<uint32_t>();
+    auto const view = chain.chain_view();
+    if (!id || !parent || !count || *count == 0 || *count > max_relay_template_transactions
+            || !generation || !slots || *slots > state.retained.size()
+            || (*slots != 0 && state.retained_generation != *generation)
+            || !view || view->tip_hash != *parent) {
+        return;
+    }
+    auto const bitmap = reader.read_bytes(bitmap_size(*slots));
+    if (!bitmap || !valid_bitmap(*bitmap, *slots)) {
+        return;
+    }
+
+    std::vector<transaction_const_ptr> transactions;
+    transactions.reserve(*count);
+    size_t bytes = 0;
+    auto pin = [&](transaction_const_ptr const& tx) {
+        if (!tx || transactions.size() == *count || tx->is_coinbase()) {
+            return false;
+        }
+        auto const size = tx->serialized_size(true);
+        if (size > max_retained_bytes - bytes) {
+            return false;
+        }
+        bytes += size;
+        transactions.push_back(tx);
+        return true;
+    };
+    for (size_t slot = 0; slot < *slots; ++slot) {
+        if (selected(*bitmap, slot) && !pin(state.retained[slot])) {
+            return;
+        }
+    }
+    auto const unconfirmed = *count - transactions.size();
+    if (unconfirmed > max_template_unconfirmed || reader.remaining_size() != unconfirmed * hash_size) {
+        return;
+    }
+    for (size_t i = 0; i < unconfirmed; ++i) {
+        auto const txid = *reader.read_array<hash_size>();
+        auto const entry = chain.get_mempool_transaction(txid);
+        if (!entry || !pin(entry->tx)) {
+            return;
+        }
+    }
+
+    std::ranges::sort(transactions, [](auto const& left, auto const& right) {
+        auto const& a = left->hash();
+        auto const& b = right->hash();
+        return std::lexicographical_compare(a.rbegin(), a.rend(), b.rbegin(), b.rend());
+    });
+    if (std::ranges::adjacent_find(transactions, [](auto const& a, auto const& b) {
+            return a->hash() == b->hash();
+        }) != transactions.end()) {
+        return;
+    }
+
+    auto branch = mining::coinbase_merkle_branch(transactions);
+    encoder ack(template_ack);
+    ack.number(*id);
+    if (peer.try_send(std::move(ack).finish())) {
+        state.incoming = relay_peer::incoming_template{
+            {*id, *parent, *count, std::move(branch)}, std::move(transactions)};
+        spdlog::debug("[shared inventory] Prepared template {} with {} transactions from [{}]",
+            *id, *count, peer.authority());
+    }
+}
+
+bool matches_template(relay_template const& work, header const& solved, transaction const& coinbase) {
+    if (work.parent != solved.previous_block_hash()) {
+        return false;
+    }
+    auto root = coinbase.hash();
+    for (auto const& sibling : work.branch) {
+        root = sha256_hash(sha256_hash(root, sibling));
+    }
+    return root == solved.merkle();
+}
+
+::asio::awaitable<bool> receive_template_block(blockchain::block_chain& chain, relay_peer& state,
+    header const& solved, byte_reader& reader) {
+    auto const id = reader.read_little_endian<uint64_t>();
+    auto coinbase = transaction::from_data(reader);
+    if (!id || !state.incoming || state.incoming->announcement.id != *id
+            || !coinbase || !coinbase->is_coinbase() || reader.remaining_size() != 0
+            || !matches_template(state.incoming->announcement, solved, *coinbase)) {
+        co_return false;
+    }
+
+    auto const rebuilt = std::make_shared<block const>(
+        mining::assemble_block(solved, *coinbase, state.incoming->transactions));
+    auto const hash = rebuilt->hash();
+    state.received_template_tip = hash;
+    auto const result = co_await chain.submit_block(rebuilt);
+    if (!result.error || result.error == error::duplicate_block) {
+        if (state.incoming && state.incoming->announcement.id == *id) {
+            state.incoming.reset();
+        }
+        co_return true;
+    }
+    state.received_template_tip.reset();
+    co_return false;
+}
 
 void acknowledge_offer(blockchain::block_chain& chain, network::peer_session& peer,
     relay_peer& state, byte_reader& reader) {
@@ -434,6 +617,10 @@ hash_list transactions_in_relay_offer(network::peer_session& peer, network::raw_
         handle->negotiated = true;
         return {};
     }
+    if (raw.payload == template_relay_hello().payload) {
+        handle->templates_negotiated = handle->templates_enabled && handle->negotiated;
+        return {};
+    }
     if (!handle->negotiated) {
         return {};
     }
@@ -453,9 +640,35 @@ hash_list transactions_in_relay_offer(network::peer_session& peer, network::raw_
     return txids;
 }
 
-relay_command begin_relay_negotiation(network::peer_session& peer) {
-    peer.experimental_relay() = std::make_shared<relay_peer>();
+relay_command begin_relay_negotiation(network::peer_session& peer, bool templates) {
+    auto state = std::make_shared<relay_peer>();
+    state->templates_enabled = templates;
+    peer.experimental_relay() = std::move(state);
     return relay_hello();
+}
+
+::asio::awaitable<void> preannounce_relay_template(p2p_node& network, relay_template_job const& job) {
+    auto peers = co_await network.peers().all();
+    if (peers.empty()) {
+        co_return;
+    }
+    auto const candidate = std::make_shared<relay_template const>(relay_template{
+        pseudo_random::generate<uint64_t>(), job.parent, job.transactions.size(),
+        mining::coinbase_merkle_branch(job.transactions)});
+    hash_list txids;
+    txids.reserve(job.transactions.size());
+    for (auto const& tx : job.transactions) {
+        txids.push_back(tx->hash());
+    }
+    for (auto const& peer : peers) {
+        co_await ::asio::co_spawn(peer->get_executor(), [&]() -> ::asio::awaitable<void> {
+            auto const& state = peer->experimental_relay();
+            if (!peer->stopped() && state && state->templates_negotiated && relay_inventory_negotiated(*peer)) {
+                send_template_offer(*peer, *state, candidate, txids);
+            }
+            co_return;
+        }, ::asio::use_awaitable);
+    }
 }
 
 void register_experimental_relay(p2p_node& network, blockchain::block_chain& chain) {
@@ -478,6 +691,33 @@ void register_experimental_relay(p2p_node& network, blockchain::block_chain& cha
                 case inventory_ack:
                     record_ack(state, reader);
                     break;
+                case template_offer:
+                    if (state.templates_negotiated) {
+                        receive_template_offer(chain, peer, state, reader);
+                    }
+                    break;
+                case template_ack: {
+                    auto const id = reader.read_little_endian<uint64_t>();
+                    if (state.templates_negotiated && id && reader.remaining_size() == 0
+                            && state.outgoing && state.outgoing->id == *id) {
+                        state.template_acknowledged = true;
+                        spdlog::debug("[shared inventory] Peer [{}] acknowledged template {}", peer.authority(), *id);
+                    }
+                    break;
+                }
+                case template_block: {
+                    if (!state.templates_negotiated) {
+                        break;
+                    }
+                    auto const candidate = header::from_data(reader);
+                    if (candidate) {
+                        auto const use_compact = usable_header(chain, *candidate);
+                        if (!use_compact || !co_await receive_template_block(chain, state, *candidate, reader)) {
+                            co_await fallback(network, peer, *candidate, use_compact);
+                        }
+                    }
+                    break;
+                }
                 case block_announcement: {
                     auto const candidate = header::from_data(reader);
                     if (!candidate) {
@@ -504,7 +744,13 @@ void register_experimental_relay(p2p_node& network, blockchain::block_chain& cha
 ::asio::awaitable<bool> announce_experimental_block(blockchain::block_chain& chain,
     network::peer_session& peer, hash_digest const& tip) {
     auto const& handle = peer.experimental_relay();
-    if (!handle || !handle->negotiated || handle->acknowledged.empty()) {
+    if (!handle || !handle->negotiated) {
+        co_return false;
+    }
+    if (handle->received_template_tip == tip) {
+        co_return true;
+    }
+    if (handle->acknowledged.empty() && !handle->template_acknowledged) {
         co_return false;
     }
     auto const stored = co_await chain.fetch_block(tip);
@@ -513,7 +759,16 @@ void register_experimental_relay(p2p_node& network, blockchain::block_chain& cha
     }
     auto const& transactions = stored->first->transactions();
     auto const& state = *handle;
-    if (transactions.size() > max_inventory_slots) {
+    if (state.template_acknowledged && state.outgoing && state.outgoing->count == transactions.size() - 1
+            && matches_template(*state.outgoing, stored->first->header(), transactions.front())) {
+        encoder out(template_block);
+        out.put(stored->first->header());
+        out.number(state.outgoing->id);
+        if (out.put(transactions.front()) && peer.try_send_data(std::move(out).finish())) {
+            co_return true;
+        }
+    }
+    if (state.acknowledged.empty() || transactions.size() > max_inventory_slots) {
         co_return false;
     }
 

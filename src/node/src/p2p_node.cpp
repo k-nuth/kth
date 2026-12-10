@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <kth/node/p2p_node.hpp>
+#include <kth/blockchain/pools/block_template.hpp>
 #if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
 #include <kth/node/sync/experimental_relay.hpp>
 #endif
@@ -262,6 +263,23 @@ p2p_node::~p2p_node() {
         spdlog::debug("[p2p_node] peer_supervisor coroutine finished");
     });
 
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+    if (experimental_template_relay_) {
+        network_tasks.spawn("preannounce_relay_templates", [this]() -> ::asio::awaitable<void> {
+            auto executor = co_await ::asio::this_coro::executor;
+            while (!stopped()) {
+                auto selected = co_await ::asio::experimental::make_select(
+                    ::asio::experimental::receive(relay_templates_)).async_wait(executor, {}, stop_token(),
+                        ::asio::as_tuple(::asio::deferred));
+                if (std::get<0>(selected)) {
+                    break;
+                }
+                co_await sync::preannounce_relay_template(*this, *std::get<1>(selected).value<0>());
+            }
+        });
+    }
+#endif
+
     spdlog::debug("[p2p_node] Spawning run_inbound...");
     network_tasks.spawn("run_inbound", [this]() -> ::asio::awaitable<void> {
         spdlog::debug("[p2p_node] run_inbound coroutine starting");
@@ -322,6 +340,9 @@ void p2p_node::stop() {
     // true. std::stop_source is thread safe; a stop callback that is still
     // running when this returns holds nothing of this object.
     stop_source_.request_stop();
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+    relay_templates_.close();
+#endif
     if (previous == lifecycle_state::fresh) {
         // Nothing was ever running, so there is nothing to cancel, stop or save —
         // but the claim above stands, and it is what refuses a later start.
@@ -1117,6 +1138,16 @@ bool p2p_node::deliver_block_transactions(peer_session::ptr const& peer, raw_mes
 void p2p_node::set_compact_block_receiver(sync::compact_block_receiver* receiver) {
     compact_blocks_ = receiver;
 }
+
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+void p2p_node::publish_relay_template(blockchain::mining_template const& work) const {
+    auto const& txs = work.selection.txs;
+    if (experimental_template_relay_ && !stopped() && !txs.empty()
+            && txs.size() <= sync::max_relay_template_transactions) {
+        (void)relay_templates_.try_send(sync::relay_template_job{work.previous_block_hash, txs});
+    }
+}
+#endif
 
 void p2p_node::set_compact_high_bandwidth(bool enabled) {
     compact_high_bandwidth_ = enabled;
@@ -2276,7 +2307,10 @@ void p2p_node::wake_status_task() noexcept {
                             co_await peer->send(domain::message::send_compact(high_bandwidth, 1));
 #if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
                             if (experimental_block_relay_ && high_bandwidth && !peer->is_websocket()) {
-                                co_await peer->send(sync::begin_relay_negotiation(*peer));
+                                co_await peer->send(sync::begin_relay_negotiation(*peer, experimental_template_relay_));
+                                if (experimental_template_relay_) {
+                                    co_await peer->send(sync::template_relay_hello());
+                                }
                             }
 #endif
                         }

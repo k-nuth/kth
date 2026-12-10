@@ -58,6 +58,7 @@ struct KND_API settings {
     bool refresh_transactions;
     bool compact_blocks_high_bandwidth;
     bool experimental_block_relay;
+    bool experimental_template_relay;
     bool ds_proofs_enabled;
     // Serve compact block filters to light wallets (the cfilter messages). Read
     // only by a build with the option `neutrino`.

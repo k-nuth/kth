@@ -201,6 +201,13 @@ public:
             domain::message::serialize(version_.load(), message, protocol_magic_));
     }
 
+    /// Queue a data message without waiting for room.
+    template <typename Message>
+    [[nodiscard]] bool try_send_data(Message const& message) {
+        return !stopped() && data_outbound_.try_send(
+            domain::message::serialize(version_.load(), message, protocol_magic_));
+    }
+
     /// Send raw bytes to the peer as control traffic.
     ::asio::awaitable<code> send_raw(data_chunk data);
 

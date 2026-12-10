@@ -214,9 +214,9 @@ full_node::~full_node() {
     }
 #endif
 #if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
-    if (node_settings_.experimental_block_relay) {
+    if (node_settings_.experimental_block_relay || node_settings_.experimental_template_relay) {
         sync::register_experimental_relay(network_, chain_);
-        network_.enable_experimental_block_relay();
+        network_.enable_experimental_block_relay(node_settings_.experimental_template_relay);
     }
 #endif
     // Each newly connected tip, owed to every peer by the sync coordinator, is
@@ -348,8 +348,11 @@ full_node::~full_node() {
 #if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
     if (sv2_settings_.enabled) {
         template_provider_ = std::make_unique<sv2::template_provider>(
-            sv2_settings_, network_.thread_pool().get_executor(), chain_,
-            work_changes_.subscribe());
+            sv2_settings_, network_.thread_pool().get_executor(), chain_, work_changes_.subscribe()
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+            , [this](blockchain::mining_template const& work) { network_.publish_relay_template(work); }
+#endif
+        );
     } else {
         spdlog::info("[node] Stratum V2 Template Provider disabled (sv2.enabled=false).");
     }

@@ -33,6 +33,9 @@
 
 #include <kth/node/detail/outbound_retry.hpp>
 #include <kth/node/detail/tx_announcements.hpp>
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+#include <kth/node/sync/experimental_relay.hpp>
+#endif
 
 #include <asio/awaitable.hpp>
 #include <asio/co_spawn.hpp>
@@ -43,6 +46,7 @@
 #include <asio/strand.hpp>
 #include <asio/thread_pool.hpp>
 
+namespace kth::blockchain { struct mining_template; }
 namespace kth::node::detail { struct p2p_node_test_seam; }
 namespace kth::node::detail { struct ws_discovery_inbox; }
 
@@ -383,7 +387,14 @@ public:
     /// node.compact_blocks_high_bandwidth. Off, every peer is asked for low
     /// bandwidth (sendcmpct(0, 1)). Set before run().
     void set_compact_high_bandwidth(bool enabled);
-    void enable_experimental_block_relay() { experimental_block_relay_ = true; }
+    void enable_experimental_block_relay(bool templates = false) {
+        experimental_block_relay_ = true;
+        experimental_template_relay_ = templates;
+    }
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+    // The miner receives its job without waiting for P2P preparation.
+    void publish_relay_template(blockchain::mining_template const& work) const;
+#endif
 
     // Manual connections
     // -------------------------------------------------------------------------
@@ -809,6 +820,10 @@ private:
 
     bool compact_high_bandwidth_{true};
     bool experimental_block_relay_{false};
+    bool experimental_template_relay_{false};
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+    mutable select_channel<sync::relay_template_job> relay_templates_{1};
+#endif
 
     // Peers choose what goes in here, so it is bounded and its membership test
     // is constant time. Beyond the bound new hashes are refused and the refusal

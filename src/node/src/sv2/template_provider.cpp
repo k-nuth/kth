@@ -333,13 +333,15 @@ template_provider_session::result template_provider_session::process(
 
 template_provider::template_provider(sv2_settings const& settings,
     ::asio::any_io_executor executor, blockchain::block_chain& chain,
-    mining::doorbell& work_changes)
+    mining::doorbell& work_changes,
+    std::function<void(blockchain::mining_template const&)> publish_template)
     : settings_(settings)
     , chain_(chain)
     , owner_(::asio::make_strand(executor))
     , stop_requests_(owner_, 1)
     , listening_(owner_, 1)
     , work_changes_(work_changes)
+    , publish_template_(std::move(publish_template))
 {}
 
 ::asio::awaitable<void> template_provider::serve_connection(::asio::ip::tcp::socket& socket,
@@ -454,6 +456,7 @@ template_provider::template_provider(sv2_settings const& settings,
                 value.error().message());
             co_return template_provider_session::result{};
         }
+        if (publish_template_) publish_template_(*value);
         co_return session.set_template(std::move(*value));
     };
     auto dispatch = [&]() -> ::asio::awaitable<void> {
