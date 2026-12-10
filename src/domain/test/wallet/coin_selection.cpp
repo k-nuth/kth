@@ -1157,6 +1157,65 @@ TEST_CASE("create_tx_template rejects change ratios summing above 1.0", "[coin_s
     REQUIRE(result.error() == error::invalid_change);
 }
 
+TEST_CASE("create_tx_template refuses a change share that wraps", "[coin_selection]") {
+    // One input of 100000, send 10000. Fee for 4 outputs is 294, so the
+    // change is 89706. Shares of 0.6 and 0.4005 truncate to 53823 and 35927,
+    // which already sum to 89750. The last share would wrap to
+    // 18446744073709551572.
+    std::vector<utxo> utxos = { make_bch_utxo(100000) };
+    std::vector<payment_address> change_addrs = {test_address(), test_address(), test_address()};
+    std::vector<double> ratios = {0.6, 0.4005, 0.0};
+
+    auto result = create_tx_template(
+        utxos, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::manual);
+
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == error::invalid_change);
+}
+
+TEST_CASE("create_tx_template still accepts ratios inside the tolerance that fit", "[coin_selection]") {
+    // Same change of 89706. Shares of 0.6 and 0.4 truncate to 53823 and
+    // 35882, which leave 1 for the last share. It is below 546 and not paid.
+    // Two change outputs cost 260, which leaves 89740, so the last paid
+    // output takes 89740 - 53823 = 35917.
+    std::vector<utxo> utxos = { make_bch_utxo(100000) };
+    std::vector<payment_address> change_addrs = {test_address(), test_address(), test_address()};
+    std::vector<double> ratios = {0.6, 0.4, 0.0};
+
+    auto result = create_tx_template(
+        utxos, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::manual);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(amounts.size() == 3);
+    REQUIRE(amounts[0] == 10000);
+    REQUIRE(amounts[1] == 53823);
+    REQUIRE(amounts[2] == 35917);
+}
+
+TEST_CASE("create_tx_template accepts earlier shares that take the whole change", "[coin_selection]") {
+    // Change of 89706. Shares of 0.5 and 0.5 are 44853 each and take all of
+    // it, which leaves 0 for the last share. That is not a wrap. The 0 is not
+    // paid; two change outputs cost 260, which leaves 89740, so the last paid
+    // output takes 89740 - 44853 = 44887.
+    std::vector<utxo> utxos = { make_bch_utxo(100000) };
+    std::vector<payment_address> change_addrs = {test_address(), test_address(), test_address()};
+    std::vector<double> ratios = {0.5, 0.5, 0.0};
+
+    auto result = create_tx_template(
+        utxos, 10000, test_address(), change_addrs, ratios,
+        coin_selection_algorithm::manual);
+
+    REQUIRE(result.has_value());
+    auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(amounts.size() == 3);
+    REQUIRE(amounts[0] == 10000);
+    REQUIRE(amounts[1] == 44853);
+    REQUIRE(amounts[2] == 44887);
+}
+
 TEST_CASE("create_tx_template rejects change ratios summing below 1.0", "[coin_selection]") {
     std::vector<utxo> utxos = {
         make_bch_utxo(100000),
