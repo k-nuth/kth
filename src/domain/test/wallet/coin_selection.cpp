@@ -1175,6 +1175,8 @@ TEST_CASE("create_tx_template refuses a change share that wraps", "[coin_selecti
 }
 
 TEST_CASE("create_tx_template still accepts ratios inside the tolerance that fit", "[coin_selection]") {
+    // Same change of 89706. Shares of 0.6 and 0.4 truncate to 53823 and
+    // 35882, which leave 1 for the last share. It is below 546 and not paid.
     std::vector<utxo> utxos = { make_bch_utxo(100000) };
     std::vector<payment_address> change_addrs = {test_address(), test_address(), test_address()};
     std::vector<double> ratios = {0.6, 0.4, 0.0};
@@ -1185,13 +1187,10 @@ TEST_CASE("create_tx_template still accepts ratios inside the tolerance that fit
 
     REQUIRE(result.has_value());
     auto const& [tx, indices, addrs, amounts] = *result;
+    REQUIRE(amounts.size() == 3);
     REQUIRE(amounts[0] == 10000);
-    uint64_t change = 0;
-    for (size_t i = 1; i < amounts.size(); ++i) {
-        change += amounts[i];
-        REQUIRE(amounts[i] < 100000);
-    }
-    REQUIRE(change < 100000);
+    REQUIRE(amounts[1] == 53823);
+    REQUIRE(amounts[2] == 35882);
 }
 
 TEST_CASE("create_tx_template rejects change ratios summing below 1.0", "[coin_selection]") {
