@@ -140,36 +140,6 @@ chain::output make_token_output(uint64_t bch_amount, payment_address const& addr
 
 // -- Template planning helpers --
 
-bool is_p2pkh(payment_address const& addr) {
-    bool const p2kh_version = addr.version() == payment_address::mainnet_p2kh
-                           || addr.version() == payment_address::testnet_p2kh;
-    return p2kh_version && addr.hash_span().size() == short_hash_size;
-}
-
-// Serialized size of a P2PKH output carrying `td`.
-// A token-carrying output holds the token prefix byte and the token payload
-// in its script wrapper, which approx_output_size does not count.
-size_t output_size(token_data_t const& td) {
-    size_t const p2pkh_script_size = 25;
-    size_t const wrapper_size = 1 + token::encoding::serialized_size(td) + p2pkh_script_size;
-    return 8 + kth::size_variable_integer(wrapper_size) + wrapper_size;
-}
-
-size_t output_size(token_data_opt const& td) {
-    return td.has_value() ? output_size(*td) : approx_output_size;
-}
-
-// Minimum BCH for a P2PKH output carrying `td`: the larger of the wallet
-// floor (`token_dust_limit`, 800 sats) and the size-based protocol dust
-// threshold `3 * (output_size + approx_input_size)` (BCHN GetDustThreshold
-// at dustRelayFee = 1000 sats/kB). Fungible outputs and NFTs with up to
-// 49-byte commitments stay at 800 sats; longer commitments scale up (801 at
-// 50 bytes, 843 at 64 bytes, 1035 at 128 bytes).
-uint64_t token_dust_for(token_data_t const& td) {
-    uint64_t const protocol_dust = uint64_t(3) * (output_size(td) + approx_input_size);
-    return std::max(token_dust_limit, protocol_dust);
-}
-
 // An output of a template before it is built.
 struct planned_output {
     uint64_t amount;
@@ -187,7 +157,7 @@ planned_cost cost_of(std::vector<planned_output> const& outputs) {
     planned_cost cost;
     for (auto const& out : outputs) {
         cost.amount += out.amount;
-        cost.size += output_size(out.token);
+        cost.size += p2pkh_output_size(out.token);
     }
     return cost;
 }
@@ -253,6 +223,25 @@ tx_template_result build_template(std::vector<utxo> const& available_utxos,
 }
 
 } // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// Size and dust of a token-carrying output
+// ---------------------------------------------------------------------------
+
+size_t p2pkh_output_size(token_data_t const& token) {
+    size_t const p2pkh_script_size = 25;
+    size_t const wrapper_size = 1 + token::encoding::serialized_size(token) + p2pkh_script_size;
+    return 8 + kth::size_variable_integer(wrapper_size) + wrapper_size;
+}
+
+size_t p2pkh_output_size(token_data_opt const& token) {
+    return token.has_value() ? p2pkh_output_size(*token) : approx_output_size;
+}
+
+uint64_t token_dust_for(token_data_t const& token) {
+    uint64_t const protocol_dust = uint64_t(3) * (p2pkh_output_size(token) + approx_input_size);
+    return std::max(token_dust_limit, protocol_dust);
+}
 
 // ---------------------------------------------------------------------------
 // 1. select_utxos
@@ -891,11 +880,11 @@ create_tx_template(
 }
 
 // ---------------------------------------------------------------------------
-// 6. create_token_tx_template
+// 6. create_ft_tx_template
 // ---------------------------------------------------------------------------
 
 std::expected<tx_template_result, std::error_code>
-create_token_tx_template(
+create_ft_tx_template(
     std::vector<chain::utxo> const& available_utxos,
     hash_digest const& token_category,
     uint64_t token_amount,
@@ -907,7 +896,7 @@ create_token_tx_template(
     if (available_utxos.empty()) {
         return std::unexpected(error::empty_utxo_list);
     }
-    if ( ! is_p2pkh(destination_address) || ! is_p2pkh(change_address)) {
+    if ( ! destination_address.is_p2pkh() || ! change_address.is_p2pkh()) {
         return std::unexpected(error::address_unsupported_type);
     }
     if (token_category == bch_id) {
@@ -946,7 +935,7 @@ create_token_tx_template(
     // and in mixed mode collateral), so selection repeats for the planned
     // outputs and their fee until the inputs cover them.
     uint64_t bch_amount = destination_satoshis - token_dust_limit;
-    size_t outputs_size = output_size(sent);
+    size_t outputs_size = p2pkh_output_size(sent);
 
     for (size_t round = 0; round <= available_utxos.size(); ++round) {
         auto const selection = select_utxos_both(
@@ -997,7 +986,7 @@ create_nft_tx_template(
     if (available_utxos.empty()) {
         return std::unexpected(error::empty_utxo_list);
     }
-    if ( ! is_p2pkh(destination_address) || ! is_p2pkh(change_address)) {
+    if ( ! destination_address.is_p2pkh() || ! change_address.is_p2pkh()) {
         return std::unexpected(error::address_unsupported_type);
     }
 

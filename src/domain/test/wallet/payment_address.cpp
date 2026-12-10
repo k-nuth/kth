@@ -799,6 +799,17 @@ static_assert(cashaddr::decode("bitcoincash:qqqqqqqq", "").second.empty());
 
 } // namespace
 
+TEST_CASE("payment_address is_p2pkh tells a public key hash address from a script hash one", "[payment_address]") {
+    short_hash const hash{{0x11}};
+    hash_digest const large{{0x22}};
+    CHECK(payment_address::from_shorthash(hash, payment_address::mainnet_p2kh).value().is_p2pkh());
+    CHECK(payment_address::from_shorthash(hash, payment_address::testnet_p2kh).value().is_p2pkh());
+    CHECK( ! payment_address::from_shorthash(hash, payment_address::mainnet_p2sh).value().is_p2pkh());
+    CHECK( ! payment_address::from_shorthash(hash, payment_address::testnet_p2sh).value().is_p2pkh());
+    CHECK( ! payment_address::from_hash(large, payment_address::mainnet_p2sh).value().is_p2pkh());
+    CHECK( ! payment_address::from_hash(large, payment_address::testnet_p2sh).value().is_p2pkh());
+}
+
 TEST_CASE("CashAddr literals produce the same address values as runtime parsing", "[payment_address]") {
     CHECK(normal_literal == payment_address::parse_from("bitcoincash:qpzz8n7jp6847yyx8t33matrgcsdx6c0cvmtevrfgz").value());
     CHECK(token_literal == payment_address::parse_from("bitcoincash:zpzz8n7jp6847yyx8t33matrgcsdx6c0cvup2jd0h3").value());
