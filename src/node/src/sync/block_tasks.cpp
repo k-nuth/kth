@@ -45,6 +45,7 @@
 #include <kth/blockchain/abla_pipeline.hpp>
 #include <kth/blockchain/utxo_builder.hpp>
 #include <kth/blockchain/validate/batch_validate.hpp>
+#include <kth/blockchain/validate/prepared_mining_block.hpp>
 #include <kth/network/protocols_coro.hpp>
 #include <kth/node/sync/reorg.hpp>
 
@@ -2377,7 +2378,8 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
             uint32_t first, uint32_t last,
             std::vector<kth::block_const_ptr>& blocks, std::vector<hash_list>& txids,
             bool& parse_failed, blockchain::batch_rejection& rejection,
-            std::optional<database::header_abla_record> const& parent) -> code {
+            std::optional<database::header_abla_record> const& parent,
+            boost::shared_ptr<blockchain::prepared_mining_block const>* reused = nullptr) -> code {
         // The blocks are parsed in parallel, each on its own.
         auto parsed = blockchain::parse_block_batch(raw);
         if ( ! parsed) {
@@ -2395,6 +2397,14 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
         txids = std::move(parsed->txids);
         if (blocks.empty()) {
             return error::success;
+        }
+        if (reused && !parent && blocks.size() == 1) {
+            auto prepared = chain.prepared_mining_selection();
+            if (prepared && blockchain::matches_prepared_mining_block(
+                    chain, *prepared, *blocks.front(), txids.front(), first)) {
+                *reused = std::move(prepared);
+                return error::success;
+            }
         }
         return blockchain::validate_block_batch(
             chain, chain.chain_settings(), network, blocks, txids, first, rejection,
@@ -2693,6 +2703,7 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
         // for every check that needs them, and building the UTXO delta below
         // reads them again instead of hashing each transaction a second time.
         std::vector<hash_list> validated_txids;
+        boost::shared_ptr<blockchain::prepared_mining_block const> reused_mining_validation;
 
         if (batch_start > checkpoint_height) {
             // Parse the blocks and validate them on the worker pool, off this
@@ -2717,7 +2728,7 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
                     [&]() -> ::asio::awaitable<code> {
                         co_return judge_batch(*raw_result, batch_start, batch_end,
                             validated_blocks, validated_txids, parse_failed, rejection,
-                            std::nullopt);
+                            std::nullopt, &reused_mining_validation);
                     }, ::asio::use_awaitable);
             }
 
@@ -2923,7 +2934,16 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
             // output (live UTXO set) so full validation can resolve prevouts.
             auto const* block_bloom = (h <= checkpoint_height) ? bloom_ptr : nullptr;
             auto const block_pos = chain.headers().get_block_pos(idx);
-            auto block_delta_result = blockchain::process_compact_block_utxos(
+            std::optional<blockchain::utxo_raw_delta> prepared_delta;
+            if (reused_mining_validation) {
+                auto const size = validated_blocks[i]->transactions().front().serialized_size(true);
+                prepared_delta = blockchain::materialize_prepared_mining_delta(*reused_mining_validation,
+                    *parsed, chain.headers().get_hash(idx), uint32_t(size), mtp, network,
+                    int16_t(block_pos.file), block_pos.pos);
+            }
+            auto block_delta_result = prepared_delta
+                ? expect<blockchain::utxo_raw_delta>{std::move(*prepared_delta)}
+                : blockchain::process_compact_block_utxos(
                 *parsed, chain.headers().get_hash(idx), h, mtp, network,
                 int16_t(block_pos.file), block_pos.pos,
                 block_bloom);
@@ -2945,7 +2965,9 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
             // happen near the tip). Captured from the block's OWN delta, before
             // merge collapses same-batch spends, and before the batch is applied.
             if (h > checkpoint_height) {
-                auto undo = blockchain::capture_block_undo(block_delta, delta, chain, h);
+                auto undo = prepared_delta
+                    ? std::expected<database::block_undo, database::result_code>{reused_mining_validation->undo}
+                    : blockchain::capture_block_undo(block_delta, delta, chain, h);
                 if ( ! undo) {
                     // Nothing is applied yet, so the state is clean — but neither
                     // cause is one to retry into. A read that failed is storage
@@ -2983,7 +3005,10 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
             // dropped either, and a UTXO set quietly missing a block's outputs is
             // worse than a stop. Treated like the other local, non-retryable
             // disagreements above.
-            if (delta.merge(std::move(block_delta))
+            if (prepared_delta) {
+                delta = std::move(block_delta);
+                spdlog::debug("[utxo_build] Reused prepared mining validation and UTXO delta at {}", h);
+            } else if (delta.merge(std::move(block_delta))
                     != blockchain::delta_merge_result::ok) {
                 spdlog::critical("[utxo_build] The block at height {} re-creates an output the "
                     "batch already holds and is not one of the two BIP30 exceptions", h);

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <vector>
 
@@ -18,10 +19,12 @@
 #include <kth/blockchain/interface/block_chain.hpp>
 #include <kth/blockchain/settings.hpp>
 #include <kth/blockchain/validate/fork_join.hpp>
+#include <kth/blockchain/validate/prepared_mining_block.hpp>
 #include <kth/blockchain/validate/validate_header.hpp>
 #include <kth/blockchain/validate/validate_input.hpp>
 #include <kth/domain/constants.hpp>
 #include <kth/domain/chain/faster_blocks.hpp>
+#include <kth/domain/chain/merkle.hpp>
 #include <kth/infrastructure/utility/assert.hpp>
 
 #if defined(KTH_SIGVERIFY_TURBO_BATCH)
@@ -35,6 +38,17 @@ namespace kth::blockchain {
 using namespace kth::domain::chain;
 
 namespace {
+
+struct mining_precheck {
+    domain::chain::chain_state::ptr state;
+    uint64_t fees = 0;
+    uint64_t sigchecks = 0;
+};
+
+code validate_block_batch_impl(block_chain const& chain, settings const& settings,
+    domain::config::network network, std::vector<block_const_ptr> const& blocks,
+    std::span<hash_list const> txids, size_t start_height, batch_rejection& rejection,
+    database::header_abla_record const* unpublished_parent, mining_precheck* precheck);
 
 // Key for the intra-batch created-output and spent-output indexes.
 struct bv_outpoint {
@@ -84,7 +98,172 @@ struct verify_task {
     size_t height;   // for diagnostics and per-block SigChecks accounting
 };
 
+code check_transaction_context(transaction const& tx, domain::script_flags_t flags,
+    domain::chain::block_ticks const& ticks, size_t height, uint32_t finality_time) {
+#if defined(KTH_CURRENCY_BCH)
+    // Blocks do not go through transaction::accept().
+    if (script::is_enabled(flags, domain::machine::script_flags::bch_tokens)
+        && (tx.version() < transaction_version_min || tx.version() > transaction_version_max)) {
+        return error::invalid_tx_version;
+    }
+#endif
+    return tx.is_final(ticks, height, finality_time) ? error::success : error::block_non_final;
+}
+
+code check_coinbase_context(block const& block, domain::config::network network, size_t height,
+    bool faster_blocks, domain::script_flags_t flags) {
+    // Test networks enforce the shape after H_a; mainnet uses the fixed
+    // collision heights and the exact-TXID exception from the CHIP.
+    if ((network == domain::config::network::mainnet || faster_blocks)
+        && block.has_forbidden_coinbase_shape(network, height)) {
+        return error::coinbase_shape;
+    }
+#if defined(KTH_CURRENCY_BCH)
+    return block.transactions().front().validate_tokens(flags);
+#else
+    return error::success;
+#endif
+}
+
 } // namespace
+
+boost::shared_ptr<prepared_mining_block const> prepare_mining_block(
+    block_chain const& chain, mining_template const& work) {
+#if defined(KTH_CURRENCY_BCH)
+    auto const view = chain.chain_view();
+    if (!view || !view->state || chain.transition_in_progress() || work.selection.txs.empty()
+        || view->tip_hash != work.previous_block_hash || view->state->height() != work.height) {
+        return {};
+    }
+    auto const flags = view->state->enabled_flags();
+    // With BIP113 finality is independent of the solved header's timestamp.
+    // Modern BCH also gives us CTOR and a height-committed coinbase.
+    if (!view->state->is_euclid_enabled()
+        || !script::is_enabled(flags, domain::machine::script_flags::bip113_rule)
+        || !script::is_enabled(flags, domain::machine::script_flags::bip34_rule)
+        || work.height > std::numeric_limits<uint32_t>::max()) {
+        return {};
+    }
+
+    auto const number = infrastructure::machine::number::from_int(int64_t(work.height));
+    if (!number) {
+        return {};
+    }
+    domain::machine::operation::list coinbase_script;
+    coinbase_script.emplace_back(number->data(), true);
+    coinbase_script.emplace_back(domain::machine::opcode::push_size_0);
+    transaction::list txs;
+    txs.reserve(work.selection.txs.size() + 1);
+    txs.emplace_back(2, 0, input::list{input(output_point{null_hash, point::null_index},
+        script(std::move(coinbase_script)), max_uint32)}, output::list{output(0, script{}, {})});
+    for (auto const& tx : work.selection.txs) {
+        txs.push_back(*tx);
+    }
+    hash_list ids;
+    ids.reserve(txs.size());
+    for (auto const& tx : txs) {
+        ids.push_back(tx.hash());
+    }
+    auto const height = uint32_t(work.height);
+    auto const candidate = std::make_shared<domain::message::block const>(
+        header{work.version, work.previous_block_hash, merkle_root(ids), work.min_time, work.bits, 0},
+        std::move(txs));
+    auto const& settings = chain.chain_settings();
+    auto const network = view->state->network();
+    batch_rejection rejection;
+    mining_precheck precheck{view->state};
+    if (validate_block_batch_impl(chain, settings, network, {candidate}, {&ids, 1}, height,
+            rejection, nullptr, &precheck)) {
+        return {};
+    }
+
+    auto const raw = to_data_chunk(static_cast<block const&>(*candidate));
+    auto parsed = parse_utxo_block(raw, ids);
+    if (!parsed) {
+        return {};
+    }
+    // The placeholder is useful for applying all the normal validation rules.
+    // Its outputs must never be in the resulting UTXO changes or undo record.
+    std::erase_if(parsed->outputs, [](auto const& output) { return output.coinbase; });
+    auto const mtp = view->state->median_time_past();
+    auto delta = process_compact_block_utxos(*parsed, candidate->hash(), height, mtp, network, 0, 0);
+    if (!delta) {
+        return {};
+    }
+    auto undo = capture_block_undo(*delta, {}, chain, height);
+    if (!undo || chain.transition_in_progress() || chain.chain_view() != view) {
+        return {};
+    }
+
+    auto const coinbase_size = uint32_t(candidate->transactions().front().serialized_size(true));
+    ids.erase(ids.begin());
+    return boost::make_shared<prepared_mining_block>(prepared_mining_block{
+        view->generation, view->tip_hash, height, mtp, flags, view->state->ticks(),
+        precheck.fees, precheck.sigchecks, coinbase_size, std::move(ids),
+        std::move(*delta), std::move(*undo)});
+#else
+    return {};
+#endif
+}
+
+bool matches_prepared_mining_block(block_chain const& chain,
+    prepared_mining_block const& prepared, block const& block,
+    std::span<hash_digest const> txids, uint32_t height) {
+#if defined(KTH_CURRENCY_BCH)
+    auto const view = chain.chain_view();
+    if (!view || !view->state || view->generation != prepared.generation || view->tip_hash != prepared.parent
+        || chain.transition_in_progress() || height != prepared.height
+        || block.header().previous_block_hash() != prepared.parent
+        || txids.size() != prepared.transactions.size() + 1 || txids.size() != block.transactions().size()
+        || !std::ranges::equal(txids.subspan(1), prepared.transactions)) {
+        return false;
+    }
+    auto const& settings = chain.chain_settings();
+    auto const network = view->state->network();
+    auto const hash = block.hash();
+    if (is_bip30_exception({hash, height}, network) || !block.is_valid_merkle_root(txids)) {
+        return false;
+    }
+    uint64_t const sizes[]{block.serialized_size()};
+    auto const& headers = chain.headers();
+    auto const idx = headers.find(hash);
+    auto const parent = headers.find(prepared.parent);
+    if (idx == header_index::null_index || parent == header_index::null_index) {
+        return false;
+    }
+    auto states = abla_states_for_batch(chain, settings, network, height, sizes, idx);
+    if (!states) {
+        return false;
+    }
+    validate_header const validator(settings, network);
+    auto state = validator.chain_state_at(block.header(), hash, height, parent, headers, &states->front());
+    if (!state || !*state || !(*state)->is_euclid_enabled() || (*state)->enabled_flags() != prepared.flags
+        || (*state)->median_time_past() != prepared.median_time_past || (*state)->ticks() != prepared.ticks
+        || sizes[0] > (*state)->dynamic_max_block_size() || sizes[0] > static_absolute_max_block_size()
+        || prepared.sigchecks > (*state)->dynamic_max_block_size() / block_maxbytes_maxsigchecks_ratio) {
+        return false;
+    }
+
+    auto const& coinbase = block.transactions().front();
+    if (!coinbase.is_coinbase() || coinbase.check(static_absolute_max_block_size(), false, true)
+        || !block.is_valid_coinbase_script(height) || coinbase.serialized_size(true) > max_tx_size
+        || check_transaction_context(coinbase, prepared.flags, prepared.ticks, height, prepared.median_time_past)
+        || check_coinbase_context(block, network, height, (*state)->is_faster_blocks_active(), prepared.flags)
+        || coinbase.total_output_value() > block::subsidy(prepared.ticks, height, settings.retarget) + prepared.fees) {
+        return false;
+    }
+    // Even an old unspent output that shares the final coinbase's outpoint
+    // would resolve to the immature coinbase during ordinary validation.
+    for (uint32_t i = 0; i < coinbase.outputs().size(); ++i) {
+        if (prepared.delta.deletes.contains(utxoz::make_outpoint(txids.front(), i))) {
+            return false;
+        }
+    }
+    return !chain.transition_in_progress() && chain.chain_view() == view;
+#else
+    return false;
+#endif
+}
 
 code enforce_sigcheck_limits(
     std::vector<sigcheck_entry> const& entries,
@@ -170,7 +349,23 @@ code validate_block_batch(
     std::span<hash_list const> txids,
     size_t start_height,
     batch_rejection& rejection,
-    [[maybe_unused]] database::header_abla_record const* unpublished_parent) {
+    database::header_abla_record const* unpublished_parent) {
+    return validate_block_batch_impl(chain, settings, network, blocks, txids, start_height,
+        rejection, unpublished_parent, nullptr);
+}
+
+namespace {
+
+code validate_block_batch_impl(
+    block_chain const& chain,
+    settings const& settings,
+    domain::config::network network,
+    std::vector<block_const_ptr> const& blocks,
+    std::span<hash_list const> txids,
+    size_t start_height,
+    batch_rejection& rejection,
+    [[maybe_unused]] database::header_abla_record const* unpublished_parent,
+    mining_precheck* precheck) {
 
     if (blocks.empty()) {
         return error::success;
@@ -270,7 +465,7 @@ code validate_block_batch(
     // Header validation has no such state, so a limit read from a chain_state
     // built without it would be the floor.
     std::vector<domain::chain::abla::state> abla_states;
-    {
+    if ( ! precheck) {
         std::vector<uint64_t> sizes(blocks.size());
         for (size_t i = 0; i < blocks.size(); ++i) {
             sizes[i] = alone[i].size;
@@ -362,8 +557,9 @@ code validate_block_batch(
             return fault(error::not_found);
         }
 #if defined(KTH_CURRENCY_BCH)
-        auto cs = header_validator.chain_state_at(
-            block.header(), block.hash(), height, parent_idx, header_index, &abla_states[i]);
+        auto cs = precheck ? expect<domain::chain::chain_state::ptr>{precheck->state}
+            : header_validator.chain_state_at(block.header(), block.hash(), height, parent_idx,
+                header_index, &abla_states[i]);
 #else
         auto cs = header_validator.chain_state_at(
             block.header(), block.hash(), height, parent_idx, header_index);
@@ -418,21 +614,11 @@ code validate_block_batch(
         }
 #endif
 
+        auto const finality_time = script::is_enabled(block_flags[i], domain::machine::script_flags::bip113_rule)
+            ? block_mtp[i] : block.header().timestamp();
         for (auto const& tx : block.transactions()) {
-#if defined(KTH_CURRENCY_BCH)
-            // Descartes (BCHN: Upgrade 9) restricts every transaction's
-            // version, including coinbase. Blocks do not go through accept().
-            if (script::is_enabled(block_flags[i], domain::machine::script_flags::bch_tokens)
-                && (tx.version() < transaction_version_min || tx.version() > transaction_version_max)) {
-                return refuse(i, error::invalid_tx_version);
-            }
-#endif
-            auto const finality_time = script::is_enabled(block_flags[i], domain::machine::script_flags::bip113_rule)
-                ? block_mtp[i] : block.header().timestamp();
-            // The branch schedule gates the coinbase exemption after H_a;
-            // ordinary transactions retain their absolute timelocks.
-            if (!tx.is_final(block_schedule[i], height, finality_time)) {
-                return refuse(i, error::block_non_final);
+            if (auto const ec = check_transaction_context(tx, block_flags[i], block_schedule[i], height, finality_time); ec) {
+                return refuse(i, ec);
             }
             if (tx.is_coinbase()) {
                 continue;
@@ -563,30 +749,16 @@ code validate_block_batch(
     for (size_t i = 0; i < blocks.size(); ++i) {
         auto const height = start_height + i;
         uint64_t block_fees = 0;
-        uint64_t coinbase_value = 0;
         auto const& ticks = block_schedule[i];
 
-        // Test networks enforce the shape after H_a; mainnet uses the fixed
-        // collision heights and the exact-TXID exception from the CHIP.
-        if ((network == domain::config::network::mainnet || block_governed[i] != 0)
-            && blocks[i]->has_forbidden_coinbase_shape(network, height)) {
-            return refuse(i, error::coinbase_shape);
+        if (auto const ec = check_coinbase_context(*blocks[i], network, height,
+                block_governed[i] != 0, block_flags[i]); ec) {
+            return refuse(i, ec);
         }
 
         auto const& transactions = blocks[i]->transactions();
-        for (size_t tx_index = 0; tx_index < transactions.size(); ++tx_index) {
+        for (size_t tx_index = 1; tx_index < transactions.size(); ++tx_index) {
             auto const& tx = transactions[tx_index];
-            if (tx.is_coinbase()) {
-#if defined(KTH_CURRENCY_BCH)
-                if (auto const ec = tx.validate_tokens(block_flags[i]); ec) {
-                    return refuse(i, ec);
-                }
-#endif
-                for (auto const& o : tx.outputs()) {
-                    coinbase_value += o.value();
-                }
-                continue;
-            }
 
             uint64_t in_value = 0;
             uint64_t out_value = 0;
@@ -713,8 +885,11 @@ code validate_block_batch(
         }
 
         auto const reward = block::subsidy(ticks, height, settings.retarget) + block_fees;
-        if (coinbase_value > reward) {
+        if (transactions.front().total_output_value() > reward) {
             return refuse(i, error::coinbase_value_limit);
+        }
+        if (precheck) {
+            precheck->fees = block_fees;
         }
     }
 
@@ -955,8 +1130,13 @@ code validate_block_batch(
         auto const reused = std::ranges::count(reused_scripts, uint8_t{1});
         spdlog::debug("[batch_validate] reused mempool script checks for {}/{} transactions", reused, tasks.size());
     }
+    if (precheck) {
+        precheck->sigchecks = std::accumulate(task_sigchecks.begin(), task_sigchecks.end(), uint64_t{0});
+    }
     return error::success;
 }
+
+} // namespace
 
 std::expected<parsed_block_batch, batch_parse_failure>
 parse_block_batch(std::span<data_chunk const> raw_blocks) {

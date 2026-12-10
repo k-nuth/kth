@@ -78,6 +78,7 @@ KB_API std::optional<uint32_t> reconcile_tip(
 
 using kth::awaitable_expected;
 using database::heights_t;
+struct prepared_mining_block;
 
 // One pooled transaction's own metadata (== BCHN getmempoolentry scalars; its
 // depends / spentby are separate list queries).
@@ -1145,6 +1146,8 @@ struct KB_API block_chain {
     [[nodiscard]] awaitable_expected<blockchain::mining_template>
     fetch_mining_template(uint64_t coinbase_reserve_size) const;
 
+    [[nodiscard]] boost::shared_ptr<prepared_mining_block const> prepared_mining_selection() const;
+
     // Optional request clock for deterministic callers; nullopt samples wall time.
     //
     // `after_generation` is for a caller that already holds the template
@@ -1404,6 +1407,9 @@ private:
         uint64_t coinbase_reserve_sigchecks;
     };
     mutable boost::atomic_shared_ptr<template_snapshot> template_cache_;
+    mutable boost::atomic_shared_ptr<prepared_mining_block const> prepared_mining_block_;
+    mutable std::atomic<bool> preparing_mining_block_{false};
+    void schedule_mining_preparation(boost::shared_ptr<template_snapshot> work) const;
     /// Ends the hydration phase. Called once, by the start path, after the header
     /// index has been materialised. One way only: there is no counterpart that
     /// reopens it, so a run that has begun answering from the index cannot go

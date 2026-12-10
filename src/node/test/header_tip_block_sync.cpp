@@ -42,6 +42,7 @@
 
 #include <kth/blockchain/local_block_admission.hpp>
 #include <kth/blockchain/pools/mempool.hpp>
+#include <kth/blockchain/validate/prepared_mining_block.hpp>
 #include <kth/domain/chain/chain_state.hpp>
 #include <kth/domain/constants/functions.hpp>
 #include <kth/domain/message/compact_block.hpp>
@@ -2314,8 +2315,12 @@ bool connected_at(chain_fixture& fixture, domain::chain::block const& blk, size_
 TEST_CASE("integrated: a compact block whose transactions are in the mempool connects without a download",
           "[header_tip][integration][compact_blocks]") {
     bool known_header = false;
+    bool prepare_selection = false;
     SECTION("the compact block brings its header") {}
     SECTION("its header is already the next one on the active chain") { known_header = true; }
+#if defined(KTH_CURRENCY_BCH) && ! defined(__EMSCRIPTEN__)
+    SECTION("a locally mined selection was prepared before the compact block arrived") { prepare_selection = true; }
+#endif
 
     captured_log log;
     chain_fixture fixture{"compact_mempool"};
@@ -2332,6 +2337,20 @@ TEST_CASE("integrated: a compact block whose transactions are in the mempool con
 #if defined(KTH_CURRENCY_BCH)
     REQUIRE(entry->script_context);
 #endif
+    if (prepare_selection) {
+        auto const work = ::asio::co_spawn(chain.executor(),
+            chain.fetch_mining_template(blockchain::default_coinbase_reserve_size), ::asio::use_future).get();
+        REQUIRE(work);
+        REQUIRE(work->selection.txs.size() == 1u);
+        REQUIRE(work->selection.txs.front()->hash() == spend->hash());
+        REQUIRE(wait_until([&] { return bool(chain.prepared_mining_selection()); }, quick));
+        auto const prepared = chain.prepared_mining_selection();
+        auto const overclaim = mine_block(block.header().previous_block_hash(), 101,
+            block.header().timestamp(), 9, {block.transactions()[1]}, 1001);
+        REQUIRE(chain.headers().add(overclaim.hash(), overclaim.header()).inserted);
+        CHECK_FALSE(blockchain::matches_prepared_mining_block(chain, *prepared,
+            overclaim, overclaim.to_hashes(), 101));
+    }
     if (known_header) {
         REQUIRE(fixture.organizer().add_headers(headers_of({block})).headers_added == 1u);
         persist_headers(fixture, {block}, 101);
@@ -2371,6 +2390,24 @@ TEST_CASE("integrated: a compact block whose transactions are in the mempool con
             message.command == domain::message::get_block_transactions::command;
     }));
     CHECK(log.count("block_range_request") == 0u);
+    if (prepare_selection) {
+        CHECK(log.count("Reused prepared mining validation and UTXO delta at 101") == 1u);
+        auto const old_outpoint = spend->inputs().front().previous_output();
+        CHECK_FALSE(chain.get_utxo(old_outpoint, 102));
+        auto const new_output = chain.get_utxo(domain::chain::output_point{spend->hash(), 0}, 102);
+        REQUIRE(new_output);
+        CHECK(new_output->output == spend->outputs().front());
+        auto const idx = chain.headers().find(block.hash());
+        auto const undo = chain.read_block_undo(idx, block.header().previous_block_hash());
+        REQUIRE(undo);
+        REQUIRE(undo->spent.size() == 1u);
+        CHECK(undo->spent.front().key == utxoz::make_outpoint(old_outpoint.hash(), old_outpoint.index()));
+        CHECK(undo->spent.front().height == 1u);
+        auto const prepared = chain.prepared_mining_selection();
+        REQUIRE(prepared);
+        CHECK_FALSE(blockchain::matches_prepared_mining_block(chain, *prepared,
+            block, block.to_hashes(), 101));
+    }
 }
 
 TEST_CASE("integrated: missing transactions come with blocktxn, and a block that cannot be rebuilt is downloaded",

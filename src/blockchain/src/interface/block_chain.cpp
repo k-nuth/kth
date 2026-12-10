@@ -29,6 +29,7 @@
 
 #include <kth/blockchain/pools/mempool_config.hpp>
 #include <kth/blockchain/pools/template_prevouts.hpp>
+#include <kth/blockchain/validate/prepared_mining_block.hpp>
 #include <kth/blockchain/populate/populate_chain_state.hpp>
 #include <kth/blockchain/settings.hpp>
 #include <kth/database.hpp>
@@ -3798,7 +3799,41 @@ block_chain::fetch_mining_template(blockchain::coinbase_reserve reserve, std::op
         template_snapshot{std::move(built), previous, view.generation, now,
             coinbase_reserve_size, coinbase_reserve_sigchecks});
     template_cache_.store(next);
+    schedule_mining_preparation(next);
     co_return next->value;
+}
+
+boost::shared_ptr<prepared_mining_block const> block_chain::prepared_mining_selection() const {
+    return prepared_mining_block_.load();
+}
+
+void block_chain::schedule_mining_preparation(boost::shared_ptr<template_snapshot> work) const {
+#if defined(KTH_CURRENCY_BCH) && ! defined(__EMSCRIPTEN__)
+    if (work->value.selection.txs.empty() || preparing_mining_block_.exchange(true)) {
+        return;
+    }
+    // At most one background request per node. The pool joins before the chain
+    // or its databases close, and rebuilding a template never waits for this job.
+    ::asio::post(executor(), [this, work = std::move(work)] {
+        struct release_slot {
+            std::atomic<bool>& flag;
+            ~release_slot() { flag.store(false); }
+        } const release{preparing_mining_block_};
+        if (stopped()) {
+            return;
+        }
+        try {
+            auto prepared = prepare_mining_block(*this, work->value);
+            if (prepared && !stopped()) {
+                spdlog::debug("[blockchain] Prepared mining selection of {} transactions at {}",
+                    prepared->transactions.size(), prepared->height);
+                prepared_mining_block_.store(std::move(prepared));
+            }
+        } catch (std::exception const& error) {
+            spdlog::debug("[blockchain] Mining selection preparation failed: {}", error.what());
+        }
+    });
+#endif
 }
 
 awaitable_expected<blockchain::mining_info>

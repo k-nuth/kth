@@ -4,6 +4,7 @@
 
 #include <kth/infrastructure/utility/platform_timer.hpp>
 #include <kth/blockchain/utxo_builder.hpp>
+#include <kth/blockchain/validate/prepared_mining_block.hpp>
 
 #include <kth/infrastructure/math/hash_batch.hpp>
 
@@ -440,6 +441,42 @@ expect<utxo_raw_delta> process_compact_block_utxos(
         }
     }
 
+    return delta;
+}
+
+std::optional<utxo_raw_delta> materialize_prepared_mining_delta(
+    prepared_mining_block const& prepared, utxo_compact_block const& block,
+    hash_digest const& block_hash, [[maybe_unused]] uint32_t coinbase_size, uint32_t median_time_past,
+    domain::config::network network, int16_t file_number, uint32_t block_data_pos) {
+    if (median_time_past != prepared.median_time_past) {
+        return std::nullopt;
+    }
+    utxo_compact_block coinbase;
+    auto const end = std::ranges::find_if_not(block.outputs, [](auto const& output) { return output.coinbase; });
+    coinbase.outputs.assign(block.outputs.begin(), end);
+    auto coinbase_delta = process_compact_block_utxos(coinbase, block_hash, prepared.height,
+        median_time_past, network, file_number, block_data_pos);
+    if (!coinbase_delta) {
+        return std::nullopt;
+    }
+
+    auto delta = prepared.delta;
+#if defined(KTH_UTXOZ_REFERENCE_MODE)
+    for (auto& [key, output] : delta.inserts) {
+        utxoz::reference_location location;
+        std::memcpy(&location, output.data.data(), sizeof(location));
+        auto const offset = uint64_t(location.offset) + block_data_pos + coinbase_size;
+        if (offset < prepared.placeholder_coinbase_size
+            || offset - prepared.placeholder_coinbase_size > std::numeric_limits<uint32_t>::max()) {
+            return std::nullopt;
+        }
+        location = {uint32_t(file_number), uint32_t(offset - prepared.placeholder_coinbase_size)};
+        std::memcpy(output.data.data(), &location, sizeof(location));
+    }
+#endif
+    if (delta.merge(std::move(*coinbase_delta)) != delta_merge_result::ok) {
+        return std::nullopt;
+    }
     return delta;
 }
 
