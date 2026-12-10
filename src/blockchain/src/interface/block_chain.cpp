@@ -2426,10 +2426,6 @@ block_validation_store& block_chain::block_validations() const {
     return block_validations_;
 }
 
-transaction_validation_store& block_chain::transaction_validations() const {
-    return transaction_validations_;
-}
-
 namespace {
 
 // Holds the validation mutex at high priority for a scope. The exclusion the

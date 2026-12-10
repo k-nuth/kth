@@ -29,10 +29,7 @@ code check_pool(transaction const& tx, settings const& s) {
     database::settings db;
     block_chain chain{s, db, domain::config::network::regtest, false};
     validate_transaction validator{ctx.get_executor(), 1, chain, s};
-    auto pending = ::asio::co_spawn(ctx, validator.check(
-        std::make_shared<domain::message::transaction>(tx)), ::asio::use_future);
-    ctx.run();
-    return pending.get();
+    return validator.check(tx);
 }
 }
 

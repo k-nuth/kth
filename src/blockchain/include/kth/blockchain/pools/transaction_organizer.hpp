@@ -8,13 +8,16 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <memory>
 #include <optional>
+#include <stop_token>
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include <kth/blockchain/define.hpp>
+#include <kth/blockchain/pools/transaction_admission.hpp>
 #include <kth/blockchain/settings.hpp>
 #include <kth/blockchain/validate/validate_transaction.hpp>
 #include <kth/domain.hpp>
@@ -25,7 +28,6 @@
 
 #include <asio/any_io_executor.hpp>
 #include <asio/awaitable.hpp>
-#include <asio/experimental/concurrent_channel.hpp>
 
 #include <kth/infrastructure/utility/broadcaster.hpp>
 
@@ -38,6 +40,12 @@ struct block_chain;
 
 /// This class is thread safe.
 /// Organises transactions via the transaction pool to the blockchain.
+///
+/// organize(), transaction_validate() and test_accept() only queue a request
+/// for the admission line (see transaction_admission.hpp) and suspend until
+/// its owner answers. A caller cancelled while it waits gets operation_aborted
+/// and its request, if the owner has not taken it yet, is dropped; work the
+/// owner already took completes. stop() answers every waiter service_stopped.
 struct KB_API transaction_organizer {
     using executor_type = ::asio::any_io_executor;
     using ptr = std::shared_ptr<transaction_organizer>;
@@ -47,6 +55,7 @@ struct KB_API transaction_organizer {
     using ds_proof_broadcaster = broadcaster<double_spend_proof_const_ptr>;
 
     transaction_organizer(prioritized_mutex& mutex, executor_type executor, size_t threads, threadpool& thread_pool, block_chain& chain, settings const& settings);
+    virtual ~transaction_organizer();
 
     bool start();
     bool stop();
@@ -88,9 +97,33 @@ protected:
     bool stopped() const;
     uint64_t price(transaction_const_ptr tx) const;
 
+    // One script check of a part. Virtual so that a test can make a verifier
+    // fail.
+    virtual std::expected<size_t, code> run_script_check(script_check const& check,
+        domain::script_flags_t flags) const;
+
+    // A task of the line ended with an exception: writes down why, closes
+    // admission and wakes every caller that is waiting.
+    void line_failed(std::exception_ptr failure);
+
 private:
-    ::asio::awaitable<code> organize_attempt(transaction_const_ptr tx, std::optional<uint64_t> first_seen);
-    awaitable_expected<size_t> validate_attempt(transaction_const_ptr tx);
+    // Reception: queues one request for the owner and waits for its answer.
+    ::asio::awaitable<admission_result> request_admission(transaction_const_ptr tx,
+        admission_kind kind, std::optional<uint64_t> first_seen) const;
+
+    // The stations of the line. They run on executor_ from start() until
+    // stop() closes their channels or that executor stops. None of them uses
+    // this object once the stop is signalled: each looks at its own copy of
+    // the stop token whenever it resumes, before anything else. The executor
+    // may outlive the organizer, as the browser's does.
+    ::asio::awaitable<void> admission_owner(std::stop_token stop);
+    ::asio::awaitable<void> script_verifier(std::stop_token stop);
+    void close_line();
+    script_part_result run_script_part(script_check_part const& part) const;
+
+    // The owner's steps for one transaction.
+    code pool_conflict(domain::chain::transaction const& tx) const;
+    code sequence(admission_request const& request, domain::chain::chain_state::ptr const& state) const;
 
     // Subscription.
     void notify(transaction_const_ptr tx);
@@ -105,10 +138,17 @@ private:
     settings const& settings_;
     executor_type executor_;
     size_t threads_;
-    // Transfer permission to use the validator through a channel. Waiting for
-    // another admission suspends the caller instead of occupying its executor.
-    mutable ::asio::experimental::concurrent_channel<void(std::error_code)> admission_;
     validate_transaction validator_;
+
+    // The admission line. Callers send on requests_; the owner lends parts of
+    // a lot to the verifiers on parts_ and they hand them back on parts_done_.
+    // stop_ wakes every caller that is waiting for a place or for its answer.
+    bool line_started_{false};
+    std::stop_source stop_;
+    mutable admission_request_channel requests_;
+    script_check_part_channel parts_;
+    script_part_result_channel parts_done_;
+
     transaction_broadcaster broadcaster_;
     ds_proof_broadcaster ds_proof_broadcaster_;
 
