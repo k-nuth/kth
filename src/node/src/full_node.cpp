@@ -5,7 +5,9 @@
 #include <kth/blockchain/detail/block_chain_internal.hpp>
 
 #include <kth/node/full_node.hpp>
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
 #include <kth/node/sync/experimental_relay.hpp>
+#endif
 
 #include <cmath>
 #include <cstddef>
@@ -211,7 +213,7 @@ full_node::~full_node() {
             });
     }
 #endif
-#if defined(KTH_CURRENCY_BCH) && ! defined(__EMSCRIPTEN__)
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
     if (node_settings_.experimental_block_relay) {
         sync::register_experimental_relay(network_, chain_);
         network_.enable_experimental_block_relay();
@@ -223,10 +225,13 @@ full_node::~full_node() {
     network_.set_tip_announcement_handler(
         [this](peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced) {
             return sync::announce_tip(chain_.headers(), peer, tip, last_announced,
-                [this](hash_digest const& hash) { return compact_tips_.get(hash); },
-                [this](peer_session& session, hash_digest const& hash) {
+                [this](hash_digest const& hash) { return compact_tips_.get(hash); }
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
+                , [this](peer_session& session, hash_digest const& hash) {
                     return sync::announce_experimental_block(chain_, session, hash);
-                });
+                }
+#endif
+            );
         });
     // The fee filter (BIP133) each peer's service sends on its schedule: the
     // mempool's minimum, rounded as BCHN rounds it, never below the relay

@@ -3,7 +3,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <kth/node/p2p_node.hpp>
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
 #include <kth/node/sync/experimental_relay.hpp>
+#endif
 
 #include <kth/node/detail/block_announcements.hpp>
 #include <kth/node/detail/outbound_connections.hpp>
@@ -1013,7 +1015,9 @@ bool p2p_node::observe_block_message(peer_session::ptr const& peer, raw_message 
         return true;
     }
     if (command == domain::message::compact_block::command) {
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
         sync::observe_relay_fallback(*peer, raw);
+#endif
         // BIP152 announcement. Once the node is caught up it rebuilds the
         // block from its mempool, and the header then stays out of the
         // ingest: it would open a download of the block being rebuilt. One
@@ -2246,9 +2250,11 @@ void p2p_node::wake_status_task() noexcept {
                             bool const high_bandwidth = compact_high_bandwidth_
                                 && co_await manager_.take_compact_slot(peer, max_high_bandwidth_compact_peers);
                             co_await peer->send(domain::message::send_compact(high_bandwidth, 1));
+#if defined(KTH_WITH_EXPERIMENTAL_BLOCK_RELAY)
                             if (experimental_block_relay_ && high_bandwidth && !peer->is_websocket()) {
                                 co_await peer->send(sync::begin_relay_negotiation(*peer));
                             }
+#endif
                         }
 
                         // Send success response to caller

@@ -111,6 +111,7 @@ class KthRecipe(KnuthConanFileV2):
         # Compact block filters for light wallets (Neutrino, BIP157/158). Not
         # part of the consensus protocol, so off unless asked for.
         "neutrino": [True, False],
+        "experimental_block_relay": [True, False],
         # Outbound connections through a SOCKS5 proxy (Tor). Not part of the
         # consensus protocol, so off unless asked for.
         "socks5": [True, False],
@@ -171,6 +172,7 @@ class KthRecipe(KnuthConanFileV2):
         "wasm_simd": True,
         "websocket": False,
         "neutrino": False,
+        "experimental_block_relay": False,
         "socks5": False,
         "bloom_filters": False,
         "sv2": False,
@@ -205,6 +207,9 @@ class KthRecipe(KnuthConanFileV2):
             raise ConanInvalidConfiguration("browser_node requires Emscripten and standalone Asio")
         # The regular filter built is the one of Bitcoin Cash, which is not
         # the basic filter of BIP158.
+        if self.options.experimental_block_relay and (
+                self.options.currency != "BCH" or self.settings.os == "Emscripten"):
+            raise ConanInvalidConfiguration("experimental_block_relay requires a native BCH node")
         if self.options.neutrino and self.options.currency != "BCH":
             raise ConanInvalidConfiguration("neutrino requires currency=BCH")
         # The proposal is one of Bitcoin Cash.
@@ -436,6 +441,7 @@ class KthRecipe(KnuthConanFileV2):
         if self.settings.os == "Emscripten":
             tc.variables["KTH_WASM_SIMD"] = option_on_off(self.options.wasm_simd)
         tc.variables["KTH_WITH_WEBSOCKET"] = option_on_off(self.options.websocket)
+        tc.variables["KTH_WITH_EXPERIMENTAL_BLOCK_RELAY"] = option_on_off(self.options.experimental_block_relay)
         tc.variables["KTH_WITH_NEUTRINO"] = option_on_off(self.options.neutrino)
         tc.variables["KTH_WITH_SOCKS5"] = option_on_off(self.options.socks5)
         tc.variables["KTH_WITH_BLOOM_FILTERS"] = option_on_off(self.options.bloom_filters)
@@ -739,6 +745,8 @@ class KthRecipe(KnuthConanFileV2):
         self.cpp_info.components["node"].names["cmake_find_package"] = "node"
         self.cpp_info.components["node"].names["cmake_find_package_multi"] = "node"
         self.cpp_info.components["node"].defines = [currency_define, mempool_backend_define] + rpc_defines + static_defines + sigverify_defines
+        if self.options.experimental_block_relay:
+            self.cpp_info.components["node"].defines.append("KTH_WITH_EXPERIMENTAL_BLOCK_RELAY")
         if self.options.bloom_filters and self.settings.os != "Emscripten":
             self.cpp_info.components["node"].defines.append("KTH_WITH_BLOOM_FILTERS")
         if self.options.sv2 and self.settings.os != "Emscripten":
