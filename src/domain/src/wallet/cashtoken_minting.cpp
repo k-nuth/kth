@@ -1050,13 +1050,9 @@ create_token_burn(token_burn_params const& params) {
     bool const emit_op_return = params.message.has_value() && ! params.message->empty();
     if (emit_op_return) {
         data_chunk msg(params.message->begin(), params.message->end());
-        auto ops = chain::script::to_null_data_pattern(msg);
-        if (ops.empty()) {
-            return std::unexpected(kth::error::operation_failed);
-        }
         outputs.emplace_back(
             0,
-            chain::script{std::move(ops)},
+            chain::script{chain::script::to_null_data_pattern(msg)},
             chain::token_data_opt{}
         );
     }
@@ -1073,9 +1069,9 @@ create_token_burn(token_burn_params const& params) {
 
     // Compute the OP_RETURN output's actual serialised size. The P2PKH
     // approximation (34 bytes) understates it materially when the
-    // message is longer than ~23 bytes; at the 220-byte OP_RETURN limit
-    // the difference is ~200 sats per transaction, which can push the
-    // fee below the relay floor.
+    // message is longer than ~23 bytes; at the 80-byte limit above the
+    // difference is 58 sats per transaction, which can push the fee
+    // below the relay floor.
     //   serialized output = 8 (value) + varint(scriptlen) + scriptlen
     //   null-data script  = OP_RETURN (1) + push-prefix (1 for <=75 B,
     //                       2 for 76..255 B) + payload bytes
