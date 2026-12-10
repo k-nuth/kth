@@ -383,6 +383,7 @@ public:
     /// node.compact_blocks_high_bandwidth. Off, every peer is asked for low
     /// bandwidth (sendcmpct(0, 1)). Set before run().
     void set_compact_high_bandwidth(bool enabled);
+    void enable_experimental_block_relay() { experimental_block_relay_ = true; }
 
     // Manual connections
     // -------------------------------------------------------------------------
@@ -794,6 +795,8 @@ private:
     void ingest_compact_block(peer_session::ptr const& peer, raw_message const& raw);
     void announce_from_inventory(peer_session::ptr const& peer, raw_message const& raw,
                                  detail::tx_relay_backlog& backlog);
+    void announce_transactions_from_peer(peer_session::ptr const& peer, hash_list txids,
+        detail::tx_relay_backlog& backlog);
 
 
     /// A cmpctblock or a blocktxn, parsed whole, to the node's compact block
@@ -805,6 +808,7 @@ private:
     sync::compact_block_receiver* compact_blocks_{nullptr};
 
     bool compact_high_bandwidth_{true};
+    bool experimental_block_relay_{false};
 
     // Peers choose what goes in here, so it is bounded and its membership test
     // is constant time. Beyond the bound new hashes are refused and the refusal

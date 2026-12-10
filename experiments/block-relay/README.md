@@ -83,3 +83,27 @@ This compares the request and repair paths for one small block with
 deliberate misses. Native high-bandwidth announcements already skip the
 `getdata` request, so the timings should not be read as a comparison of
 unsolicited announcement latency.
+
+## Native Knuth experiment
+
+Enable `node.experimental_block_relay = true` on both BCH nodes. The
+setting defaults to false. The private `kthinvrelay` protocol is negotiated
+over TCP on peers with a local high-bandwidth compact block slot. Keep
+`node.compact_blocks_high_bandwidth` enabled. Other peers keep their normal
+announcements.
+
+The sender transmits transaction announcements as incremental,
+generation-scoped offers for negotiated peers. The recipient uses the same
+transaction relay as for an ordinary `inv` to fetch missing bodies. The recipient acknowledges slots when it has pinned the
+transaction bodies, including bodies admitted after the offer. Pinning is
+bounded to 8 MiB of serialized transactions per peer and the window can
+hold up to 200,000 slots. The native format chooses between a bitmap and
+CompactSize-encoded gaps, includes bodies outside the acknowledged set,
+and declines the experimental format when the selection alone would cost
+more than BIP152 short IDs. At rollover, a late block referencing a released
+generation falls back to BIP152.
+
+This native protocol is distinct from the original Python replay. It uses
+the node's existing wire transaction serialization and sends the rebuilt
+block through the usual admission path after checking the header and Merkle
+root. Both versions in an experiment should run the same branch.

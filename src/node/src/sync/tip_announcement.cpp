@@ -59,7 +59,8 @@ std::optional<tip_announcement> next_tip_announcement(blockchain::header_index c
 
 ::asio::awaitable<void> announce_tip(blockchain::header_index const& index,
     network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced,
-    compact_block_source compact) {
+    compact_block_source compact,
+    std::function<::asio::awaitable<bool>(network::peer_session&, hash_digest const&)> experimental) {
 
     // Nothing announced to this peer yet: it is taken to hold the tip's
     // parent, what the node connected before. If it does not, the headers do
@@ -81,6 +82,10 @@ std::optional<tip_announcement> next_tip_announcement(blockchain::header_index c
     // BIP152 high bandwidth: one new block on what the peer was last told
     // about goes out whole but for the transactions its mempool should hold.
     // Further than that the peer could not connect it, as with headers.
+    if (announcement->headers.size() == 1 && peer.prefers_compact_blocks()
+            && experimental && co_await experimental(peer, tip)) {
+        co_return;
+    }
     domain::message::compact_block::const_ptr compact_tip;
     if (announcement->headers.size() == 1 && peer.prefers_compact_blocks() && compact) {
         compact_tip = co_await compact(tip);

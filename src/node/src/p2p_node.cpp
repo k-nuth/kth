@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <kth/node/p2p_node.hpp>
+#include <kth/node/sync/experimental_relay.hpp>
 
 #include <kth/node/detail/block_announcements.hpp>
 #include <kth/node/detail/outbound_connections.hpp>
@@ -789,6 +790,7 @@ void message_dispatcher::set_tx_announcement_handler(detail::tx_announcement_sou
     // Batches of the order until one announcement's worth, or its end.
     while (announced.size() < limit) {
         auto const batch = co_await tx_announcement_.admitted_after(schedule.cursor(), limit);
+        sync::acknowledge_relay_admissions(peer, batch.entries);
         auto const complete = batch.entries.size() < limit;
         schedule.take(batch, complete, peer.tx_inventory(), limit, announced);
         if (complete) {
@@ -811,7 +813,9 @@ void message_dispatcher::set_tx_announcement_handler(detail::tx_announcement_sou
     }
     spdlog::trace("[dispatcher] Announcing {} transaction(s) to [{}]", inv->inventories().size(),
         peer.authority());
-    (void)co_await peer.send(*inv);
+    if (!sync::offer_relay_inventory(peer, announced)) {
+        (void)co_await peer.send(*inv);
+    }
 }
 
 void message_dispatcher::register_handler(std::string_view command, message_handler_fn handler) {
@@ -1012,6 +1016,7 @@ bool p2p_node::observe_block_message(peer_session::ptr const& peer, raw_message 
         return true;
     }
     if (command == domain::message::compact_block::command) {
+        sync::observe_relay_fallback(*peer, raw);
         // BIP152 announcement. Once the node is caught up it rebuilds the
         // block from its mempool, and the header then stays out of the
         // ingest: it would open a download of the block being rebuilt. One
@@ -1112,20 +1117,7 @@ detail::header_ingest_channels& p2p_node::header_ingest() {
 void p2p_node::announce_from_inventory(peer_session::ptr const& peer, raw_message const& raw,
                                        detail::tx_relay_backlog& backlog) {
     auto announced = detail::announced_in_inventory(raw.payload, peer->negotiated_version());
-
-    // The peer knows these: they are not announced back to it.
-    for (auto const& txid : announced.transactions) {
-        peer->tx_inventory().add_known(txid);
-    }
-
-    if ( ! announced.transactions.empty() && settings_.relay_transactions) {
-        auto const count = announced.transactions.size();
-        // Handed over, or kept by this read loop until the relay has room.
-        if ( ! backlog.submit(*tx_relay_, detail::tx_announced{peer, std::move(announced.transactions)})) {
-            spdlog::debug("[p2p_node] {} transaction(s) announced by [{}] not kept: past what a "
-                "peer may have pending", count, peer->authority());
-        }
-    }
+    announce_transactions_from_peer(peer, std::move(announced.transactions), backlog);
 
     if (announced.blocks.empty()) {
         // Transactions, or nothing we act on. Said out loud rather than dropped
@@ -1136,6 +1128,23 @@ void p2p_node::announce_from_inventory(peer_session::ptr const& peer, raw_messag
     spdlog::debug("[p2p_node] {} block(s) announced by inv from [{}]",
         announced.blocks.size(), peer->authority());
     announce_blocks(std::move(announced.blocks));
+}
+
+void p2p_node::announce_transactions_from_peer(peer_session::ptr const& peer, hash_list txids,
+    detail::tx_relay_backlog& backlog) {
+    // The peer knows these: they are not announced back to it.
+    for (auto const& txid : txids) {
+        peer->tx_inventory().add_known(txid);
+    }
+
+    if ( ! txids.empty() && settings_.relay_transactions) {
+        auto const count = txids.size();
+        // Handed over, or kept by this read loop until the relay has room.
+        if ( ! backlog.submit(*tx_relay_, detail::tx_announced{peer, std::move(txids)})) {
+            spdlog::debug("[p2p_node] {} transaction(s) announced by [{}] not kept: past what a "
+                "peer may have pending", count, peer->authority());
+        }
+    }
 }
 
 bool p2p_node::observe_transaction_message(peer_session::ptr const& peer, raw_message const& raw) {
@@ -1779,6 +1788,12 @@ select_channel<peer_notification>& p2p_node::peer_events() {
             continue;
         }
 
+        // A shared-inventory offer carries the usual transaction announcements
+        // in the same frame. The served handler records its generation and ACK.
+        if (command == sync::relay_command::command) {
+            announce_transactions_from_peer(peer, sync::transactions_in_relay_offer(*peer, raw), relay_backlog);
+        }
+
         // Dispatch message through handlers
         bool should_continue = co_await dispatcher_.dispatch(*peer, raw);
         if (!should_continue) {
@@ -2244,6 +2259,9 @@ void p2p_node::wake_status_task() noexcept {
                             bool const high_bandwidth = compact_high_bandwidth_
                                 && co_await manager_.take_compact_slot(peer, max_high_bandwidth_compact_peers);
                             co_await peer->send(domain::message::send_compact(high_bandwidth, 1));
+                            if (experimental_block_relay_ && high_bandwidth && !peer->is_websocket()) {
+                                co_await peer->send(sync::begin_relay_negotiation(*peer));
+                            }
                         }
 
                         // Send success response to caller

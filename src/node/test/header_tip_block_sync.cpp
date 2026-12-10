@@ -57,6 +57,7 @@
 #include <kth/node/detail/header_ingest.hpp>
 #include <kth/node/detail/p2p_node_test_seam.hpp>
 #include <kth/node/sync/compact_blocks.hpp>
+#include <kth/node/sync/experimental_relay.hpp>
 #include <kth/node/sync/tip_announcement.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sync/orchestrator.hpp>
@@ -2655,7 +2656,7 @@ namespace {
 // after the handshake's sendheaders and sendcmpct. The sendcmpct among it, if
 // any.
 std::optional<domain::message::send_compact> handshake(wire_peer& peer, uint64_t nonce,
-    uint32_t protocol_version) {
+    uint32_t protocol_version, std::vector<std::string>* commands = nullptr) {
 
     domain::message::version version;
     version.set_value(protocol_version);
@@ -2673,6 +2674,11 @@ std::optional<domain::message::send_compact> handshake(wire_peer& peer, uint64_t
     auto const sent = sent_through(peer, domain::message::fee_filter::command);
     REQUIRE_FALSE(sent.empty());
     REQUIRE(sent.back().heading.command() == domain::message::fee_filter::command);
+    if (commands) {
+        for (auto const& message : sent) {
+            commands->push_back(message.heading.command());
+        }
+    }
     for (auto const& message : sent) {
         if (message.heading.command() != domain::message::send_compact::command) continue;
         byte_reader reader(message.payload);
@@ -3074,4 +3080,221 @@ TEST_CASE("integrated: the bodies past the checkpoint are asked for after a swit
     CHECK(log.first_index("Reorg complete") < log.first_index("Starting FAST block sync"));
     CHECK(reached);
     CHECK(fixture.organizer().header_tip_hash() == heavy.back().hash());
+}
+
+TEST_CASE("integrated: experimental relay negotiates and admits a block on its normal path",
+          "[header_tip][integration][experimental_relay]") {
+    bool corrupt = false;
+    bool gaps = false;
+    SECTION("bitmap selects an acknowledged transaction") {}
+    SECTION("gaps select an acknowledged transaction") { gaps = true; }
+    SECTION("an unreconstructible announcement falls back to BIP152") { corrupt = true; }
+
+    captured_log log;
+    chain_fixture fixture{"experimental_relay"};
+    REQUIRE(fixture.created());
+    auto submissions = std::make_shared<blockchain::block_submission_channel>(4, 1);
+    REQUIRE(fixture.start(submissions));
+    auto const staged = stage(fixture, 100, 100);
+    auto const blk = spending_block(fixture, staged, staged.trunk.back(), 101, true);
+    auto const config = node_settings("experimental_relay_peer");
+    wire_peer peer(config, 0, 0, true);
+    node_run run(fixture, "experimental_relay", node_header_walk_timing, submissions.get());
+    compact_receiver native(fixture, run.network);
+    register_experimental_relay(run.network, fixture.chain());
+    run.network.enable_experimental_block_relay();
+    run.network.set_fee_filter_handler(
+        [](network::peer_session&) -> ::asio::awaitable<std::optional<uint64_t>> {
+            co_return uint64_t{1000};
+        });
+    run.start_connections();
+    REQUIRE(kth::node::detail::p2p_node_test_seam::queue_peer(run.network, peer.session));
+    constexpr auto version = domain::message::version::level::invalid_cb_no_ban;
+    std::vector<std::string> handshake_commands;
+    REQUIRE(handshake(peer, 0x116620, version, &handshake_commands));
+    CHECK(std::ranges::count(handshake_commands, relay_command::command) == 1);
+    auto const send = [&](auto const& packet) {
+        auto const bytes = domain::message::serialize(version, packet, 0xdab5bffa);
+        ::asio::write(peer.client, ::asio::buffer(bytes));
+    };
+    auto const empty_headers = domain::message::headers::create({});
+    REQUIRE(empty_headers);
+    send(*empty_headers);
+    REQUIRE(wait_until([&] { return log.count("Fully synced at height 100") > 0; }, quick));
+    send(relay_hello());
+
+    constexpr uint64_t generation = 42;
+    relay_command offer{data_chunk(1 + 8 + 4 + 4 + hash_size)};
+    byte_writer writer(offer.payload);
+    REQUIRE(writer.write_byte(1));
+    REQUIRE(writer.write_little_endian(generation));
+    REQUIRE(writer.write_little_endian(uint32_t{0}));
+    REQUIRE(writer.write_little_endian(uint32_t{1}));
+    REQUIRE(writer.write_bytes(blk.transactions()[1].hash()));
+    send(offer);
+    auto const ack = next_sent(peer, relay_command::command);
+    REQUIRE(ack);
+    REQUIRE(ack->payload.size() == 18);
+    CHECK(ack->payload.front() == 2);
+    CHECK(ack->payload.back() == 1);
+
+    auto const& coinbase = blk.transactions().front();
+    relay_command announce{data_chunk(1 + 80 + 4 + 8 + 4 + 4 + 2 + coinbase.serialized_size(true))};
+    byte_writer encoded(announce.payload);
+    REQUIRE(encoded.write_byte(3));
+    REQUIRE(blk.header().to_data(encoded, true));
+    REQUIRE(encoded.write_little_endian(uint32_t{2}));
+    REQUIRE(encoded.write_little_endian(corrupt ? generation + 1 : generation));
+    REQUIRE(encoded.write_little_endian(uint32_t{1}));
+    REQUIRE(encoded.write_little_endian(uint32_t{1}));
+    REQUIRE(encoded.write_byte(gaps ? 1 : 0));
+    REQUIRE(encoded.write_byte(gaps ? 0 : 1));
+    REQUIRE(coinbase.to_data(encoded, true));
+    send(announce);
+
+    if (corrupt) {
+        auto const request = next_sent(peer, domain::message::get_data::command);
+        REQUIRE(request);
+        byte_reader reader(request->payload);
+        auto const requested = domain::message::get_data::from_data(reader, version);
+        REQUIRE(requested);
+        REQUIRE(requested->inventories().size() == 1);
+        CHECK(requested->inventories().front().type() == domain::message::inventory_vector::type_id::compact_block);
+        CHECK(requested->inventories().front().hash() == blk.hash());
+        domain::message::prefilled_transaction::list prefilled;
+        for (size_t i = 0; i < blk.transactions().size(); ++i) {
+            auto tx = domain::message::prefilled_transaction::create(i, blk.transactions()[i]);
+            REQUIRE(tx);
+            prefilled.push_back(std::move(*tx));
+        }
+        send(domain::message::compact_block{blk.header(), 42, {}, std::move(prefilled)});
+    }
+    REQUIRE(wait_until([&] { return connected_at(fixture, blk, 101); }, quick));
+    CHECK(run.stop_with({peer.session}, std::chrono::seconds(120)));
+}
+
+TEST_CASE("integrated: opted-in Knuth sends a native experimental tip to a supporting peer",
+          "[header_tip][integration][experimental_relay]") {
+    chain_fixture fixture{"experimental_relay_sender"};
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    constexpr uint32_t tx_count = 220;
+    auto const staged = stage(fixture, 319, 319);
+    domain::chain::transaction::list spends;
+    spends.reserve(tx_count);
+    for (size_t i = 0; i < tx_count; ++i) {
+        auto const& coinbase = staged.trunk[i].transactions().front();
+        spends.push_back(spend_p2pkh(coinbase, 0, coinbase.outputs().front().value() - 1000,
+            fixture.chain().chain_settings().enabled_flags()));
+    }
+    std::ranges::sort(spends, [](auto const& left, auto const& right) {
+        auto const lhs = left.hash();
+        auto const rhs = right.hash();
+        return std::lexicographical_compare(lhs.rbegin(), lhs.rend(), rhs.rbegin(), rhs.rend());
+    });
+    auto const& parent = staged.trunk.back();
+    auto const blk = mine_block(parent.hash(), 320, parent.header().timestamp() + block_spacing,
+        923, std::move(spends), 1000u * tx_count);
+    REQUIRE(fixture.organizer().add_headers(headers_of({blk})).headers_added == 1u);
+    persist_headers(fixture, {blk}, 320);
+    connect_bodies(fixture, {blk}, 320);
+    REQUIRE(connected_at(fixture, blk, 320));
+
+    auto const config = node_settings("experimental_relay_sink");
+    wire_peer peer(config, 0, 0, true);
+    node_run run(fixture, "experimental_relay_sender");
+    register_experimental_relay(run.network, fixture.chain());
+    run.network.enable_experimental_block_relay();
+    run.network.set_fee_filter_handler(
+        [](network::peer_session&) -> ::asio::awaitable<std::optional<uint64_t>> {
+            co_return uint64_t{1000};
+        });
+    run.network.set_tip_announcement_handler(
+        [&fixture](network::peer_session& session, hash_digest const& hash, std::optional<hash_digest>& last) {
+            return announce_tip(fixture.chain().headers(), session, hash, last, {},
+                [&fixture](network::peer_session& receiver, hash_digest const& tip) {
+                    return announce_experimental_block(fixture.chain(), receiver, tip);
+                });
+        });
+    run.start_connections();
+    REQUIRE(kth::node::detail::p2p_node_test_seam::queue_peer(run.network, peer.session));
+    constexpr auto version = domain::message::version::level::invalid_cb_no_ban;
+    REQUIRE(handshake(peer, 0x116621, version));
+    auto const send = [&](auto const& packet) {
+        auto const bytes = domain::message::serialize(version, packet, 0xdab5bffa);
+        ::asio::write(peer.client, ::asio::buffer(bytes));
+    };
+    send(domain::message::send_compact{true, 1});
+    send(relay_hello());
+
+    // The test supplies one candidate offer as a barrier behind its hello.
+    relay_command peer_offer{data_chunk(1 + 8 + 4 + 4 + hash_size)};
+    byte_writer first(peer_offer.payload);
+    REQUIRE(first.write_byte(1));
+    REQUIRE(first.write_little_endian(uint64_t{1}));
+    REQUIRE(first.write_little_endian(uint32_t{0}));
+    REQUIRE(first.write_little_endian(uint32_t{1}));
+    REQUIRE(first.write_bytes(blk.transactions()[1].hash()));
+    send(peer_offer);
+    REQUIRE(next_sent(peer, relay_command::command));
+
+    hash_list txids;
+    for (auto const& tx : std::span{blk.transactions()}.subspan(1)) {
+        txids.push_back(tx.hash());
+    }
+    auto offered = ::asio::co_spawn(peer.session->get_executor(), [&]() -> ::asio::awaitable<bool> {
+        co_return offer_relay_inventory(*peer.session, txids);
+    }, ::asio::use_future);
+    REQUIRE(offered.wait_for(quick) == std::future_status::ready);
+    REQUIRE(offered.get());
+    auto const inventory = next_sent(peer, relay_command::command);
+    REQUIRE(inventory);
+    byte_reader inventory_reader(inventory->payload);
+    CHECK(inventory_reader.read_byte() == uint8_t{1});
+    auto const generation = inventory_reader.read_little_endian<uint64_t>();
+    REQUIRE(generation);
+    CHECK(inventory_reader.read_little_endian<uint32_t>() == 0u);
+    CHECK(inventory_reader.read_little_endian<uint32_t>() == tx_count);
+    data_chunk accepted((tx_count + 7) / 8, 0xff);
+    accepted.back() = 0x07; // Three accepted slots in the final byte, one inline tx.
+    relay_command ack{data_chunk(1 + 8 + 4 + 4 + accepted.size())};
+    byte_writer verified(ack.payload);
+    REQUIRE(verified.write_byte(2));
+    REQUIRE(verified.write_little_endian(*generation));
+    REQUIRE(verified.write_little_endian(uint32_t{0}));
+    REQUIRE(verified.write_little_endian(tx_count));
+    REQUIRE(verified.write_bytes(accepted));
+    send(ack);
+
+    // Advance the peer's incoming generation and wait for its acknowledgment.
+    // The served queue processes the earlier ACK before it can reply to this.
+    peer_offer.payload[1] = 2;
+    send(peer_offer);
+    REQUIRE(next_sent(peer, relay_command::command));
+
+    peer.session->announce_tip(blk.hash());
+    auto const note = next_sent(peer, relay_command::command);
+    REQUIRE(note);
+    byte_reader reader(note->payload);
+    CHECK(reader.read_byte() == uint8_t{3});
+    auto const candidate = domain::chain::header::from_data(reader);
+    REQUIRE(candidate);
+    CHECK(domain::chain::hash(*candidate) == blk.hash());
+
+    CHECK(reader.read_little_endian<uint32_t>() == tx_count + 1);
+    CHECK(reader.read_little_endian<uint64_t>() == *generation);
+    auto const slots = reader.read_little_endian<uint32_t>();
+    REQUIRE(slots == tx_count - 1);
+    CHECK(reader.read_little_endian<uint32_t>() == 2u);
+    CHECK(reader.read_byte() == uint8_t{0});
+    REQUIRE(reader.skip((*slots + 7) / 8));
+    auto const coinbase = domain::chain::transaction::from_data(reader);
+    auto const inline_tx = domain::chain::transaction::from_data(reader);
+    REQUIRE(coinbase);
+    REQUIRE(inline_tx);
+    CHECK(coinbase->hash() == blk.transactions().front().hash());
+    CHECK(inline_tx->hash() == blk.transactions().back().hash());
+    CHECK(reader.remaining_size() == 0);
+
+    CHECK(run.stop_with({peer.session}, std::chrono::seconds(120)));
 }

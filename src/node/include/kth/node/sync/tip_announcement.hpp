@@ -68,7 +68,8 @@ using compact_block_source = std::function<
 [[nodiscard]] KN_API
 ::asio::awaitable<void> announce_tip(blockchain::header_index const& index,
     network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced,
-    compact_block_source compact = {});
+    compact_block_source compact = {},
+    std::function<::asio::awaitable<bool>(network::peer_session&, hash_digest const&)> experimental = {});
 
 /// The cmpctblock of the latest tip announced with one, built once from the
 /// stored block and handed to every peer's service that asks for it, as BCHN

@@ -168,6 +168,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     src/sync/reorg.cpp
     src/sync/tip_announcement.cpp
     src/sync/compact_blocks.cpp
+    src/sync/experimental_relay.cpp
 
     # Mining helpers shared by the JSON-RPC server and other template consumers.
     src/mining/job_store.cpp
