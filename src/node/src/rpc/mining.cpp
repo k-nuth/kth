@@ -49,13 +49,18 @@ std::string render_mining_template(
     w.field("target", target_hex);
     w.field("bits", encode_base16(tmpl.bits));
     w.field("mintime", int64_t(tmpl.min_time));
+    if (tmpl.max_time != 0) {
+        w.field("maxtime", int64_t(tmpl.max_time));
+    }
     w.field("curtime", int64_t(tmpl.current_time));
     w.field("sizelimit", uint64_t(tmpl.size_limit));
     w.field("sigchecklimit", uint64_t(tmpl.sigchecks_limit));
     w.field("noncerange", "00000000ffffffff");
-    w.key("mutable").begin_array()
-        .value("time").value("transactions").value("prevblock")
-        .end_array();
+    w.key("mutable").begin_array();
+    if (tmpl.max_time == 0 || tmpl.min_time < tmpl.max_time) {
+        w.value("time");
+    }
+    w.value("transactions").value("prevblock").end_array();
     w.field("job_id", job_id);
     // The coinbase's merkle branch, so a miner can compute the merkle root for
     // its own coinbase while the transactions stay cached under job_id.
@@ -150,9 +155,14 @@ std::string render_block_template(blockchain::mining_template const& tmpl,
     w.field("longpollid", make_longpollid(tmpl));
     w.field("target", target_hex);
     w.field("mintime", int64_t(tmpl.min_time));
-    w.key("mutable").begin_array()
-        .value("time").value("transactions").value("prevblock")
-        .end_array();
+    if (tmpl.max_time != 0) {
+        w.field("maxtime", int64_t(tmpl.max_time));
+    }
+    w.key("mutable").begin_array();
+    if (tmpl.max_time == 0 || tmpl.min_time < tmpl.max_time) {
+        w.value("time");
+    }
+    w.value("transactions").value("prevblock").end_array();
     w.field("noncerange", "00000000ffffffff");
     w.field("sigoplimit", uint64_t(tmpl.sigchecks_limit));
     w.field("sizelimit", uint64_t(tmpl.size_limit));

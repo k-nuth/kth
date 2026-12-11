@@ -18,6 +18,7 @@
 #include <kth/domain/chain/compact.hpp>
 #include <kth/domain/chain/daa/aserti3_2d.hpp>
 #include <kth/domain/chain/faster_blocks.hpp>
+#include "ftl_vectors.hpp"
 #include <kth/domain/constants/bch.hpp>
 
 using namespace kth;
@@ -636,6 +637,21 @@ TEST_CASE("coinbase finality exemption starts strictly after Faster Blocks activ
                     CHECK(ordinary.is_final(ticks, height, time) == normalized);
                 }
             }
+        }
+    }
+}
+
+TEST_CASE("future time limit matches all 20 CHIP-2025-03 v1.3.0 ftl.json vectors",
+          "[faster_blocks][ftl][chip_vectors]") {
+    for (auto const& v : kth::test::ftl_vectors::vectors()) {
+        CAPTURE(v.name, v.height, v.activation_height, v.now, v.mtp_prev);
+        bool const active = v.height > v.activation_height;
+        REQUIRE(active == v.rules_active_on_parent);
+        CHECK(chain::max_block_time(active, v.mtp_prev, v.now) == v.max_time);
+        CHECK(chain::valid_timestamp_count(active, v.mtp_prev, v.now) == v.valid_timestamps);
+        for (auto const& p : v.probes) {
+            CAPTURE(p.time, p.valid);
+            CHECK(chain::is_timestamp_acceptable(active, v.mtp_prev, v.now, p.time) == p.valid);
         }
     }
 }

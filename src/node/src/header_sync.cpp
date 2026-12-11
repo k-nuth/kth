@@ -544,7 +544,9 @@ struct header_sync::impl {
                 if (!header) return std::unexpected(header.error());
                 batch.emplace_back(std::move(*header));
             }
-            auto const result = organizer.add_headers(batch);
+            // Persisted headers loaded at startup retain the 2-hour FTL check
+            // (CHIP-2025-03 v1.3.0), skipping the 12-minute post-activation tighten.
+            auto const result = organizer.add_headers(batch, /*enforce_ftl=*/false);
             if (result.error || result.headers_added != batch.size()) {
                 return std::unexpected("a header fails validation");
             }
@@ -1135,6 +1137,18 @@ void header_sync::spawn_peer(size_t at, bool follow_tip) {
                         state.pool.clear();
                         state.requested_transactions.clear();
                         ++state.pool_revision;
+                    } else if (accepted.error == error::futuristic_timestamp) {
+                        // CHIP-2025-03 v1.3.0: FTL refusal must not quarantine
+                        // or fault the peer. Keep any valid prefix, persist, and
+                        // wait for the local clock to catch up before retrying.
+                        state.prune_content();
+                        state.persist();
+                        if (!follow_tip) {
+                            break;
+                        }
+                        auto waited = co_await wait_for_tip(*peer, remote.refresh, other, remote.announcements);
+                        if (!waited) co_return waited;
+                        continue;
                     } else if (accepted.error && accepted.error != error::stale_chain) {
                         co_return peer_fault(accepted.error.message());
                     }

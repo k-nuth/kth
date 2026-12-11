@@ -612,4 +612,32 @@ TEST_CASE("block_template: relative MTP locks retain the512-second boundary", "[
     ctx.median_time_past = 1'000'512;
     CHECK(build_block_template(entries, ctx).txs.size() == 1);
 }
+
+TEST_CASE("make_mining_template computes max_time and caps current_time under CHIP-2025-03 FTL",
+          "[block_template][faster_blocks][ftl]") {
+    auto const schedule = domain::chain::block_ticks::activated_at(100);
+    constexpr uint32_t now = 1'810'382'400u;
+
+    // At H_a (pre-activation): legacy 2-hour FTL.
+    auto const pre = make_mining_template(0x20000000u, null_hash, /*height*/ 100u,
+        0x1d00ffffu, /*mtp*/ now - 3000u, now, 32'000'000u, 226'950u, block_template{}, schedule);
+    CHECK(pre.min_time == now - 2999u);
+    CHECK(pre.max_time == now + 7200u);
+    CHECK(pre.current_time == now);
+
+    // At H_a + 1 (post-activation, typical): 12-minute FTL.
+    auto const post = make_mining_template(0x20000000u, null_hash, /*height*/ 101u,
+        0x1d00ffffu, /*mtp*/ now - 300u, now, 32'000'000u, 226'950u, block_template{}, schedule);
+    CHECK(post.min_time == now - 299u);
+    CHECK(post.max_time == now + 720u);
+    CHECK(post.current_time == now);
+
+    // At H_a + 1 on the transition floor (mtp_prev = now + 721):
+    // exactly one valid timestamp (mintime == maxtime == curtime == mtp_prev + 1).
+    auto const floor = make_mining_template(0x20000000u, null_hash, /*height*/ 101u,
+        0x1d00ffffu, /*mtp*/ now + 721u, now, 32'000'000u, 226'950u, block_template{}, schedule);
+    CHECK(floor.min_time == now + 722u);
+    CHECK(floor.max_time == now + 722u);
+    CHECK(floor.current_time == now + 722u);
+}
 #endif
