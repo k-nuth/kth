@@ -562,9 +562,22 @@ bool block_chain::start(uint32_t disk_magic) {
             //
             // A pruning node has removed the files below its prune height, undo
             // included, so its range starts above that.
-            auto const first = static_cast<int32_t>(first_height_with_undo(
+            uint32_t first_u32 = first_height_with_undo(
                 static_cast<uint32_t>(settings_.trusted_checkpoint_height()), *built,
-                prune_keep_blocks_));
+                prune_keep_blocks_);
+#if defined(KTH_CURRENCY_BCH)
+            if (prune_keep_blocks_ != 0 && *built < persisted_chain_indices.size() &&
+                persisted_chain_indices[*built] != header_index::null_index) {
+                validate_header const validator(settings_, chain_state_populator_.network());
+                if (auto const ticks = tick_schedule_for_tip(
+                        validator, header_index_, persisted_chain_indices[*built]); ticks) {
+                    first_u32 = first_height_with_undo(
+                        static_cast<uint32_t>(settings_.trusted_checkpoint_height()), *built,
+                        prune_keep_blocks_, *ticks);
+                }
+            }
+#endif
+            auto const first = static_cast<int32_t>(first_u32);
             for (int32_t height = first; height <= static_cast<int32_t>(*built); ++height) {
                 auto const at = static_cast<size_t>(height);
                 if (at >= persisted_chain_indices.size() ||
@@ -1164,8 +1177,21 @@ std::expected<size_t, database::result_code> block_chain::prune_block_files(uint
     }
     pruned_at_height_ = built_height;
 
+#if defined(KTH_CURRENCY_BCH)
+    auto const built_idx = header_index_.active_at(static_cast<int32_t>(built_height));
+    validate_header const validator(settings_, chain_state_populator_.network());
+    auto const ticks = tick_schedule_for_tip(validator, header_index_, built_idx);
+    if ( ! ticks) {
+        return 0;
+    }
+    auto const pruned = blockchain::prune_block_files(header_index_, *block_store_,
+        built_height, prune_keep_blocks_, *ticks);
+    auto const kept_from = prune_height(built_height, prune_keep_blocks_, *ticks) + 1;
+#else
     auto const pruned = blockchain::prune_block_files(header_index_, *block_store_,
         built_height, prune_keep_blocks_);
+    auto const kept_from = prune_height(built_height, prune_keep_blocks_) + 1;
+#endif
     if ( ! pruned) {
         return std::unexpected(pruned.error());
     }
@@ -1173,7 +1199,7 @@ std::expected<size_t, database::result_code> block_chain::prune_block_files(uint
         spdlog::info("[blockchain] Pruned {} block file(s) holding {} block(s) below height {}; "
             "the block files now start at blk{:05d}.dat",
             pruned->files_removed, pruned->blocks_forgotten,
-            prune_height(built_height, prune_keep_blocks_) + 1, pruned->first_file);
+            kept_from, pruned->first_file);
     }
     return pruned->files_removed;
 }
