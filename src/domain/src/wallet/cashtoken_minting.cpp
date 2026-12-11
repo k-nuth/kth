@@ -16,6 +16,7 @@
 #include <kth/domain/wallet/coin_selection.hpp>
 #include <kth/infrastructure/error.hpp>
 #include <kth/infrastructure/machine/number.hpp>
+#include <kth/infrastructure/utility/byte_writer.hpp>
 
 namespace kth::domain::wallet::cashtoken {
 
@@ -75,6 +76,13 @@ size_t token_bearing_output_size(chain::token_data_opt const& td) {
     size_t const script_len = 1 + token_payload_size + p2pkh_script_size;
     size_t const script_varint = script_len < 253 ? 1 : 3;
     return 8 /* value */ + script_varint + script_len;
+}
+
+// Version (4), input count, output count and locktime (4). base_tx_size
+// is this with a one-byte count for each, which holds below 253. From 253
+// a count takes three bytes.
+uint64_t tx_overhead_size(size_t n_inputs, size_t n_outputs) {
+    return 4 + size_variable_integer(n_inputs) + size_variable_integer(n_outputs) + 4;
 }
 
 } // namespace
@@ -516,12 +524,15 @@ create_token_mint(token_mint_params const& params) {
         );
     }
 
-    uint64_t const estimated_size_with_change = base_tx_size
+    // A batch of 251 NFTs with change is 253 outputs, where the output
+    // count takes three bytes.
+    size_t const n_out_no_change = 1 + n_mint;
+    uint64_t const estimated_size_with_change = tx_overhead_size(all_inputs.size(), n_out_no_change + 1)
         + all_inputs.size() * approx_input_size
         + preserved_output_size
         + minted_outputs_size
         + approx_output_size;                  // plain BCH change
-    uint64_t const estimated_size_no_change = base_tx_size
+    uint64_t const estimated_size_no_change = tx_overhead_size(all_inputs.size(), n_out_no_change)
         + all_inputs.size() * approx_input_size
         + preserved_output_size
         + minted_outputs_size;
@@ -812,12 +823,19 @@ create_token_transfer(token_transfer_params const& params) {
         );
     }
 
-    uint64_t const size_no_change = base_tx_size
-        + n_inputs * approx_input_size
-        + dest_output_size
+    // Each carried NFT is its own input and its own output, so both counts
+    // reach 253 together, where each takes three bytes.
+    size_t const n_out_no_change = 1 + (emit_ft_change ? 1 : 0) + n_carried_nft_outs;
+    uint64_t const size_outputs = dest_output_size
         + ft_change_output_size
         + carried_nft_output_size;
-    uint64_t const size_with_change = size_no_change + approx_output_size;
+    uint64_t const size_no_change = tx_overhead_size(n_inputs, n_out_no_change)
+        + n_inputs * approx_input_size
+        + size_outputs;
+    uint64_t const size_with_change = tx_overhead_size(n_inputs, n_out_no_change + 1)
+        + n_inputs * approx_input_size
+        + size_outputs
+        + approx_output_size;
 
     uint64_t const fee_no_change = size_no_change * sats_per_byte;
     uint64_t const fee_with_change = size_with_change * sats_per_byte;

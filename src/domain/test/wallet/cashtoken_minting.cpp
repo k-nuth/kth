@@ -738,6 +738,154 @@ TEST_CASE("create_token_mint accepts commitments above 40 bytes under Leibniz sc
     REQUIRE(result.has_value());
 }
 
+namespace {
+
+// Each output below carries an NFT with a one-byte commitment: 8 (value)
+// + 1 (script length) + 1 (PREFIX_TOKEN) + 32 (category) + 1 (bitfield)
+// + 1 (commitment length) + 1 (commitment) + 25 (P2PKH) = 70 bytes.
+constexpr uint64_t nft_output_bytes = 70;
+
+uint64_t paid_fee(transaction const& tx, uint64_t inputs_bch) {
+    uint64_t outputs_bch = 0;
+    for (auto const& out : tx.outputs()) {
+        outputs_bch += out.value();
+    }
+    REQUIRE(inputs_bch > outputs_bch);
+    return inputs_bch - outputs_bch;
+}
+
+// Size of `tx` once each input is signed at approx_input_size (148): the
+// compact size of each count is written out here, not taken from the
+// builders.
+uint64_t size_at_148(transaction const& tx) {
+    auto const count_size = [](size_t n) -> uint64_t { return n < 253 ? 1 : 3; };
+    uint64_t size = 4 + count_size(tx.inputs().size()) + tx.inputs().size() * 148
+        + count_size(tx.outputs().size()) + 4;
+    for (auto const& out : tx.outputs()) {
+        size += out.serialized_size(true);
+    }
+    return size;
+}
+
+token_mint_params mint_params(size_t n_nfts, uint64_t minting_bch, std::vector<uint64_t> const& fee_bch) {
+    token_mint_params params{};
+    params.minting_utxo = make_nft_utxo(
+        parent_tx_a, 0, category_a, capability_t::minting, data_chunk{0x00}, minting_bch);
+    params.minting_destination = make_addr(0x11);
+    params.change_address = make_addr(0x33);
+    for (size_t i = 0; i < fee_bch.size(); ++i) {
+        params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, uint32_t(i), fee_bch[i]));
+    }
+    for (size_t i = 0; i < n_nfts; ++i) {
+        params.nfts.push_back({make_addr(0x22), data_chunk{0x01}, capability_t::none, 800});
+    }
+    return params;
+}
+
+// Sends one NFT and carries `n_carried` others back as token change.
+token_transfer_params transfer_params(size_t n_carried, uint64_t fee_bch) {
+    token_transfer_params params{.destination = make_addr(0x22)};
+    params.satoshis = 800;
+    params.nft = nft_spec{capability_t::none, data_chunk{0x01}};
+    params.token_utxos.push_back(make_nft_utxo(
+        parent_tx_a, 0, category_a, capability_t::none, data_chunk{0x01}, 800));
+    for (size_t i = 0; i < n_carried; ++i) {
+        params.token_utxos.push_back(make_nft_utxo(
+            parent_tx_a, uint32_t(i + 1), category_a, capability_t::none, data_chunk{0x02}, 800));
+    }
+    params.fee_utxos.push_back(make_bch_utxo(parent_tx_b, 0, fee_bch));
+    params.token_change_address = make_addr(0x11);
+    params.bch_change_address = make_addr(0x33);
+    return params;
+}
+
+} // namespace
+
+TEST_CASE("create_token_mint pays a 3-byte output count from 253 outputs", "[cashtoken_minting]") {
+    // Two inputs; preserved minting NFT + n minted NFTs + BCH change.
+    // 9 + output count + 2 * 148 + 70 + 70 * n + 34.
+    struct row { size_t n_nfts; size_t n_outputs; uint64_t fee; };
+    for (auto const [n_nfts, n_outputs, fee] : {
+            row{249, 251, 17840},
+            row{250, 252, 17910},
+            row{251, 253, 17982}}) {
+        auto const result = create_token_mint(mint_params(n_nfts, 10000, {2'000'000}));
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.outputs().size() == n_outputs);
+        REQUIRE(tx.outputs().back().value() >= bch_dust_limit);
+        REQUIRE(paid_fee(tx, 10000 + 2'000'000) == fee);
+        REQUIRE(size_at_148(tx) == fee);
+    }
+}
+
+TEST_CASE("create_token_mint without change needs the 3-byte output count from 253 outputs", "[cashtoken_minting]") {
+    // 252 NFTs and no change is 253 outputs. 9 + 3 + 2 * 148 + 70 * 253 = 18018.
+    // The minting NFT keeps its 1000; the NFTs take 252 * 800 = 201600.
+    constexpr uint64_t exact = 201600 + 18018;
+
+    auto const fits = create_token_mint(mint_params(252, 1000, {exact}));
+    REQUIRE(fits.has_value());
+    REQUIRE(fits->transaction.outputs().size() == 253);
+    REQUIRE(paid_fee(fits->transaction, 1000 + exact) == 18018);
+    REQUIRE(size_at_148(fits->transaction) == 18018);
+
+    auto const short_by_one = create_token_mint(mint_params(252, 1000, {exact - 1}));
+    REQUIRE_FALSE(short_by_one.has_value());
+    REQUIRE(short_by_one.error() == kth::error::insufficient_amount);
+}
+
+TEST_CASE("create_token_mint pays a 3-byte input count from 253 inputs", "[cashtoken_minting]") {
+    // One NFT, three outputs: 9 + input count + 148 * inputs + 70 + 70 + 34.
+    struct row { size_t n_inputs; uint64_t fee; };
+    for (auto const [n_inputs, fee] : {row{252, 37480}, row{253, 37630}}) {
+        std::vector<uint64_t> const fee_bch(n_inputs - 1, 1000);
+        auto const result = create_token_mint(mint_params(1, 10000, fee_bch));
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.inputs().size() == n_inputs);
+        REQUIRE(tx.outputs().size() == 3);
+        REQUIRE(paid_fee(tx, 10000 + 1000 * (n_inputs - 1)) == fee);
+        REQUIRE(size_at_148(tx) == fee);
+    }
+}
+
+TEST_CASE("create_token_transfer pays 3-byte counts from 253 inputs and outputs", "[cashtoken_minting]") {
+    // k carried NFTs: k + 2 inputs and, with BCH change, k + 2 outputs.
+    // 8 + input count + output count + 148 * (k + 2) + 70 * (k + 1) + 34.
+    struct row { size_t n_carried; size_t n_counted; uint64_t fee; };
+    for (auto const [n_carried, n_counted, fee] : {
+            row{250, 252, 54910},
+            row{251, 253, 55132}}) {
+        auto const result = create_token_transfer(transfer_params(n_carried, 1'000'000));
+        REQUIRE(result.has_value());
+        auto const& tx = result->transaction;
+        REQUIRE(tx.inputs().size() == n_counted);
+        REQUIRE(tx.outputs().size() == n_counted);
+        REQUIRE(tx.outputs().back().value() >= bch_dust_limit);
+        REQUIRE(paid_fee(tx, 800 * (n_carried + 1) + 1'000'000) == fee);
+        REQUIRE(size_at_148(tx) == fee);
+    }
+}
+
+TEST_CASE("create_token_transfer without change needs the 3-byte counts from 253 outputs", "[cashtoken_minting]") {
+    // 252 carried NFTs: 254 inputs, and 253 outputs with no change.
+    // 8 + 3 + 3 + 148 * 254 + 70 * 253 = 55316. The token outputs keep
+    // the 800 of each token input, so the fee UTXO pays the fee alone.
+    constexpr uint64_t exact = 55316;
+
+    auto const fits = create_token_transfer(transfer_params(252, exact));
+    REQUIRE(fits.has_value());
+    REQUIRE(fits->transaction.inputs().size() == 254);
+    REQUIRE(fits->transaction.outputs().size() == 253);
+    REQUIRE(paid_fee(fits->transaction, 800 * 253 + exact) == exact);
+    REQUIRE(size_at_148(fits->transaction) == exact);
+
+    auto const short_by_one = create_token_transfer(transfer_params(252, exact - 1));
+    REQUIRE_FALSE(short_by_one.has_value());
+    REQUIRE(short_by_one.error() == kth::error::insufficient_amount);
+}
+
 TEST_CASE("create_token_mint rejects a minting UTXO below the token dust limit", "[cashtoken_minting]") {
     token_mint_params params{};
     // Carrier BCH below token_dust_limit (800) would produce an
