@@ -174,6 +174,71 @@ TEST_CASE("params_strings tolerates empty and non-array params", "[rpc json]") {
     REQUIRE(params_strings("{}").empty());
 }
 
+TEST_CASE("SHV scalar params retain JSON types and integer bounds", "[rpc json][shv]") {
+    REQUIRE(params_array_size("[]") == 0u);
+    REQUIRE(params_array_size(R"(["root",0,true])") == 3u);
+    REQUIRE(params_array_size("[18446744073709551616,{},[]]") == 3u);
+    for (auto const* invalid : {"", "{}", "{bad", "[1,]", "[1] 2", "[tru]"}) {
+        CAPTURE(invalid);
+        REQUIRE_FALSE(params_array_size(invalid));
+    }
+
+    REQUIRE(params_string(R"(["",0])", 0) == "");
+    REQUIRE(params_string(R"([0,"root"])", 1) == "root");
+    REQUIRE(params_int32("[-2147483648,2147483647]", 0) == -2147483647 - 1);
+    REQUIRE(params_int32("[-2147483648,2147483647]", 1) == 2147483647);
+
+    auto const zero_comm = params_shv_commitment("[0,18446744073709551615,-1]", 0);
+    REQUIRE(zero_comm);
+    CHECK_FALSE(zero_comm->negative);
+    CHECK(zero_comm->height == 0u);
+    auto const max_comm = params_shv_commitment("[0,18446744073709551615,-1]", 1);
+    REQUIRE(max_comm);
+    CHECK_FALSE(max_comm->negative);
+    CHECK(max_comm->height == UINT64_MAX);
+    auto const neg_comm = params_shv_commitment("[0,18446744073709551615,-1]", 2);
+    REQUIRE(neg_comm);
+    CHECK(neg_comm->negative);
+
+    auto const sel_h = params_shv_selector("[0,18446744073709551615]", 1);
+    REQUIRE(sel_h);
+    CHECK_FALSE(sel_h->by_hash);
+    CHECK(sel_h->height == UINT64_MAX);
+
+    std::string const hex_mixed = "AB" + std::string(60, '0') + "cd";
+    auto const sel_hash = params_shv_selector("[\"" + hex_mixed + "\"]", 0);
+    REQUIRE(sel_hash);
+    CHECK(sel_hash->by_hash);
+    CHECK(sel_hash->hash.front() == 0xcd);
+    CHECK(sel_hash->hash.back() == 0xab);
+
+    for (auto const* invalid : {"", "{bad", "{}", "[]", "[,1]", "[null]", "[false]", "[{}]", "[[]]"}) {
+        CAPTURE(invalid);
+        REQUIRE_FALSE(params_string(invalid, 0));
+        REQUIRE_FALSE(params_int32(invalid, 0));
+        REQUIRE_FALSE(params_shv_commitment(invalid, 0));
+        REQUIRE_FALSE(params_shv_selector(invalid, 0));
+    }
+    REQUIRE_FALSE(params_string("[0]", 0));
+    REQUIRE_FALSE(params_string(R"(["root"])", 1));
+    for (auto const* invalid : {R"(["0"])", "[0.5]", "[18446744073709551616]"}) {
+        CAPTURE(invalid);
+        REQUIRE_FALSE(params_shv_commitment(invalid, 0));
+    }
+    for (auto const* invalid : {R"(["0"])", "[-1]", "[0.5]", "[18446744073709551616]",
+                                R"(["abcd"])", R"(["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"])"}) {
+        CAPTURE(invalid);
+        REQUIRE_FALSE(params_shv_selector(invalid, 0));
+    }
+    for (auto const* invalid : {R"(["0"])", "[0.5]", "[2147483648]", "[-2147483649]", "[18446744073709551616]"}) {
+        CAPTURE(invalid);
+        REQUIRE_FALSE(params_int32(invalid, 0));
+    }
+    REQUIRE_FALSE(params_int32("[0]", 1));
+    REQUIRE_FALSE(params_int32("[0,,1]", 1));
+    REQUIRE_FALSE(params_string("[0,,1]", 1));
+}
+
 TEST_CASE("params_uint reads a JSON number or numeric string", "[rpc json]") {
     REQUIRE(params_uint("[0]", 0) == 0u);
     REQUIRE(params_uint("[42]", 0) == 42u);

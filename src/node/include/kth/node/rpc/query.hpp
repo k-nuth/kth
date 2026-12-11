@@ -192,6 +192,7 @@ struct block_location {
     std::optional<hash_digest> next_block_hash;
     std::optional<chain_progress> progress = std::nullopt;
     std::optional<int64_t> confirmations_ticks = std::nullopt;
+    std::optional<hash_digest> shv_root = std::nullopt;
 };
 
 // The verbose getblock object. `with_transactions` (verbosity 2) lists each
@@ -209,7 +210,13 @@ std::string render_block_header(domain::chain::header const& header,
                                 size_t height, hash_digest const& hash,
                                 int64_t confirmations,
                                 std::optional<chain_progress> progress = std::nullopt,
-                                std::optional<int64_t> confirmations_ticks = std::nullopt);
+                                std::optional<int64_t> confirmations_ticks = std::nullopt,
+                                std::optional<hash_digest> shv_root = std::nullopt);
+
+// SHV hashes use display order; the header retains its 80-byte wire encoding.
+[[nodiscard]] std::string render_shv(domain::chain::header const& header,
+    hash_list const& proof, uint64_t block_height, hash_digest const& target,
+    hash_digest const& commitment_hash, bool to_root);
 
 // validateaddress result object for `address` on network `net`: only
 // {"isvalid":false} unless it is a P2PKH or P2SH address of that network,

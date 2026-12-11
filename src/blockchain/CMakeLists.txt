@@ -193,6 +193,7 @@ set(kth_sources_just_legacy
   src/validate/validate_input.cpp
   src/validate/validate_transaction.cpp
   src/settings.cpp
+  src/chain_mmr.cpp
   src/finalization.cpp
   src/prune.cpp
   src/parking.cpp
@@ -221,6 +222,7 @@ set(kth_headers
   include/kth/blockchain/interface/block_chain.hpp
   include/kth/blockchain/define.hpp
   include/kth/blockchain/header_index.hpp
+  include/kth/blockchain/chain_mmr.hpp
   include/kth/blockchain/abla_pipeline.hpp
   include/kth/blockchain/chain_progress.hpp
   include/kth/blockchain/tick_schedule.hpp
@@ -315,6 +317,7 @@ if (ENABLE_TEST)
         test/parse_block_batch.cpp
         test/header_abla_persistence.cpp
         test/header_index.cpp
+        test/chain_mmr.cpp
         test/header_organizer.cpp
         test/header_organizer_failed.cpp
         test/block_entry.cpp
