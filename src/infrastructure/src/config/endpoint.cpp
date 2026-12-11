@@ -48,6 +48,12 @@ std::expected<endpoint, kth::code> endpoint::parse_from(std::string_view text) {
         }
     }
 
+    if (authority::is_overlay_name(host)) {
+        auto const address = authority::parse_from(host, port);
+        if ( ! address) return std::unexpected(address.error());
+        host = address->to_hostname();
+    }
+
     return endpoint{std::move(scheme), std::move(host), port};
 }
 

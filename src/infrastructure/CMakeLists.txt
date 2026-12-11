@@ -189,6 +189,7 @@ set(kth_sources_just_legacy
 
         src/formats/base_10.cpp
         src/formats/base_16.cpp
+        src/formats/base_32.cpp
         src/formats/base_58.cpp
         src/formats/base_64.cpp
         src/formats/base_85.cpp
@@ -338,6 +339,7 @@ set(kth_headers
     include/kth/infrastructure/utility/fixed_string.hpp
     include/kth/infrastructure/formats/base_10.hpp
     include/kth/infrastructure/formats/base_16.hpp
+    include/kth/infrastructure/formats/base_32.hpp
     include/kth/infrastructure/formats/base_58.hpp
     include/kth/infrastructure/formats/base_64.hpp
     include/kth/infrastructure/formats/base_85.hpp
@@ -713,6 +715,7 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
 
     test/formats/base_10.cpp
     test/formats/base_16.cpp
+    test/formats/base_32.cpp
     test/formats/base_58.cpp
     test/formats/base_64.cpp
     test/formats/base_85.cpp
