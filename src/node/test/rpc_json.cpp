@@ -58,6 +58,28 @@ TEST_CASE("parse_request defaults id to null", "[rpc json]") {
     REQUIRE(req->params.empty());
 }
 
+TEST_CASE("parse_request takes null params as omitted params", "[rpc json]") {
+    // Null, with whitespace around it, and before or after the method and id.
+    for (auto const body : {R"({"method":"m","params":null,"id":1})", R"({"method":"m","params": null ,"id":1})",
+                            R"({"method":"m","id":1,"params":null})", R"({"params":null,"id":1,"method":"m"})"}) {
+        CAPTURE(body);
+        auto const req = parse_request(body);
+        REQUIRE(req.has_value());
+        CHECK(req->method == "m");
+        CHECK(req->params.empty());
+        CHECK(req->id == "1");
+    }
+    // A token that starts like null and is not null, and null inside params,
+    // are kept for the method to check.
+    for (auto const params : {"nope", "nul", "nullx", "[null]", R"("null")", "{}"}) {
+        CAPTURE(params);
+        auto const req = parse_request(std::string(R"({"method":"m","params":)") + params + R"(,"id":1})");
+        REQUIRE(req.has_value());
+        CHECK(req->params == params);
+        CHECK(req->id == "1");
+    }
+}
+
 TEST_CASE("parse_request echoes string id verbatim", "[rpc json]") {
     auto req = parse_request(R"({"method":"m","id":"abc"})");
     REQUIRE(req.has_value());

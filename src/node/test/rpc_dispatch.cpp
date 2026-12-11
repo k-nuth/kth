@@ -149,7 +149,7 @@ TEST_CASE("getindexinfo dispatch reports no index, for any name", "[rpc dispatch
     // nodes run, or of none at all, all find nothing.
     auto const none = node::rpc::build_success("4", "{}");
     CHECK(request(R"({"method":"getindexinfo","id":4})") == none);
-    for (auto const* params : {"[]", "[null]", R"([""])", R"(["txindex"])", R"(["coinstatsindex"])",
+    for (auto const* params : {"[]", "null", "[null]", R"([""])", R"(["txindex"])", R"(["coinstatsindex"])",
                                R"(["basic block filter index"])", R"(["nosuchindex"])"}) {
         CAPTURE(params);
         CHECK(request(with(params)) == none);
@@ -157,7 +157,7 @@ TEST_CASE("getindexinfo dispatch reports no index, for any name", "[rpc dispatch
     // A name that is not a string, more than one argument, and params that
     // are not a list are refused.
     for (auto const* params : {"[1]", "[true]", "[{}]", R"([["txindex"]])", R"(["txindex","extra"])",
-                               R"([null,null])", "null", "{}", R"("txindex")"}) {
+                               R"([null,null])", "{}", R"("txindex")", "nope", "nul", "nullx"}) {
         CAPTURE(params);
         CHECK(request(with(params)) ==
             node::rpc::build_error("4", -32602, "getindexinfo takes no argument or [index_name]"));
@@ -224,14 +224,16 @@ TEST_CASE("help dispatch rejects wrong argument types and excess arguments", "[r
         return result.get();
     };
     for (auto const* params : {"[123]", "[false]", "[null]", "[{}]", "[[]]",
-        "null", "{}", R"("help")", R"(["help","extra"])",
-        R"(["nosuchmethod",7])", R"(["",false])"}) {
+        "{}", R"("help")", R"(["help","extra"])",
+        R"(["nosuchmethod",7])", R"(["",false])", "nope", "nul", "nullx"}) {
         CAPTURE(params);
         auto const body = std::string(R"({"method":"help","params":)") + params + R"(,"id":"query"})";
         CHECK(request(body) == node::rpc::build_error(R"("query")", -32602, "help requires [] or [command]"));
     }
-    // Omitted params and an empty string retain the listing behavior.
+    // Omitted or null params and an empty string retain the listing behavior.
     REQUIRE(request(R"({"method":"help","id":9})") ==
+        request(R"({"method":"help","params":[],"id":9})"));
+    REQUIRE(request(R"({"method":"help","params":null,"id":9})") ==
         request(R"({"method":"help","params":[],"id":9})"));
     REQUIRE(request(R"({"method":"help","params":[""],"id":9})") ==
         request(R"({"method":"help","params":[],"id":9})"));
@@ -344,6 +346,64 @@ TEST_CASE("a batch gets each member's response, in order, errors included", "[rp
     for (auto const* bad : {"[", R"([{"method":"getbestblockhash","id":1})", "[1,]", "[] []"}) {
         CAPTURE(bad);
         REQUIRE(handle(bad) == node::rpc::build_error("null", -32700, "Parse error"));
+    }
+}
+
+TEST_CASE("every method answers null params as it answers omitted params", "[rpc dispatch]") {
+    test::chain_fixture fixture("rpc_null_params");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    network::settings settings;
+    settings.threads = 1;
+    settings.inbound_port = 0;
+    settings.outbound_connections = 0;
+    settings.hosts_file = fixture.dir() / "hosts.cache";
+    settings.banlist_file = fixture.dir() / "banlist.cache";
+    settings.peers_file = fixture.dir() / "peers.cache";
+    node::p2p_node network(settings);
+    REQUIRE(network.stopped());
+    node::mining::job_store jobs(1, 60);
+    node::rpc::method_context context{fixture.chain(), jobs, &network};
+    // A start the clock has not reached: uptime answers 0 to both requests, so
+    // the clock cannot tell them apart.
+    context.started = std::chrono::steady_clock::now() + std::chrono::hours(1);
+    node::rpc::dispatcher dispatcher;
+    node::rpc::register_builtin_methods(dispatcher);
+    auto handle = [&](std::string const& body) {
+        ::asio::io_context io;
+        auto result = ::asio::co_spawn(io, dispatcher.handle(context, body), ::asio::use_future);
+        io.run();
+        return result.get();
+    };
+
+    // Every method the server registers, those that read optional arguments
+    // themselves among them.
+    auto const& methods = dispatcher.methods();
+    for (auto const* method : {"estimatefee", "getindexinfo", "getnetworkhashps", "getrawmempool", "help"}) {
+        REQUIRE(std::ranges::binary_search(methods, std::string(method)));
+    }
+    std::string omitted_batch;
+    std::string null_batch;
+    for (auto const& method : methods) {
+        CAPTURE(method);
+        auto const omitted = R"({"method":")" + method + R"(","id":1})";
+        auto const with_null = R"({"method":")" + method + R"(","params":null,"id":1})";
+        auto const answer = handle(omitted);
+        CHECK(handle(with_null) == answer);
+        CHECK(handle(R"({"method":")" + method + R"(","params": null ,"id":1})") == answer);
+        CHECK(handle(R"({"params":null,"id":1,"method":")" + method + R"("})") == answer);
+        omitted_batch += (omitted_batch.empty() ? "[" : ",") + omitted;
+        null_batch += (null_batch.empty() ? "[" : ",") + with_null;
+    }
+    // A batch member is read by the same parser.
+    CHECK(handle(null_batch + "]") == handle(omitted_batch + "]"));
+
+    // The answers compared are not two parse errors: null is a call without
+    // arguments, which these methods answer.
+    for (auto const* method : {"getindexinfo", "getnetworkinfo", "help", "uptime"}) {
+        CAPTURE(method);
+        auto const answer = handle(std::string(R"({"method":")") + method + R"(","params":null,"id":1})");
+        CHECK(answer.find(R"("error":null)") != std::string::npos);
     }
 }
 
@@ -681,6 +741,7 @@ TEST_CASE("estimatefee dispatch answers with or without a target", "[rpc dispatc
     // Fulcrum sends one argument to nodes it does not know to take none.
     REQUIRE(request("[6]") == expected);
     REQUIRE(request("[]") == expected);
+    REQUIRE(request("null") == expected);
 
     // Anything else is refused, not answered with a rate.
     for (auto const* invalid : {"[{}]", "[{},6]", "[1,2]", "[-1]", "[6.5]", R"(["six"])", "[null]"}) {
@@ -718,7 +779,7 @@ TEST_CASE("estimatefee dispatch rejects non-array params", "[rpc dispatch]") {
     node::rpc::method_context context{fixture.chain(), jobs};
     node::rpc::dispatcher dispatcher;
     node::rpc::register_builtin_methods(dispatcher);
-    for (auto const* params : {"null", "{}", R"({"nblocks":6})", R"("six")"}) {
+    for (auto const* params : {"{}", R"({"nblocks":6})", R"("six")", "nope", "nul", "nullx"}) {
         CAPTURE(params);
         auto const body = std::string(R"({"method":"estimatefee","params":)") + params + R"(,"id":8})";
         ::asio::io_context io;
@@ -821,6 +882,7 @@ TEST_CASE("getnetworkhashps dispatch computes the rate over the connected chain"
     REQUIRE(rate("[2,-1]") == rate("[2,5]"));
     REQUIRE(rate("[2,99]") == rate("[2,5]"));
     REQUIRE(rate("[]") == Catch::Approx(5 * work / span(0, 5)));
+    REQUIRE(rate("null") == rate("[]"));
     REQUIRE(rate("[null,null]") == rate("[]"));
     REQUIRE(rate("[2,null]") == rate("[2]"));
     // BCHN returns zero at genesis even for a non-positive lookup.
@@ -832,8 +894,8 @@ TEST_CASE("getnetworkhashps dispatch computes the rate over the connected chain"
         CHECK(request(params) == node::rpc::build_error("4", -8,
             "getnetworkhashps requires a positive number of blocks"));
     }
-    for (auto const* params : {"null", "{}", "5", R"("blocks")", "[2,-1,7]",
-         "[2147483648]", "[2,2147483648]", "[2,-2147483649]"}) {
+    for (auto const* params : {"{}", "5", R"("blocks")", "[2,-1,7]",
+         "[2147483648]", "[2,2147483648]", "[2,-2147483649]", "nope", "nul", "nullx"}) {
         CAPTURE(params);
         CHECK(request(params) == node::rpc::build_error("4", -32602,
             "getnetworkhashps takes [nblocks, height] as integers"));
@@ -1189,8 +1251,13 @@ TEST_CASE("getnetworkinfo reads the P2P node and rejects arguments", "[rpc dispa
     CHECK(reply.find(R"("error":null)") != std::string::npos);
     CHECK(request("") == reply);
     CHECK(request("[ ]") == reply);
+    // Null params are no arguments, as Rostrum sends them.
+    CHECK(request("null") == reply);
+    CHECK(request(" null ") == reply);
 
-    for (auto const params : {"[1]", "[null]", "[[]]", "[{},2]", "{}", "null", "1", R"("x")"}) {
+    // nope, nul and nullx start like null and are not null.
+    for (auto const params : {"[1]", "[null]", "[[]]", "[{},2]", "{}", "1", "false", R"("x")", R"("null")",
+            "nope", "nul", "nullx"}) {
         CAPTURE(params);
         CHECK(request(params) == node::rpc::build_error("42", -32602, "getnetworkinfo takes no arguments"));
     }
@@ -1434,12 +1501,15 @@ TEST_CASE("uptime dispatch counts whole seconds from the node's start", "[rpc di
     auto const second = seconds(request(""));
     CHECK(second >= first);
     CHECK(seconds(request("[ ]")) >= second);
+    CHECK(seconds(request("null")) >= second);
+    CHECK(seconds(request(" null ")) >= second);
 
     // A start the clock has not reached yet answers 0, never a negative count.
     context.started = std::chrono::steady_clock::now() + std::chrono::hours(1);
     CHECK(request("[]") == node::rpc::build_success("43", "0"));
 
-    for (auto const params : {"[1]", "[null]", "[[]]", "[{},2]", "{}", "null", "1", R"("x")"}) {
+    for (auto const params : {"[1]", "[null]", "[[]]", "[{},2]", "{}", "1", "false", R"("x")", R"("null")",
+            "nope", "nul", "nullx"}) {
         CAPTURE(params);
         CHECK(request(params) == node::rpc::build_error("43", -32602, "uptime takes no arguments"));
     }
@@ -1490,9 +1560,10 @@ TEST_CASE("getrawmempool dispatch lists entries keyed by txid when verbose", "[r
 
     // Not verbose: the txids, as before.
     CHECK(request("[]") == request("[false]"));
+    CHECK(request("null") == request("[]"));
     CHECK(request("[]").find(R"("result":[)") != std::string::npos);
     CHECK(request(R"(["yes"])") == node::rpc::build_error("14", -32602, "verbose must be a boolean"));
-    for (auto const* params : {"{}", "null", "1", "[true,false]", "[false,{}]"}) {
+    for (auto const* params : {"{}", "1", "[true,false]", "[false,{}]", "nope", "nul", "nullx"}) {
         CAPTURE(params);
         CHECK(request(params) == node::rpc::build_error("14", -32602, "verbose must be a boolean"));
     }
