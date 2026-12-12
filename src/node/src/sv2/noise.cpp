@@ -29,12 +29,20 @@ namespace {
 constexpr std::string_view protocol = "Noise_NX_Secp256k1+EllSwift_ChaChaPoly_SHA256";
 constexpr uint64_t nonce_limit = std::numeric_limits<uint64_t>::max();
 
+// A type, not a pointer to secp256k1_context_destroy: the attributes of its
+// declaration do not survive as a template argument.
+struct context_destroy {
+    void operator()(secp256k1_context* value) const {
+        secp256k1_context_destroy(value);
+    }
+};
+
 secp256k1_context const* context() {
     // A context is expensive to construct, and randomization mutates it. Each
     // thread owns one, then uses only const operations on it.
     static thread_local auto instance = [] {
-        std::unique_ptr<secp256k1_context, decltype(&secp256k1_context_destroy)> value(
-            secp256k1_context_create(SECP256K1_CONTEXT_NONE), &secp256k1_context_destroy);
+        std::unique_ptr<secp256k1_context, context_destroy> value(
+            secp256k1_context_create(SECP256K1_CONTEXT_NONE));
         hash_digest seed;
         pseudo_random::fill_bytes(std::as_writable_bytes(std::span{seed}));
         auto const randomized = secp256k1_context_randomize(value.get(), seed.data());
