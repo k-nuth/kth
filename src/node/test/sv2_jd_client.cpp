@@ -1322,6 +1322,8 @@ TEST_CASE("sv2 JD starts the first configured entry and advances after connectio
     fixture.eof(backup_jds.socket);
 }
 
+#if defined(KTH_WITH_SOCKS5)
+// A build without the option has no proxy client: the entry never connects.
 TEST_CASE("sv2 JD an entry behind a proxy is held to the proxy's latency limit, not the setting",
           "[sv2 jd][socks5]") {
     client_fixture fixture;
@@ -1357,6 +1359,7 @@ TEST_CASE("sv2 JD an entry behind a proxy is held to the proxy's latency limit, 
     fixture.await(fixture.result);
     REQUIRE_NOTHROW(fixture.result.get());
 }
+#endif
 
 TEST_CASE("sv2 JD flags an authority mismatch and moves to the next entry without an immediate retry", "[sv2 jd]") {
     client_fixture fixture;
