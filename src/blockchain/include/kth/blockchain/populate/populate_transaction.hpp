@@ -11,9 +11,6 @@
 #include <kth/blockchain/populate/populate_base.hpp>
 #include <kth/domain.hpp>
 
-#include <asio/awaitable.hpp>
-
-
 namespace kth::blockchain {
 
 // Forward declaration (already in populate_base.hpp, but explicit for clarity)
@@ -25,14 +22,11 @@ public:
 
     populate_transaction(executor_type executor, size_t threads, block_chain const& chain);
 
-    /// Populate validation state for the transaction.
+    /// Populate the previous output of every input of `tx`, in input order,
+    /// against the chain `state` describes (the state of the next block) and
+    /// the mempool. The caller is the one task that validates transactions.
     [[nodiscard]]
-    ::asio::awaitable<code> populate(transaction_const_ptr tx) const;
-
-protected:
-    code populate_inputs_sync(transaction_const_ptr tx, size_t chain_height, uint32_t median_time_past, size_t bucket, size_t buckets) const;
-
-private:
+    code populate(domain::chain::transaction const& tx, domain::chain::chain_state const& state) const;
 };
 
 } // namespace kth::blockchain

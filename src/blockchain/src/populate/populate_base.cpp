@@ -25,26 +25,6 @@ populate_base::populate_base(executor_type executor, size_t threads, block_chain
     , chain_(chain)
 {}
 
-// This is the only necessary file system read in block/tx validation.
-// Must be called serially: it writes the tx's entry in the validator-owned
-// transaction_validation_store (non-concurrent).
-void populate_base::populate_duplicate(size_t branch_height, domain::chain::transaction const& tx, bool require_confirmed) const {
-    //Knuth: We are not validating tx duplication
-    chain_.transaction_validations().mutate(tx.hash(), [](auto& tv){ tv.duplicate = false; });
-}
-
-// Must be called serially: it writes the tx's entry in the validator-owned
-// transaction_validation_store (non-concurrent).
-void populate_base::populate_pooled(domain::chain::transaction const& tx, uint32_t height) const {
-    // The "current" flag marked a tx already confirmed at this height, resolved
-    // from the LMDB confirmed-transaction index. That store was removed (blocks
-    // live in flat files, the UTXO set in UTXO-Z), so there is no hash->position
-    // lookup: a tx reaching validation is treated as not-yet-confirmed. A v1
-    // confirmed lookup over the flat-file block store is tracked by issue #491.
-    (void)height;
-    chain_.transaction_validations().mutate(tx.hash(), [](auto& tv){ tv.current = false; });
-}
-
 // Unspent outputs are cached by the store. If the cache is large enough this
 // may never hit the file system. However on high RAM systems the file system
 // is faster than the cache due to reduced paging of the memory-mapped file.

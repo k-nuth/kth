@@ -6,11 +6,14 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <exception>
 #include <expected>
 #include <functional>
 #include <future>
 #include <optional>
+#include <stdexcept>
 #include <stop_token>
 #include <thread>
 #include <utility>
@@ -653,6 +656,50 @@ uint64_t usage_of(transaction_const_ptr const& tx, uint64_t rate) {
         blockchain::mempool_entry{tx, rate * size, uint32_t(size), 1, 0});
 }
 
+// Fills the pool with transactions that pay `rate` per byte until little room
+// is left: whole fillers first, then one sized for what is left. How little
+// depends on sizes that vary by a few bytes, so a test checks the room it
+// needs. Spends the coinbases of blocks 0 to 6.
+void fill_pool(admission_chain& built, uint64_t filler_rate) {
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const limit = chain.chain_settings().mempool_limit_bytes();
+    auto const coinbase = [&](size_t block) -> domain::chain::transaction const& {
+        return built.trunk[block].transactions().front();
+    };
+    auto const submit = [&](transaction_const_ptr const& tx) {
+        return run_on_chain(chain, [&chain, tx] { return chain.submit_transaction(tx); });
+    };
+
+    size_t next = 0;
+    auto const whole = fan_out(coinbase(next), 1500, filler_rate, flags);
+    auto const whole_usage = usage_of(whole, filler_rate);
+    REQUIRE(whole_usage < limit);
+    REQUIRE(submit(whole) == error::success);
+    ++next;
+    while (chain.mempool_usage() + whole_usage <= limit) {
+        REQUIRE(next < 7);
+        REQUIRE(submit(fan_out(coinbase(next), 1500, filler_rate, flags)) == error::success);
+        ++next;
+    }
+    REQUIRE(next < 7);
+    auto const room = limit - chain.mempool_usage();
+    // What a filler takes grows by the same amount with each output.
+    auto const one = usage_of(fan_out(coinbase(next), 1, filler_rate, flags), filler_rate);
+    auto const per_output = usage_of(fan_out(coinbase(next), 2, filler_rate, flags), filler_rate) - one;
+    if (room >= one + per_output) {
+        // The estimate first, then down to what fits.
+        auto outputs = (room - one) / per_output;
+        auto last = fan_out(coinbase(next), outputs, filler_rate, flags);
+        while (usage_of(last, filler_rate) > room) {
+            REQUIRE(outputs > 1);
+            outputs -= 1 + (usage_of(last, filler_rate) - room) / per_output;
+            last = fan_out(coinbase(next), outputs, filler_rate, flags);
+        }
+        REQUIRE(submit(last) == error::success);
+    }
+}
+
 } // namespace
 
 // A pool at its limit evicts the transaction that pays least per virtual byte,
@@ -681,35 +728,7 @@ TEST_CASE("testing acceptance refuses what a pool at its limit would evict", "[m
     // A signature is a byte longer or shorter from one to the next.
     auto const newcomer_usage = std::min(usage_of(cheap, 2), usage_of(paying, 10));
 
-    // Fill the pool until less than one newcomer fits: whole fillers first,
-    // then one sized for what is left.
-    size_t next = 0;
-    auto const whole = fan_out(coinbase(next), 1500, filler_rate, flags);
-    auto const whole_usage = usage_of(whole, filler_rate);
-    REQUIRE(whole_usage < limit);
-    REQUIRE(submit(whole) == error::success);
-    ++next;
-    while (chain.mempool_usage() + whole_usage <= limit) {
-        REQUIRE(next < 7);
-        REQUIRE(submit(fan_out(coinbase(next), 1500, filler_rate, flags)) == error::success);
-        ++next;
-    }
-    REQUIRE(next < 7);
-    auto const room = limit - chain.mempool_usage();
-    // What a filler takes grows by the same amount with each output.
-    auto const one = usage_of(fan_out(coinbase(next), 1, filler_rate, flags), filler_rate);
-    auto const per_output = usage_of(fan_out(coinbase(next), 2, filler_rate, flags), filler_rate) - one;
-    if (room >= one + per_output) {
-        // The estimate first, then down to what fits.
-        auto outputs = (room - one) / per_output;
-        auto last = fan_out(coinbase(next), outputs, filler_rate, flags);
-        while (usage_of(last, filler_rate) > room) {
-            REQUIRE(outputs > 1);
-            outputs -= 1 + (usage_of(last, filler_rate) - room) / per_output;
-            last = fan_out(coinbase(next), outputs, filler_rate, flags);
-        }
-        REQUIRE(submit(last) == error::success);
-    }
+    fill_pool(built, filler_rate);
     auto const pooled = chain.mempool_ref().size();
     REQUIRE(chain.mempool_usage() <= limit);
     REQUIRE(chain.mempool_usage() + newcomer_usage > limit);
@@ -1227,26 +1246,105 @@ TEST_CASE("admission refuses an obsolete chain publication", "[mempool][admissio
     CHECK(chain.mempool_ref().contains(tx->hash()));
 }
 
+namespace {
+
+// A transaction organizer of its own over the fixture's chain, on an executor
+// the test runs one handler at a time. The chain's own line runs on the
+// chain's threads, where a test cannot stand between two of its steps; this
+// one advances only when the test says so.
+template <typename Organizer>
+struct stepped_line_of {
+    static constexpr size_t verifiers = 2;
+
+    ::asio::io_context context;
+    prioritized_mutex mutex;
+    Organizer organizer;
+
+    explicit stepped_line_of(blockchain::block_chain& chain)
+        : organizer(mutex, context.get_executor(), verifiers, chain.thread_pool(), chain, chain.chain_settings())
+    {
+        REQUIRE(organizer.start());
+    }
+
+    // Runs the line handler by handler until `reached`, or until it has
+    // nothing ready.
+    template <typename Reached>
+    [[nodiscard]]
+    bool step_until(Reached reached) {
+        while ( ! reached()) {
+            if (context.poll_one() == 0) {
+                return reached();
+            }
+        }
+        return true;
+    }
+
+    // Stops the line and runs what is left of it. True when every task that
+    // was running on it has ended: the context has no work left.
+    [[nodiscard]]
+    bool stop_and_drain() {
+        organizer.stop();
+        context.poll();
+        context.poll();
+        return context.stopped();
+    }
+};
+
+using stepped_line = stepped_line_of<blockchain::transaction_organizer>;
+
+// An organizer whose next `failures` script checks throw, and whose line a
+// test can end as a task that threw would.
+struct failing_organizer : blockchain::transaction_organizer {
+    using blockchain::transaction_organizer::transaction_organizer;
+    using blockchain::transaction_organizer::line_failed;
+
+    mutable std::atomic<size_t> failures{0};
+    mutable std::atomic<size_t> checks_run{0};
+
+    std::expected<size_t, code> run_script_check(blockchain::script_check const& check,
+        domain::script_flags_t flags) const override {
+        ++checks_run;
+        if (failures.load() != 0) {
+            --failures;
+            throw std::runtime_error("forced");
+        }
+        return blockchain::transaction_organizer::run_script_check(check, flags);
+    }
+};
+
+// Sequencing populates the previous outputs of a transaction, and with them
+// the height each was created at, which is never zero; admission comes only
+// after its scripts ran, in a later handler of the line. Scripts do not read
+// the height, so a test may clear it to see the next sequencing.
+bool sequenced(transaction_const_ptr const& tx) {
+    return tx->inputs()[0].previous_output().validation.height != 0;
+}
+
+void forget_sequencing(transaction_const_ptr const& tx) {
+    tx->inputs()[0].previous_output().validation.height = 0;
+}
+
+template <typename T>
+bool ready(std::future<T>& result) {
+    return result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+} // namespace
+
 TEST_CASE("admission revalidates once when a block arrives during validation", "[mempool][admission][snapshot]") {
     bool const invalidate_retry = GENERATE(false, true);
     admission_chain built("commit_retry", trunk_len);
     auto& chain = built.chain();
     auto const tx = std::make_shared<domain::message::transaction>(built.matured_spend(fee));
-    ::asio::io_context caller;
-    auto result = ::asio::co_spawn(caller, chain.submit_transaction(tx), ::asio::use_future);
+    stepped_line line(chain);
+    auto result = ::asio::co_spawn(line.context, line.organizer.organize(tx, std::nullopt), ::asio::use_future);
 
-    auto advance_to_validation = [&](size_t height) {
-        // Only this context resumes the admission coroutine. Stop as soon as
-        // accept publishes its scratch state, before the commit can run.
-        bool reached = false;
-        for (size_t step = 0; step < 32 && !reached; ++step) {
-            REQUIRE(caller.run_one() == 1);
-            chain.transaction_validations().visit(tx->hash(), [&](auto const& tv) {
-                reached = tv.state && tv.state->height() == height;
-            });
-        }
-        REQUIRE(reached);
-        REQUIRE(result.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    auto advance_to_validation = [&] {
+        // Stop as soon as the owner has sequenced the transaction and lent its
+        // scripts out, before the admission can run.
+        forget_sequencing(tx);
+        REQUIRE(line.step_until([&] { return sequenced(tx); }));
+        REQUIRE_FALSE(ready(result));
     };
     auto connect_next = [&](uint32_t height) {
         auto const block = test::mine_block(built.trunk.back().hash(), height,
@@ -1258,16 +1356,1123 @@ TEST_CASE("admission revalidates once when a block arrives during validation", "
         built.trunk.push_back(block);
     };
 
-    advance_to_validation(trunk_len + 1);
+    advance_to_validation();
     connect_next(trunk_len + 1);
     if (invalidate_retry) {
-        advance_to_validation(trunk_len + 2);
+        advance_to_validation();
         connect_next(trunk_len + 2);
     }
-    caller.run();
+    REQUIRE(line.step_until([&] { return ready(result); }));
     CHECK(result.get() == (invalidate_retry ? error::stale_chain : error::success));
     CHECK(chain.mempool_ref().contains(tx->hash()) == !invalidate_retry);
-    CHECK_FALSE(chain.transaction_validations().visit(tx->hash(), [](auto const&) {}));
+    CHECK(line.stop_and_drain());
+}
+
+// The chain's own line: a transition in progress refuses the admission, the
+// fresh validation is refused the same way, and the caller is told so. The
+// line goes on to admit the same transaction once the transition is over.
+TEST_CASE("a transition that outlasts the fresh validation refuses the admission as stale",
+          "[mempool][admission][snapshot]") {
+    admission_chain built("commit_stale_twice", trunk_len);
+    auto& chain = built.chain();
+    auto const tx = std::make_shared<domain::message::transaction>(built.matured_spend(fee));
+
+    REQUIRE(chain.begin_transition());
+    CHECK(run_on_chain(chain, [&chain, tx] { return chain.submit_transaction(tx); }) == error::stale_chain);
+    CHECK_FALSE(chain.mempool_ref().contains(tx->hash()));
+    chain.end_transition();
+
+    CHECK(run_on_chain(chain, [&chain, tx] { return chain.submit_transaction(tx); }) == error::success);
+    CHECK(chain.mempool_ref().contains(tx->hash()));
+}
+
+// =============================================================================
+// The admission line
+// =============================================================================
+//
+// Requests that arrive while the line is busy form one lot. These tests make
+// that happen on purpose: the chain is given one thread, that thread is held,
+// the requests are queued from the test's own executor, and only then is the
+// thread released, so the owner finds all of them waiting.
+
+namespace {
+
+// A transaction spending outputs `indexes` of `parent`, each paid to the
+// miner's key, into `outputs` equal outputs to the same key. With `forged`,
+// that input is signed for a value its previous output does not have, so its
+// signature is well formed and wrong.
+domain::chain::transaction spend_outputs(domain::chain::transaction const& parent,
+        std::vector<uint32_t> const& indexes, size_t outputs, uint64_t paid_fee,
+        domain::script_flags_t flags, std::optional<size_t> forged) {
+    using namespace domain::chain;
+    uint64_t total = 0;
+    input::list unsigned_inputs;
+    for (auto const index : indexes) {
+        total += parent.outputs()[index].value();
+        unsigned_inputs.emplace_back(output_point{parent.hash(), index}, script{}, 0xffffffff);
+    }
+    output::list outs;
+    for (size_t out = 0; out < outputs; ++out) {
+        outs.emplace_back((total - paid_fee) / outputs, test::miner_script(), token_data_opt{});
+    }
+    transaction unsigned_tx(1, 0, std::move(unsigned_inputs), std::move(outs));
+    for (size_t in = 0; in < indexes.size(); ++in) {
+        unsigned_tx.inputs()[in].previous_output().validation.cache = parent.outputs()[indexes[in]];
+    }
+
+    input::list signed_inputs;
+    for (size_t in = 0; in < indexes.size(); ++in) {
+        auto const value = parent.outputs()[indexes[in]].value();
+        auto const endorsement = script::create_endorsement(test::miner_secret(), test::miner_script(),
+            unsigned_tx, uint32_t(in), uint8_t(infrastructure::machine::sighash_algorithm::forkid_all),
+            flags, forged == in ? value - 1 : value);
+        REQUIRE(endorsement);
+        signed_inputs.emplace_back(output_point{parent.hash(), indexes[in]},
+            script(script::to_pay_public_key_hash_pattern_unlocking(*endorsement, test::miner_public())),
+            0xffffffff);
+    }
+    return transaction(1, 0, std::move(signed_inputs), output::list(unsigned_tx.outputs()));
+}
+
+// What a transaction with a signature that does not verify is refused with.
+#if defined(WITH_CONSENSUS)
+// The consensus library reports every script failure as invalid_script.
+constexpr auto bad_signature = error::invalid_script;
+#else
+constexpr auto bad_signature = error::sig_nullfail;
+#endif
+
+transaction_const_ptr shared(domain::chain::transaction const& tx) {
+    return std::make_shared<domain::message::transaction>(tx);
+}
+
+// A transaction nothing can validate: it spends an output that does not exist.
+transaction_const_ptr orphan_transaction(uint32_t tag) {
+    hash_digest hash{};
+    hash[0] = uint8_t(tag);
+    hash[1] = uint8_t(tag >> 8);
+    hash[31] = 0x7f;
+    domain::chain::input::list inputs{domain::chain::input{
+        domain::chain::output_point{hash, 0}, domain::chain::script{}, 0xffffffff}};
+    domain::chain::output::list outputs{domain::chain::output{1000,
+        domain::chain::script(domain::chain::script::to_pay_public_key_hash_pattern(short_hash{})), std::nullopt}};
+    return std::make_shared<domain::message::transaction>(1, 0, std::move(inputs), std::move(outputs));
+}
+
+// Holds the single thread of a one-thread chain until released, so nothing on
+// the chain's executor, its admission line included, runs meanwhile.
+struct held_chain_thread {
+    std::promise<void> release_;
+    std::shared_future<void> released_{release_.get_future().share()};
+    bool held_{true};
+
+    explicit held_chain_thread(blockchain::block_chain& chain) {
+        REQUIRE(chain.thread_pool().size() == 1);
+        std::promise<void> entered;
+        ::asio::post(chain.executor(), [&entered, released = released_] {
+            entered.set_value();
+            released.wait();
+        });
+        entered.get_future().get();
+    }
+
+    void release() {
+        if (held_) {
+            held_ = false;
+            release_.set_value();
+        }
+    }
+
+    ~held_chain_thread() { release(); }
+};
+
+// Run `caller` until the request just spawned on it is in the line's queue.
+// The order of the queue is the order in which sends complete, and a send
+// that finds room may still give up its turn to the work already queued on
+// its thread; two requests spawned together can then be queued either way
+// round. A test about arrival order queues one request before the next.
+void queue_request(::asio::io_context& caller) {
+    caller.restart();
+    caller.poll();
+}
+
+// Runs a stepped line and the callers that wait on it until `reached`, or
+// until neither has anything ready. The callers have a context of their own so
+// that a test can queue their requests, one by one, before the line takes any.
+template <typename Line, typename Reached>
+[[nodiscard]]
+bool step_with_callers(Line& line, ::asio::io_context& caller, Reached reached) {
+    while ( ! reached()) {
+        caller.restart();
+        if (line.context.poll_one() + caller.poll() == 0) {
+            return reached();
+        }
+    }
+    return true;
+}
+
+// Submits `tx` to the line and, when its answer arrives, notes `id` in
+// `answered`: the callers share a context, so the notes are in the order in
+// which the line sent the answers.
+::asio::awaitable<code> organize_noting(blockchain::transaction_organizer& organizer, transaction_const_ptr tx,
+                                        std::vector<size_t>& answered, size_t id) {
+    auto const result = co_await organizer.organize(tx, std::nullopt);
+    answered.push_back(id);
+    co_return result;
+}
+
+// A validation or a test of acceptance of `tx`, as one answer.
+::asio::awaitable<code> dry_run(blockchain::transaction_organizer& organizer, transaction_const_ptr tx, bool testing) {
+    if (testing) {
+        auto const tested = co_await organizer.test_accept(tx);
+        co_return tested ? code(error::success) : tested.error();
+    }
+    co_return co_await organizer.transaction_validate(tx);
+}
+
+void one_chain_thread(blockchain::settings& settings) {
+    settings.cores = 1;
+}
+
+} // namespace
+
+TEST_CASE("a lot spreads its script checks evenly, in parts no larger than the maximum", "[mempool][admission][line]") {
+    using blockchain::admission_part_size;
+    // A lot with fewer checks than verifiers gives each verifier one check.
+    CHECK(admission_part_size(1, 8) == 1);
+    CHECK(admission_part_size(4, 8) == 1);
+    CHECK(admission_part_size(8, 8) == 1);
+    CHECK(admission_part_size(9, 8) == 2);
+    CHECK(admission_part_size(16, 8) == 2);
+    // A larger one is spread evenly, one part per verifier.
+    CHECK(admission_part_size(40, 8) == 5);
+    CHECK(admission_part_size(41, 4) == 11);
+    CHECK(admission_part_size(512, 8) == 64);
+    CHECK(admission_part_size(0, 8) == 1);
+    // No part is larger than the maximum, however few the verifiers: a
+    // verifier gives its thread back between parts.
+    CHECK(admission_part_size(513, 8) == blockchain::admission_part_max_checks);
+    CHECK(admission_part_size(4096, 8) == blockchain::admission_part_max_checks);
+    CHECK(admission_part_size(4096, 1) == blockchain::admission_part_max_checks);
+    CHECK(admission_part_size(4096, 0) == blockchain::admission_part_max_checks);
+}
+
+// The checks of a transaction are spread over several verifiers. Once one of
+// them refuses the transaction, none runs what is left of it.
+TEST_CASE("a refused transaction has the rest of its script checks left unrun", "[mempool][admission][line]") {
+    using blockchain::script_check;
+    domain::chain::transaction const tx;
+    blockchain::script_check_tally tally;
+    blockchain::script_check_tally other_tally;
+    std::vector<script_check> checks;
+    for (uint32_t input = 0; input < 6; ++input) {
+        checks.push_back(script_check{&tx, input, &tally, false, 0, code{}});
+    }
+    script_check other{&tx, 0, &other_tally, false, 0, code{}};
+
+    // Out of input order, as two verifiers would: inputs 3 and 4, then 0.
+    REQUIRE(blockchain::script_check_wanted(checks[3]));
+    blockchain::record_script_check(checks[3], size_t(1));
+    REQUIRE(blockchain::script_check_wanted(checks[4]));
+    blockchain::record_script_check(checks[4], std::unexpected(code(error::sig_nullfail)));
+
+    // Nothing else of this transaction is wanted; another one is untouched.
+    for (auto const& check : checks) {
+        CHECK_FALSE(blockchain::script_check_wanted(check));
+    }
+    CHECK(blockchain::script_check_wanted(other));
+
+    // The answer is the failure, although inputs before it were never run.
+    auto const result = blockchain::script_checks_result(checks);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == error::sig_nullfail);
+}
+
+TEST_CASE("of several failed script checks, the answer is the failure of the lowest input",
+          "[mempool][admission][line]") {
+    using blockchain::script_check;
+    domain::chain::transaction const tx;
+    blockchain::script_check_tally tally;
+    std::vector<script_check> checks;
+    for (uint32_t input = 0; input < 4; ++input) {
+        checks.push_back(script_check{&tx, input, &tally, false, 0, code{}});
+    }
+    // Two verifiers each failed one before either saw the other's.
+    blockchain::record_script_check(checks[2], std::unexpected(code(error::sig_nullfail)));
+    blockchain::record_script_check(checks[1], std::unexpected(code(error::stack_false)));
+
+    auto const result = blockchain::script_checks_result(checks);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == error::stack_false);
+}
+
+#if defined(KTH_CURRENCY_BCH)
+TEST_CASE("a transaction over its signature check limit has the rest of its script checks left unrun",
+          "[mempool][admission][line]") {
+    using blockchain::script_check;
+    domain::chain::transaction const tx;
+    blockchain::script_check_tally tally;
+    std::vector<script_check> checks;
+    for (uint32_t input = 0; input < 4; ++input) {
+        checks.push_back(script_check{&tx, input, &tally, false, 0, code{}});
+    }
+    // At the limit it goes on; one more and it is refused.
+    blockchain::record_script_check(checks[0], size_t(max_tx_sigchecks));
+    CHECK(blockchain::script_check_wanted(checks[1]));
+    blockchain::record_script_check(checks[1], size_t(1));
+    CHECK_FALSE(blockchain::script_check_wanted(checks[2]));
+
+    auto const result = blockchain::script_checks_result(checks);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == error::transaction_sigchecks_limit);
+}
+#endif
+
+TEST_CASE("script checks all run and none failed add up to the transaction's signature checks",
+          "[mempool][admission][line]") {
+    using blockchain::script_check;
+    domain::chain::transaction const tx;
+    blockchain::script_check_tally tally;
+    std::vector<script_check> checks;
+    for (uint32_t input = 0; input < 3; ++input) {
+        checks.push_back(script_check{&tx, input, &tally, false, 0, code{}});
+    }
+    blockchain::record_script_check(checks[0], size_t(1));
+    blockchain::record_script_check(checks[2], size_t(2));
+
+    // One was never run and nothing refused the transaction: not a success.
+    auto const partial = blockchain::script_checks_result(checks);
+    REQUIRE_FALSE(partial.has_value());
+    CHECK(partial.error() == error::operation_failed);
+
+    blockchain::record_script_check(checks[1], size_t(1));
+    auto const whole = blockchain::script_checks_result(checks);
+    REQUIRE(whole.has_value());
+    CHECK(*whole == 4);
+}
+
+TEST_CASE("transactions queued together are admitted as one lot, each caller with its own answer",
+          "[mempool][admission][line]") {
+    admission_chain built("line_lot", trunk_len, true, 1'000'000, one_chain_thread);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+
+    // Six coins for six transactions that do not depend on each other.
+    auto const& coinbase = built.trunk.front().transactions().front();
+    auto const fan = spend_outputs(coinbase, {0}, 6, fee, flags, std::nullopt);
+    REQUIRE(run_on_chain(chain, [&chain, &fan] { return chain.submit_transaction(shared(fan)); }) == error::success);
+
+    std::vector<transaction_const_ptr> lot;
+    for (uint32_t coin = 0; coin < 6; ++coin) {
+        // The third carries a signature that does not verify.
+        lot.push_back(shared(spend_outputs(fan, {coin}, 1, fee, flags,
+            coin == 2 ? std::optional<size_t>(0) : std::nullopt)));
+    }
+    // And the first once more: by then it is in the pool.
+    lot.push_back(lot.front());
+
+    ::asio::io_context caller;
+    std::vector<std::future<code>> answers;
+    {
+        held_chain_thread held(chain);
+        for (auto const& tx : lot) {
+            answers.push_back(::asio::co_spawn(caller, chain.submit_transaction(tx), ::asio::use_future));
+            queue_request(caller);
+        }
+        // Every request is queued and its caller waits for an answer.
+        for (auto& answer : answers) {
+            REQUIRE_FALSE(ready(answer));
+        }
+    }
+    caller.restart();
+    caller.run();
+
+    for (size_t at = 0; at < lot.size(); ++at) {
+        CAPTURE(at);
+        REQUIRE(ready(answers[at]));
+        auto const answer = answers[at].get();
+        if (at == 2) {
+            CHECK(answer == bad_signature);
+            CHECK_FALSE(chain.mempool_ref().contains(lot[at]->hash()));
+        } else if (at == 6) {
+            CHECK(answer == error::double_spend_mempool);
+        } else {
+            CHECK(answer == error::success);
+            CHECK(chain.mempool_ref().contains(lot[at]->hash()));
+        }
+    }
+    CHECK(chain.mempool_ref().size() == 6);
+}
+
+TEST_CASE("a parent and its child queued together are both admitted", "[mempool][admission][line]") {
+    admission_chain built("line_parent_child", trunk_len, true, 1'000'000, one_chain_thread);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+
+    auto const parent = shared(built.matured_spend(fee));
+    auto const child = shared(test::spend_p2pkh(*parent, 0, parent->outputs()[0].value() - fee, flags));
+    auto const grandchild = shared(test::spend_p2pkh(*child, 0, child->outputs()[0].value() - fee, flags));
+
+    ::asio::io_context caller;
+    std::vector<std::future<code>> answers;
+    {
+        held_chain_thread held(chain);
+        for (auto const& tx : {parent, child, grandchild}) {
+            answers.push_back(::asio::co_spawn(caller, chain.submit_transaction(tx), ::asio::use_future));
+            queue_request(caller);
+        }
+    }
+    caller.restart();
+    caller.run();
+
+    for (auto& answer : answers) {
+        REQUIRE(ready(answer));
+        CHECK(answer.get() == error::success);
+    }
+    CHECK(chain.mempool_ref().contains(parent->hash()));
+    CHECK(chain.mempool_ref().contains(child->hash()));
+    CHECK(chain.mempool_ref().contains(grandchild->hash()));
+}
+
+TEST_CASE("of two transactions spending one output queued together, the first is admitted and the other refused",
+          "[mempool][admission][line]") {
+    admission_chain built("line_double_spend", trunk_len, true, 1'000'000, one_chain_thread);
+    auto& chain = built.chain();
+
+    auto const first = shared(built.matured_spend(fee));
+    auto const second = shared(built.matured_spend(2 * fee));
+    REQUIRE(first->hash() != second->hash());
+
+    ::asio::io_context caller;
+    std::future<code> first_answer;
+    std::future<code> second_answer;
+    {
+        held_chain_thread held(chain);
+        first_answer = ::asio::co_spawn(caller, chain.submit_transaction(first), ::asio::use_future);
+        queue_request(caller);
+        second_answer = ::asio::co_spawn(caller, chain.submit_transaction(second), ::asio::use_future);
+        queue_request(caller);
+    }
+    caller.restart();
+    caller.run();
+
+    REQUIRE(ready(first_answer));
+    REQUIRE(ready(second_answer));
+    CHECK(first_answer.get() == error::success);
+    CHECK(second_answer.get() == error::double_spend_mempool);
+    CHECK(chain.mempool_ref().contains(first->hash()));
+    CHECK_FALSE(chain.mempool_ref().contains(second->hash()));
+    CHECK(chain.mempool_ref().size() == 1);
+}
+
+// A test of acceptance answers for the pool as the transactions before it in
+// the lot leave it, as if they had come one by one.
+TEST_CASE("testing acceptance in a lot sees what the lot admitted before it", "[mempool][admission][line]") {
+    admission_chain built("line_test_accept", trunk_len, true, 1'000'000, one_chain_thread);
+    auto& chain = built.chain();
+
+    auto const first = shared(built.matured_spend(fee));
+    auto const rival = shared(built.matured_spend(2 * fee));
+
+    ::asio::io_context caller;
+    std::future<code> admitted;
+    std::future<std::expected<size_t, code>> tested;
+    {
+        held_chain_thread held(chain);
+        admitted = ::asio::co_spawn(caller, chain.submit_transaction(first), ::asio::use_future);
+        queue_request(caller);
+        tested = ::asio::co_spawn(caller, chain.test_accept(rival), ::asio::use_future);
+        queue_request(caller);
+    }
+    caller.restart();
+    caller.run();
+
+    REQUIRE(ready(admitted));
+    REQUIRE(ready(tested));
+    CHECK(admitted.get() == error::success);
+    auto const answer = tested.get();
+    REQUIRE_FALSE(answer.has_value());
+    CHECK(answer.error() == error::double_spend_mempool);
+}
+
+// The pool holds a spender of an output, and an admission queued first evicts
+// it: a test of another spender queued behind is judged without it.
+TEST_CASE("testing acceptance in a lot is judged after what the admissions before it evict",
+          "[mempool][admission][line][limit]") {
+    admission_chain built("line_test_accept_evicted", trunk_len + 10, true, 1'000'000,
+        [](blockchain::settings& settings) {
+            settings.cores = 1;
+            settings.mempool_max_mb = 1;
+        });
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const coinbase = [&](size_t block) -> domain::chain::transaction const& {
+        return built.trunk[block].transactions().front();
+    };
+
+    // The cheapest of the pool, and so the one a full pool evicts.
+    auto const cheapest = fan_out(coinbase(7), 1, 1, flags);
+    REQUIRE(run_on_chain(chain, [&chain, cheapest] { return chain.submit_transaction(cheapest); }) == error::success);
+    fill_pool(built, 3);
+    REQUIRE(chain.mempool_ref().contains(cheapest->hash()));
+
+    auto const paying = fan_out(coinbase(9), 1, 10, flags);
+    // It does not fit: admitting it evicts.
+    REQUIRE(chain.mempool_usage() + usage_of(paying, 10) > chain.chain_settings().mempool_limit_bytes());
+    // Spends the output the cheapest one spends.
+    auto const rival = fan_out(coinbase(7), 1, 12, flags);
+    REQUIRE(rival->hash() != cheapest->hash());
+
+    ::asio::io_context caller;
+    std::future<code> admitted;
+    std::future<std::expected<size_t, code>> tested;
+    {
+        held_chain_thread held(chain);
+        admitted = ::asio::co_spawn(caller, chain.submit_transaction(paying), ::asio::use_future);
+        queue_request(caller);
+        tested = ::asio::co_spawn(caller, chain.test_accept(rival), ::asio::use_future);
+        queue_request(caller);
+    }
+    caller.restart();
+    caller.run();
+
+    REQUIRE(ready(admitted));
+    REQUIRE(ready(tested));
+    CHECK(admitted.get() == error::success);
+    REQUIRE_FALSE(chain.mempool_ref().contains(cheapest->hash()));
+    CHECK(tested.get().has_value());
+}
+
+// A validation is judged like a test: against the pool as the admissions
+// queued before it leave it. A parent one of them evicts is not there to spend.
+TEST_CASE("validating in a lot is judged after what the admissions before it evict",
+          "[mempool][admission][line][limit]") {
+    admission_chain built("line_validate_evicted", trunk_len + 10, true, 1'000'000,
+        [](blockchain::settings& settings) {
+            settings.cores = 1;
+            settings.mempool_max_mb = 1;
+        });
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const coinbase = [&](size_t block) -> domain::chain::transaction const& {
+        return built.trunk[block].transactions().front();
+    };
+
+    // The cheapest of the pool, and so the one a full pool evicts.
+    auto const cheapest = fan_out(coinbase(7), 1, 1, flags);
+    REQUIRE(run_on_chain(chain, [&chain, cheapest] { return chain.submit_transaction(cheapest); }) == error::success);
+    fill_pool(built, 3);
+    REQUIRE(chain.mempool_ref().contains(cheapest->hash()));
+
+    auto const paying = fan_out(coinbase(9), 1, 10, flags);
+    // It does not fit: admitting it evicts.
+    REQUIRE(chain.mempool_usage() + usage_of(paying, 10) > chain.chain_settings().mempool_limit_bytes());
+    // Spends the output of the cheapest one.
+    auto const child = fan_out(*cheapest, 1, 12, flags);
+    REQUIRE(run_on_chain(chain, [&chain, child] { return chain.transaction_validate(child); }) == error::success);
+
+    ::asio::io_context caller;
+    std::future<code> admitted;
+    std::future<code> validated;
+    {
+        held_chain_thread held(chain);
+        admitted = ::asio::co_spawn(caller, chain.submit_transaction(paying), ::asio::use_future);
+        queue_request(caller);
+        validated = ::asio::co_spawn(caller, chain.transaction_validate(child), ::asio::use_future);
+        queue_request(caller);
+    }
+    caller.restart();
+    caller.run();
+
+    REQUIRE(ready(admitted));
+    REQUIRE(ready(validated));
+    CHECK(admitted.get() == error::success);
+    REQUIRE_FALSE(chain.mempool_ref().contains(cheapest->hash()));
+    CHECK(validated.get() == error::missing_previous_output);
+}
+
+// A request refused before its scripts keeps its place: its answer does not
+// overtake the answer of a transaction queued before it.
+TEST_CASE("a request refused while sequencing is answered after the ones queued before it",
+          "[mempool][admission][line]") {
+    admission_chain built("line_refused_order", trunk_len);
+    auto& chain = built.chain();
+    auto const valid = shared(built.matured_spend(fee));
+    stepped_line line(chain);
+
+    ::asio::io_context caller;
+    std::vector<size_t> answered;
+    auto first = ::asio::co_spawn(caller, organize_noting(line.organizer, valid, answered, 1), ::asio::use_future);
+    queue_request(caller);
+    auto second = ::asio::co_spawn(caller, organize_noting(line.organizer, orphan_transaction(1), answered, 2),
+        ::asio::use_future);
+    queue_request(caller);
+
+    REQUIRE(step_with_callers(line, caller, [&] { return ready(second); }));
+    REQUIRE(ready(first));
+    CHECK(answered == std::vector<size_t>{1, 2});
+    CHECK(first.get() == error::success);
+    CHECK(second.get() != error::success);
+    CHECK(line.stop_and_drain());
+}
+
+// Requests refused while sequencing count toward the limit of a lot: however
+// many of them are queued, the lot goes to its scripts after the limit.
+TEST_CASE("a run of refused requests does not keep a lot from its scripts", "[mempool][admission][line]") {
+    admission_chain built("line_refused_run", trunk_len + 1);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const valid = shared(built.matured_spend(fee));
+    auto const& later_coinbase = built.trunk[1].transactions().front();
+    auto const later = shared(test::spend_p2pkh(later_coinbase, 0, later_coinbase.outputs()[0].value() - fee, flags));
+    stepped_line line(chain);
+
+    // One valid transaction and the refused ones that fill its lot, so that
+    // the valid one behind them is the first request the lot must leave.
+    constexpr size_t refused = blockchain::admission_lot_max_transactions - 1;
+    ::asio::io_context caller;
+    std::vector<std::future<code>> answers;
+    auto const queue = [&](transaction_const_ptr const& tx) {
+        answers.push_back(::asio::co_spawn(caller, line.organizer.organize(tx, std::nullopt), ::asio::use_future));
+        queue_request(caller);
+    };
+    queue(valid);
+    for (size_t at = 0; at < refused; ++at) {
+        queue(orphan_transaction(uint32_t(at)));
+    }
+    queue(later);
+
+    forget_sequencing(valid);
+    forget_sequencing(later);
+    REQUIRE(line.step_until([&] { return sequenced(valid); }));
+    // The first lot is with the verifiers and the last request is not in it.
+    CHECK_FALSE(sequenced(later));
+
+    REQUIRE(step_with_callers(line, caller, [&] {
+        return std::ranges::all_of(answers, [](auto& answer) { return ready(answer); }); }));
+    CHECK(answers.front().get() == error::success);
+    CHECK(answers.back().get() == error::success);
+    CHECK(line.stop_and_drain());
+}
+
+// An admission that goes back because a block arrived is still ahead of the
+// test queued behind it: the test answers for the pool with it admitted.
+TEST_CASE("testing acceptance waits for an admission before it that goes back for a new block",
+          "[mempool][admission][line][snapshot]") {
+    admission_chain built("line_test_accept_retry", trunk_len);
+    auto& chain = built.chain();
+    auto const first = shared(built.matured_spend(fee));
+    auto const rival = shared(built.matured_spend(2 * fee));
+    stepped_line line(chain);
+
+    ::asio::io_context caller;
+    auto admitted = ::asio::co_spawn(caller, line.organizer.organize(first, std::nullopt), ::asio::use_future);
+    queue_request(caller);
+    auto tested = ::asio::co_spawn(caller, line.organizer.test_accept(rival), ::asio::use_future);
+    queue_request(caller);
+
+    forget_sequencing(first);
+    REQUIRE(line.step_until([&] { return sequenced(first); }));
+    REQUIRE_FALSE(ready(admitted));
+
+    auto const block = test::mine_block(built.trunk.back().hash(), trunk_len + 1,
+        built.trunk.back().header().timestamp() + block_spacing, 0, {}, 0);
+    std::vector<domain::chain::block> blocks{block};
+    REQUIRE(built.fixture.organizer().add_headers(headers_of(blocks)).headers_added == 1);
+    persist_headers(built.fixture, blocks, trunk_len + 1);
+    connect_bodies(built.fixture, blocks, trunk_len + 1);
+
+    REQUIRE(step_with_callers(line, caller, [&] { return ready(admitted) && ready(tested); }));
+    CHECK(admitted.get() == error::success);
+    auto const answer = tested.get();
+    REQUIRE_FALSE(answer.has_value());
+    CHECK(answer.error() == error::double_spend_mempool);
+    CHECK(line.stop_and_drain());
+}
+
+// A second block that arrives while the admission is validated again ends it
+// as stale. The requests behind it still go back: the chain moved under what
+// the lot worked out for them.
+TEST_CASE("a request behind an admission that a second block ends as stale is judged again",
+          "[mempool][admission][line][snapshot]") {
+    admission_chain built("line_refused_second_block", trunk_len);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const first = shared(built.matured_spend(fee));
+    // Its coinbase matures with the second block from here.
+    auto const& later_coinbase = built.trunk[2].transactions().front();
+    auto const maturing = shared(test::spend_p2pkh(later_coinbase, 0, later_coinbase.outputs()[0].value() - fee,
+        flags));
+    stepped_line line(chain);
+
+    ::asio::io_context caller;
+    std::vector<size_t> answered;
+    auto admitted = ::asio::co_spawn(caller, organize_noting(line.organizer, first, answered, 1), ::asio::use_future);
+    queue_request(caller);
+    auto behind = ::asio::co_spawn(caller, organize_noting(line.organizer, maturing, answered, 2), ::asio::use_future);
+    queue_request(caller);
+
+    auto const connect_next = [&](uint32_t height) {
+        auto const block = test::mine_block(built.trunk.back().hash(), height,
+            built.trunk.back().header().timestamp() + block_spacing, 0, {}, 0);
+        std::vector<domain::chain::block> blocks{block};
+        REQUIRE(built.fixture.organizer().add_headers(headers_of(blocks)).headers_added == 1);
+        persist_headers(built.fixture, blocks, height);
+        connect_bodies(built.fixture, blocks, height);
+        built.trunk.push_back(block);
+    };
+    // Each block arrives with the lot sequenced and not yet admitted.
+    for (uint32_t height = trunk_len + 1; height <= trunk_len + 2; ++height) {
+        forget_sequencing(first);
+        REQUIRE(line.step_until([&] { return sequenced(first); }));
+        caller.restart();
+        caller.poll();
+        REQUIRE_FALSE(ready(admitted));
+        REQUIRE_FALSE(ready(behind));
+        connect_next(height);
+    }
+
+    REQUIRE(step_with_callers(line, caller, [&] { return ready(admitted) && ready(behind); }));
+    CHECK(admitted.get() == error::stale_chain);
+    CHECK(behind.get() == error::success);
+    CHECK(answered == std::vector<size_t>{1, 2});
+    CHECK(line.stop_and_drain());
+}
+
+// An admission that goes back because a block arrived takes the requests
+// behind it along, also one refused while sequencing: its refusal was worked
+// out on the chain that is gone, and the new block may be what it lacked.
+TEST_CASE("a request refused before a block arrived is judged again behind the admission that goes back",
+          "[mempool][admission][line][snapshot]") {
+    admission_chain built("line_refused_retry", trunk_len);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const first = shared(built.matured_spend(fee));
+    // Its coinbase matures with the next block.
+    auto const& next_coinbase = built.trunk[1].transactions().front();
+    auto const maturing = shared(test::spend_p2pkh(next_coinbase, 0, next_coinbase.outputs()[0].value() - fee, flags));
+    stepped_line line(chain);
+
+    ::asio::io_context caller;
+    std::vector<size_t> answered;
+    auto admitted = ::asio::co_spawn(caller, organize_noting(line.organizer, first, answered, 1), ::asio::use_future);
+    queue_request(caller);
+    auto behind = ::asio::co_spawn(caller, organize_noting(line.organizer, maturing, answered, 2), ::asio::use_future);
+    queue_request(caller);
+
+    forget_sequencing(first);
+    REQUIRE(line.step_until([&] { return sequenced(first); }));
+    caller.restart();
+    caller.poll();
+    REQUIRE_FALSE(ready(admitted));
+    REQUIRE_FALSE(ready(behind));
+
+    auto const block = test::mine_block(built.trunk.back().hash(), trunk_len + 1,
+        built.trunk.back().header().timestamp() + block_spacing, 0, {}, 0);
+    std::vector<domain::chain::block> blocks{block};
+    REQUIRE(built.fixture.organizer().add_headers(headers_of(blocks)).headers_added == 1);
+    persist_headers(built.fixture, blocks, trunk_len + 1);
+    connect_bodies(built.fixture, blocks, trunk_len + 1);
+
+    REQUIRE(step_with_callers(line, caller, [&] { return ready(admitted) && ready(behind); }));
+    CHECK(admitted.get() == error::success);
+    CHECK(behind.get() == error::success);
+    CHECK(answered == std::vector<size_t>{1, 2});
+    CHECK(line.stop_and_drain());
+}
+
+namespace {
+
+// A transaction of `coins` inputs is verified whole however its script checks
+// are cut into parts: a bad signature anywhere refuses it, and a good one
+// counts every check.
+void verify_many_inputs(admission_chain& built, size_t coins) {
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+
+    // A fee that grows with the transaction: each input adds its size.
+    auto const verifiers = chain.thread_pool().size();
+    CAPTURE(coins, verifiers, blockchain::admission_part_size(coins, verifiers));
+
+    auto const& coinbase = built.trunk.front().transactions().front();
+    auto const fan = spend_outputs(coinbase, {0}, coins, coins * fee, flags, std::nullopt);
+    REQUIRE(run_on_chain(chain, [&chain, &fan] { return chain.submit_transaction(shared(fan)); }) == error::success);
+
+    std::vector<uint32_t> all;
+    for (uint32_t coin = 0; coin < coins; ++coin) {
+        all.push_back(coin);
+    }
+
+    // One bad signature, wherever it falls among the parts, refuses it.
+    for (size_t const forged : {size_t(0), size_t(17), coins / 2, coins - 1}) {
+        CAPTURE(forged);
+        auto const bad = shared(spend_outputs(fan, all, 1, coins * fee, flags, forged));
+        CHECK(run_on_chain(chain, [&chain, bad] { return chain.submit_transaction(bad); }) == bad_signature);
+        CHECK_FALSE(chain.mempool_ref().contains(bad->hash()));
+        auto const tested = test_accept_on_chain(chain, bad);
+        REQUIRE_FALSE(tested.has_value());
+        CHECK(tested.error() == bad_signature);
+    }
+
+    auto const good = shared(spend_outputs(fan, all, 1, coins * fee, flags, std::nullopt));
+    auto const tested = test_accept_on_chain(chain, good);
+    REQUIRE(tested.has_value());
+    CHECK(*tested == coins);
+    CHECK(run_on_chain(chain, [&chain, good] { return chain.transaction_validate(good); }) == error::success);
+    CHECK_FALSE(chain.mempool_ref().contains(good->hash()));
+    CHECK(run_on_chain(chain, [&chain, good] { return chain.submit_transaction(good); }) == error::success);
+    CHECK(chain.mempool_ref().contains(good->hash()));
+}
+
+} // namespace
+
+TEST_CASE("a transaction with more inputs than one verifier takes is verified whole",
+          "[mempool][admission][line]") {
+    // On a machine with several cores the forty checks go out in several parts.
+    admission_chain built("line_many_inputs", trunk_len);
+    verify_many_inputs(built, 40);
+}
+
+TEST_CASE("a transaction whose checks are cut into two parts is verified whole", "[mempool][admission][line]") {
+    // A line of two verifiers whatever the machine: two parts of twenty.
+    admission_chain built("line_two_verifiers", trunk_len);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    constexpr size_t coins = 40;
+    REQUIRE(blockchain::admission_part_size(coins, stepped_line::verifiers) * 2 == coins);
+
+    auto const& coinbase = built.trunk.front().transactions().front();
+    auto const fan = spend_outputs(coinbase, {0}, coins, coins * fee, flags, std::nullopt);
+    REQUIRE(run_on_chain(chain, [&chain, &fan] { return chain.submit_transaction(shared(fan)); }) == error::success);
+    std::vector<uint32_t> all;
+    for (uint32_t coin = 0; coin < coins; ++coin) {
+        all.push_back(coin);
+    }
+
+    stepped_line line(chain);
+    // A bad signature in either part refuses it.
+    for (size_t const forged : {size_t(0), coins / 2 - 1, coins / 2, coins - 1}) {
+        CAPTURE(forged);
+        auto const bad = shared(spend_outputs(fan, all, 1, coins * fee, flags, forged));
+        auto refused = ::asio::co_spawn(line.context, line.organizer.organize(bad, std::nullopt), ::asio::use_future);
+        REQUIRE(line.step_until([&] { return ready(refused); }));
+        CHECK(refused.get() == bad_signature);
+        CHECK_FALSE(chain.mempool_ref().contains(bad->hash()));
+    }
+    auto const good = shared(spend_outputs(fan, all, 1, coins * fee, flags, std::nullopt));
+    auto admitted = ::asio::co_spawn(line.context, line.organizer.organize(good, std::nullopt), ::asio::use_future);
+    REQUIRE(line.step_until([&] { return ready(admitted); }));
+    CHECK(admitted.get() == error::success);
+    CHECK(chain.mempool_ref().contains(good->hash()));
+    CHECK(line.stop_and_drain());
+}
+
+TEST_CASE("a transaction with more inputs than the verifiers take in one round is verified whole",
+          "[mempool][admission][line]") {
+    // One verifier and parts of at most the maximum: the checks go out in
+    // three rounds, the last one short.
+    admission_chain built("line_many_rounds", trunk_len, true, 1'000'000, one_chain_thread);
+    constexpr size_t coins = 2 * blockchain::admission_part_max_checks + 22;
+    REQUIRE(built.chain().thread_pool().size() == 1);
+    REQUIRE(blockchain::admission_part_size(coins, 1) == blockchain::admission_part_max_checks);
+    verify_many_inputs(built, coins);
+}
+
+// More requests than the line holds, none of them taken: the chain's thread
+// is held from before the first until after the stop. Those in the channel,
+// the one already handed to the owner and those still waiting for a place are
+// all answered, and by the stop itself, since the line never runs again.
+TEST_CASE("stopping answers every queued request service_stopped", "[mempool][admission][line][stop]") {
+    admission_chain built("line_stop_queued", trunk_len, true, 1'000'000, one_chain_thread);
+    auto& chain = built.chain();
+    constexpr size_t requests = blockchain::admission_request_capacity + 8;
+
+    ::asio::io_context caller;
+    std::vector<std::future<code>> answers;
+    std::future<std::expected<size_t, code>> tested;
+    held_chain_thread held(chain);
+    for (size_t at = 0; at < requests; ++at) {
+        auto const tx = orphan_transaction(uint32_t(at));
+        answers.push_back(::asio::co_spawn(caller,
+            at % 2 == 0 ? chain.submit_transaction(tx) : chain.transaction_validate(tx), ::asio::use_future));
+    }
+    tested = ::asio::co_spawn(caller, chain.test_accept(orphan_transaction(uint32_t(requests))), ::asio::use_future);
+    caller.poll();
+    for (auto& answer : answers) {
+        REQUIRE_FALSE(ready(answer));
+    }
+
+    REQUIRE(chain.stop());
+    // The stop has already woken every waiter; nothing else is needed.
+    caller.poll();
+    held.release();
+
+    size_t stopped = 0;
+    for (auto& answer : answers) {
+        REQUIRE(ready(answer));
+        stopped += answer.get() == error::service_stopped ? 1 : 0;
+    }
+    CHECK(stopped == requests);
+    REQUIRE(ready(tested));
+    auto const answer = tested.get();
+    REQUIRE_FALSE(answer.has_value());
+    CHECK(answer.error() == error::service_stopped);
+
+    // And a request made after the stop is refused at once.
+    auto late = ::asio::co_spawn(caller, chain.submit_transaction(orphan_transaction(0xffff)), ::asio::use_future);
+    caller.restart();
+    caller.poll();
+    REQUIRE(ready(late));
+    CHECK(late.get() == error::service_stopped);
+}
+
+TEST_CASE("stopping while a lot is with the verifiers answers it service_stopped and ends the line",
+          "[mempool][admission][line][stop]") {
+    admission_chain built("line_stop_in_flight", trunk_len);
+    auto& chain = built.chain();
+    auto const tx = shared(built.matured_spend(fee));
+
+    stepped_line line(chain);
+    ::asio::io_context caller;
+    auto answer = ::asio::co_spawn(caller, line.organizer.organize(tx, std::nullopt), ::asio::use_future);
+    caller.poll();
+
+    // The owner has sequenced it and is lending its scripts; no answer yet.
+    REQUIRE(line.step_until([&] { return sequenced(tx); }));
+    caller.poll();
+    REQUIRE_FALSE(ready(answer));
+
+    line.organizer.stop();
+    caller.poll();
+    REQUIRE(ready(answer));
+    CHECK(answer.get() == error::service_stopped);
+
+    // The verifier hands its part back, the owner lets go of the lot without
+    // admitting anything, and every task of the line ends.
+    CHECK(line.stop_and_drain());
+    CHECK_FALSE(chain.mempool_ref().contains(tx->hash()));
+}
+
+// A script check that throws does not take its verifier or its part with it:
+// the part goes back, the transaction it could not verify is answered
+// operation_failed, and the line goes on.
+TEST_CASE("a verifier that fails answers its transaction operation_failed and the line goes on",
+          "[mempool][admission][line][failure]") {
+    admission_chain built("line_verifier_fails", trunk_len + 1);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const first = shared(built.matured_spend(fee));
+    auto const& other_coinbase = built.trunk[1].transactions().front();
+    auto const second = shared(test::spend_p2pkh(other_coinbase, 0, other_coinbase.outputs()[0].value() - fee, flags));
+    stepped_line_of<failing_organizer> line(chain);
+    line.organizer.failures = 1;
+
+    ::asio::io_context caller;
+    std::vector<size_t> answered;
+    auto failed = ::asio::co_spawn(caller, organize_noting(line.organizer, first, answered, 1), ::asio::use_future);
+    queue_request(caller);
+    auto verified = ::asio::co_spawn(caller, organize_noting(line.organizer, second, answered, 2), ::asio::use_future);
+    queue_request(caller);
+
+    REQUIRE(step_with_callers(line, caller, [&] { return ready(failed) && ready(verified); }));
+    CHECK(line.organizer.failures == 0);
+    CHECK(failed.get() == error::operation_failed);
+    CHECK(verified.get() == error::success);
+    CHECK(answered == std::vector<size_t>{1, 2});
+    CHECK_FALSE(chain.mempool_ref().contains(first->hash()));
+
+    // The line is whole: the same transaction is verified and admitted now.
+    auto again = ::asio::co_spawn(caller, line.organizer.organize(first, std::nullopt), ::asio::use_future);
+    queue_request(caller);
+    REQUIRE(step_with_callers(line, caller, [&] { return ready(again); }));
+    CHECK(again.get() == error::success);
+    CHECK(line.stop_and_drain());
+}
+
+// A task of the line that ends with an exception closes admission: the
+// request with the verifiers and the one still queued are both answered, later
+// ones are refused at once, and every other task of the line ends.
+TEST_CASE("a task of the line that ends with an exception closes admission and wakes every caller",
+          "[mempool][admission][line][failure]") {
+    admission_chain built("line_task_throws", trunk_len + 1);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const lent = shared(built.matured_spend(fee));
+    auto const& other_coinbase = built.trunk[1].transactions().front();
+    auto const queued = shared(test::spend_p2pkh(other_coinbase, 0, other_coinbase.outputs()[0].value() - fee, flags));
+    stepped_line_of<failing_organizer> line(chain);
+
+    ::asio::io_context caller;
+    auto with_verifiers = ::asio::co_spawn(caller, line.organizer.organize(lent, std::nullopt), ::asio::use_future);
+    queue_request(caller);
+    forget_sequencing(lent);
+    REQUIRE(line.step_until([&] { return sequenced(lent); }));
+    // Queued once the owner is busy with the first one's lot.
+    auto waiting = ::asio::co_spawn(caller, line.organizer.organize(queued, std::nullopt), ::asio::use_future);
+    queue_request(caller);
+    REQUIRE_FALSE(ready(with_verifiers));
+    REQUIRE_FALSE(ready(waiting));
+
+    line.organizer.line_failed(std::make_exception_ptr(std::runtime_error("forced")));
+    caller.restart();
+    caller.poll();
+    REQUIRE(ready(with_verifiers));
+    REQUIRE(ready(waiting));
+    CHECK(with_verifiers.get() == error::service_stopped);
+    CHECK(waiting.get() == error::service_stopped);
+
+    auto late = ::asio::co_spawn(caller, line.organizer.organize(queued, std::nullopt), ::asio::use_future);
+    caller.restart();
+    caller.poll();
+    REQUIRE(ready(late));
+    CHECK(late.get() == error::service_stopped);
+
+    // Nothing of the line is left waiting, and nothing was admitted.
+    line.context.poll();
+    line.context.poll();
+    CHECK(line.context.stopped());
+    CHECK_FALSE(chain.mempool_ref().contains(lent->hash()));
+    CHECK_FALSE(chain.mempool_ref().contains(queued->hash()));
+}
+
+// A stop is the last time the line may use its organizer: where the executor
+// outlives the chain, as in the browser, a task that resumes later would find
+// it gone. A part already on its way to a verifier is not run.
+TEST_CASE("after a stop no task of the line runs a script check", "[mempool][admission][line][stop]") {
+    admission_chain built("line_stop_no_check", trunk_len);
+    auto& chain = built.chain();
+    auto const tx = shared(built.matured_spend(fee));
+    stepped_line_of<failing_organizer> line(chain);
+
+    ::asio::io_context caller;
+    auto answer = ::asio::co_spawn(caller, line.organizer.organize(tx, std::nullopt), ::asio::use_future);
+    queue_request(caller);
+    forget_sequencing(tx);
+    REQUIRE(line.step_until([&] { return sequenced(tx); }));
+    REQUIRE(line.organizer.checks_run == 0);
+
+    CHECK(line.stop_and_drain());
+    CHECK(line.organizer.checks_run == 0);
+    caller.restart();
+    caller.poll();
+    REQUIRE(ready(answer));
+    CHECK(answer.get() == error::service_stopped);
+    CHECK_FALSE(chain.mempool_ref().contains(tx->hash()));
+}
+
+// The owner took the request and worked on it: a caller that leaves while it
+// goes back for a new block does not undo that.
+TEST_CASE("a caller cancelled while its admission goes back for a new block does not stop it",
+          "[mempool][admission][line][cancel]") {
+    admission_chain built("line_cancel_going_back", trunk_len);
+    auto& chain = built.chain();
+    auto const tx = shared(built.matured_spend(fee));
+    stepped_line line(chain);
+
+    ::asio::io_context caller;
+    ::asio::cancellation_signal cancel;
+    auto answer = ::asio::co_spawn(caller, line.organizer.organize(tx, std::nullopt),
+        ::asio::bind_cancellation_slot(cancel.slot(), ::asio::use_future));
+    queue_request(caller);
+    forget_sequencing(tx);
+    REQUIRE(line.step_until([&] { return sequenced(tx); }));
+
+    auto const block = test::mine_block(built.trunk.back().hash(), trunk_len + 1,
+        built.trunk.back().header().timestamp() + block_spacing, 0, {}, 0);
+    std::vector<domain::chain::block> blocks{block};
+    REQUIRE(built.fixture.organizer().add_headers(headers_of(blocks)).headers_added == 1);
+    persist_headers(built.fixture, blocks, trunk_len + 1);
+    connect_bodies(built.fixture, blocks, trunk_len + 1);
+
+    // The owner finds the chain moved and sends the admission back.
+    forget_sequencing(tx);
+    cancel.emit(::asio::cancellation_type::terminal);
+    caller.restart();
+    caller.poll();
+    REQUIRE(ready(answer));
+    CHECK(answer.get() == ::asio::error::operation_aborted);
+
+    REQUIRE(line.step_until([&] { return chain.mempool_ref().contains(tx->hash()); }));
+    CHECK(line.stop_and_drain());
+}
+
+// A validation or a test answers for the chain as it is when it answers: a
+// block that arrives while its scripts run sends it back, like an admission.
+TEST_CASE("a dry run is judged again when a block arrives while its scripts run",
+          "[mempool][admission][line][snapshot]") {
+    bool const testing = GENERATE(false, true);
+    admission_chain built("line_dry_run_stale", trunk_len);
+    auto& chain = built.chain();
+    auto const tx = shared(built.matured_spend(fee));
+    // The block spends the same coinbase.
+    auto const rival = built.matured_spend(2 * fee);
+    REQUIRE(rival.hash() != tx->hash());
+    stepped_line line(chain);
+
+    ::asio::io_context caller;
+    auto answer = ::asio::co_spawn(caller, dry_run(line.organizer, tx, testing), ::asio::use_future);
+    queue_request(caller);
+    forget_sequencing(tx);
+    REQUIRE(line.step_until([&] { return sequenced(tx); }));
+    caller.restart();
+    caller.poll();
+    REQUIRE_FALSE(ready(answer));
+
+    auto const block = test::mine_block(built.trunk.back().hash(), trunk_len + 1,
+        built.trunk.back().header().timestamp() + block_spacing, 0, {rival}, 2 * fee);
+    std::vector<domain::chain::block> blocks{block};
+    REQUIRE(built.fixture.organizer().add_headers(headers_of(blocks)).headers_added == 1);
+    persist_headers(built.fixture, blocks, trunk_len + 1);
+    connect_bodies(built.fixture, blocks, trunk_len + 1);
+
+    // A test asks the chain's own thread on its way, so the line may have
+    // nothing ready while that thread works.
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ( ! step_with_callers(line, caller, [&] { return ready(answer); })
+            && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    REQUIRE(ready(answer));
+    CHECK(answer.get() == error::missing_previous_output);
+    CHECK(line.stop_and_drain());
+}
+
+TEST_CASE("a caller cancelled while its request is queued is told so and its request is dropped",
+          "[mempool][admission][line][cancel]") {
+    bool const validate_only = GENERATE(false, true);
+    admission_chain built("line_cancel_queued", trunk_len);
+    auto& chain = built.chain();
+    auto const tx = shared(built.matured_spend(fee));
+
+    // The line has not run yet: the request stays in its channel.
+    stepped_line line(chain);
+    ::asio::io_context caller;
+    ::asio::cancellation_signal cancel;
+    auto answer = ::asio::co_spawn(caller,
+        validate_only ? line.organizer.transaction_validate(tx) : line.organizer.organize(tx, std::nullopt),
+        ::asio::bind_cancellation_slot(cancel.slot(), ::asio::use_future));
+    caller.poll();
+    REQUIRE_FALSE(ready(answer));
+
+    cancel.emit(::asio::cancellation_type::terminal);
+    caller.poll();
+    REQUIRE(ready(answer));
+    auto const cancelled = answer.get();
+    CHECK(cancelled == ::asio::error::operation_aborted);
+    CHECK(cancelled != error::service_stopped);
+
+    // The owner finds the request and drops it: the transaction is never
+    // sequenced, let alone admitted.
+    line.context.poll();
+    CHECK_FALSE(sequenced(tx));
+    CHECK_FALSE(chain.mempool_ref().contains(tx->hash()));
+
+    // The line is intact: the same transaction, asked for again, is admitted.
+    auto again = ::asio::co_spawn(line.context, line.organizer.organize(tx, std::nullopt), ::asio::use_future);
+    REQUIRE(line.step_until([&] { return ready(again); }));
+    CHECK(again.get() == error::success);
+    CHECK(chain.mempool_ref().contains(tx->hash()));
+    CHECK(line.stop_and_drain());
 }
 
 // What announcing reads: every admission in the mempool's order, its doorbell

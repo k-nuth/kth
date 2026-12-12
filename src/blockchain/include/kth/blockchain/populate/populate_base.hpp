@@ -26,8 +26,6 @@ protected:
 
     populate_base(executor_type executor, size_t threads, block_chain const& chain);
 
-    void populate_duplicate(size_t maximum_height, domain::chain::transaction const& tx, bool require_confirmed) const;
-    void populate_pooled(domain::chain::transaction const& tx, uint32_t height) const;
     // median_time_past (tip's MTP) is used only for a prevout resolved from the
     // mempool. Block validation (require_confirmed) never consults the mempool.
     /// Populate one input's prevout from the UTXO set, or from the mempool when
@@ -46,7 +44,6 @@ protected:
     executor_type executor_;
     size_t threads_;
 
-    // The store is protected by caller not invoking populate concurrently.
     block_chain const& chain_;
 };
 
