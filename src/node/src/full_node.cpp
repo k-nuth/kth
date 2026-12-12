@@ -9,6 +9,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -23,6 +26,10 @@
 #endif
 #include <kth/node/detail/tx_announcements.hpp>
 #include <kth/node/handlers/chain_data.hpp>
+#if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
+#include <kth/node/mining/work.hpp>
+#include <kth/node/sv2/jd_settings.hpp>
+#endif
 #include <kth/node/sync/tip_announcement.hpp>
 #include <kth/node/user_agent.hpp>
 #include <kth/infrastructure/utility/pseudo_random.hpp>
@@ -110,6 +117,11 @@ full_node::full_node(configuration const& configuration)
     network_settings_.services = (network_settings_.services & ~filters) | (served ? filters : 0);
     compact_filter_file_ = configuration.database.directory / "compact_filter_headers";
 #endif
+#if defined(KTH_WITH_SV2)
+    // The Noise key files are kept with the chain they serve, so a node
+    // started from another directory keeps its identity.
+    sv2_settings_ = sv2::with_noise_files(sv2_settings_, configuration.database.directory);
+#endif
 #endif
 }
 
@@ -151,12 +163,67 @@ full_node::~full_node() {
     }
 #endif
 
+#if ! defined(__EMSCRIPTEN__)
+    // The parser refuses these too; a configuration built by hand gets here,
+    // and is refused before the chain starts.
+#if ! defined(KTH_WITH_I2P)
+    if ( ! network_settings_.i2psam.empty()) {
+        spdlog::error("[node] net.i2psam needs a build with the option i2p.");
+        co_return error::operation_failed;
+    }
+#else
+    if ( ! network_settings_.i2psam.empty() && ! network::sam_bridge_endpoint(network_settings_.i2psam)) {
+        spdlog::error("[node] net.i2psam must be a numeric IP and a nonzero port.");
+        co_return error::operation_failed;
+    }
+#endif
+#endif
+
 #if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)
     // The parser refuses this too; a configuration built by hand gets here.
     if (compact_filters_refused_) {
         spdlog::error("[node] node.compact_filters is not allowed on a pruning node "
             "(db.prune_keep_blocks); it needs every block.");
         co_return error::operation_failed;
+    }
+#endif
+
+#if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
+    // A Mining Protocol the node could not serve, such as one with no payout
+    // address for this network, is refused before the chain starts too.
+    if (auto const reason = mining::mining_startup_reason(sv2_settings_, network_type_);
+            ! reason.empty()) {
+        spdlog::error("[node] {}", reason);
+        co_return error::operation_failed;
+    }
+    std::string jd_error;
+    if ( ! sv2::validate_jd_settings(sv2_settings_, jd_error)) {
+        spdlog::error("[node] {}", jd_error);
+        co_return error::operation_failed;
+    }
+    if ( ! sv2::validate_jd_route(sv2_settings_, network_settings().proxy,
+            network_settings().i2psam, jd_error)) {
+        spdlog::error("[node] {}", jd_error);
+        co_return error::operation_failed;
+    }
+
+    // The Noise keys and certificate are read and checked before the chain
+    // starts: a node asked for Noise with keys or a certificate it cannot use
+    // refuses before it opens its database or reloads its mempool. What needs
+    // no file was already refused by the parser.
+    std::optional<sv2::noise_credentials> noise_identity;
+    if (sv2_settings_.enabled && sv2_settings_.noise) {
+        auto const now = sv2::noise_clock();
+        auto loaded = now
+            ? sv2::load_noise_credentials(sv2_settings_, *now)
+            : std::expected<sv2::noise_credentials, std::string>(
+                std::unexpected(std::string(sv2::to_string(now.error()))));
+        if ( ! loaded) {
+            spdlog::error("[node] Cannot start the Stratum V2 Template Provider over Noise: {}",
+                loaded.error());
+            co_return error::operation_failed;
+        }
+        noise_identity = std::move(*loaded);
     }
 #endif
 
@@ -332,9 +399,14 @@ full_node::~full_node() {
 
 #if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
     if (sv2_settings_.enabled) {
+        // The Job Declaration upstreams leave the node the way its peer
+        // connections do.
         template_provider_ = std::make_unique<sv2::template_provider>(
             sv2_settings_, network_.thread_pool().get_executor(), chain_,
-            work_changes_.subscribe());
+            work_changes_.subscribe(), std::move(noise_identity), sv2::template_provider_clock{},
+            ::asio::any_io_executor{}, network_type_,
+            sv2::upstream_route{network_settings().proxy, network_settings().proxy_randomize,
+                network_settings().i2psam});
     } else {
         spdlog::info("[node] Stratum V2 Template Provider disabled (sv2.enabled=false).");
     }

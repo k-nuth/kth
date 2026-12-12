@@ -5,7 +5,9 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <test_helpers.hpp>
 #include <array>
@@ -1005,6 +1007,45 @@ TEST_CASE("async_connect with authority", "[peer_session][helpers]") {
 
     result.value()->stop();
     acceptor.close();
+}
+
+TEST_CASE("async_connect neither resolves nor dials an I2P or onion name", "[peer_session][helpers][i2p][onion]") {
+    // Without a proxy nothing reaches either network, and a name that only
+    // looks like one of them is refused: none of these gets to a resolver,
+    // which would answer resolve_failed.
+    ::asio::io_context ctx;
+    auto const settings = make_test_settings();
+    auto const i2p = std::string(52, 'a') + ".b32.i2p";
+    std::string const onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
+    struct attempt {
+        std::string host;
+        uint16_t port;
+        code expected;
+    };
+    std::vector<attempt> const attempts{
+        {i2p, 0, error::operation_failed},
+        {onion, 8333, error::operation_failed},
+        {onion + ".", 8333, error::illegal_value},
+        {"bad.b32.i2p", 0, error::illegal_value},
+        {"bad.onion", 8333, error::illegal_value},
+        {"BAD.ONION..", 8333, error::illegal_value},
+        {std::string(52, 'A') + ".b32.i2p", 0, error::illegal_value},
+        {i2p + '\0' + ".example.com", 0, error::illegal_value},
+        {std::string{}, 8333, error::illegal_value}};
+    for (auto const& [host, port, expected] : attempts) {
+        CAPTURE(host);
+        bool done = false;
+        std::expected<peer_session::ptr, code> result = std::unexpected(error::unknown);
+        ::asio::co_spawn(ctx, [&]() -> ::asio::awaitable<void> {
+            result = co_await async_connect(ctx.get_executor(), host, port, settings, std::chrono::seconds{1});
+            done = true;
+        }, ::asio::detached);
+        ctx.restart();
+        ctx.run();
+        REQUIRE(done);
+        REQUIRE( ! result);
+        CHECK(result.error() == expected);
+    }
 }
 
 // =============================================================================
