@@ -48,6 +48,9 @@ struct KND_API configuration {
 
     bool settings;
     bool version;
+    /// The static public key `--sv2-sign-certificate` signs a Noise
+    /// certificate for, before it exits (a build with the option sv2).
+    std::string sv2_sign_certificate;
     domain::config::network net = domain::config::network::mainnet;
 
     /// Options and environment vars.
