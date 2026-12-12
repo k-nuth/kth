@@ -60,6 +60,7 @@ Target blockchain_settings_to_common(Source const& x, Target res = Target{}) {
 
     res.leibniz_activation_time = x.leibniz_activation_time;
     res.cantor_activation_time = x.cantor_activation_time;
+    res.peano_activation_time = x.peano_activation_time;
 
     res.asert_half_life = x.asert_half_life;
 #else

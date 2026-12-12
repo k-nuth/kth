@@ -313,6 +313,7 @@ set(kth_headers
   include/kth/node/rpc/mining.hpp
   include/kth/node/rpc/query.hpp
   include/kth/node/rpc/chain_progress.hpp
+  include/kth/node/rpc/tx_refusal.hpp
   include/kth/node/rpc/server.hpp
 
   # Optional gRPC server (compiled only when KTH_WITH_GRPC is set).

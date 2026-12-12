@@ -95,6 +95,11 @@ enum script_flags : script_flags_t {
     bch_bitwise_ops          = 1ULL << 29,   //2026-May leibniz (1778846400) - OP_INVERT, shifts
     bch_p2s                  = 1ULL << 30,   //2026-May leibniz (1778846400) - Pay-to-Script
     bch_2027_may             = 1ULL << 31,   //2027-May cantor (xxxxxxxxx)
+    // CHIP-2026-06 "Post-Quantum and Hybrid Signatures": a public key may be a
+    // compound one. A draft: Peano would carry it, no network has a date for
+    // Peano, and only a build with the optional feature hybrid_signatures
+    // sets or reads this flag.
+    bch_hybrid_signatures    = 1ULL << 32,
 
     // Policy/standardness flags (grow from bit 61 downward, not enforced in block validation)
     bch_vm_limits_standard         = 1ULL << 57, // strict (relay) VM limit costing — 3x hash iter cost (BCHN: SCRIPT_VM_LIMITS_STANDARD). Only meaningful when bch_vm_limits is active.

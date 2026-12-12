@@ -2831,3 +2831,15 @@ TEST_CASE("peer_session inbound block is rejected by request_blocks_batch withou
     REQUIRE( ! hung);
     REQUIRE(batch_errored.load(std::memory_order_relaxed));
 }
+
+#if defined(KTH_CURRENCY_BCH) && ! defined(KTH_BROWSER_NODE)
+TEST_CASE("peer_session maximum payload follows the network, not the identifier", "[peer_session]") {
+    kth::network::settings settings(kth::domain::config::network::scalenet);
+    REQUIRE(kth::network::maximum_payload(settings) == kth::max_payload_size_scalenet);
+
+    // A network of its own made from scalenet: another identifier and port.
+    settings.identifier = 0x01020304;
+    settings.inbound_port = 12345;
+    REQUIRE(kth::network::maximum_payload(settings) == kth::max_payload_size_scalenet);
+}
+#endif

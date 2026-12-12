@@ -110,6 +110,10 @@ enum class ScriptError {
     /* Bit Shift */
     INVALID_BIT_SHIFT,
 
+    /* Upgrade 13 signature schemes (registry + compound/hybrid keys) */
+    SIG_COMPOUND,
+    SIG_SCHEME,
+
     ERROR_COUNT,
 };
 

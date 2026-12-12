@@ -204,6 +204,56 @@ TEST_CASE("outbound proxy settings are empty and randomized by default", "[confi
     CHECK(defaults.configured.network.proxy_randomize);
 }
 
+#if defined(KTH_CURRENCY_BCH)
+TEST_CASE("no network has a date for Peano", "[configuration tests][parser][hybrid signatures]") {
+    using domain::config::network;
+    for (auto const net : {network::mainnet, network::testnet, network::regtest, network::testnet4,
+                           network::scalenet, network::chipnet, network::tempnet}) {
+        node::parser defaults(net);
+        CHECK(defaults.configured.chain.peano_activation_time == std::to_underlying(bch_peano_activation_time));
+    }
+}
+
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+TEST_CASE("the date of Peano is read from the command line and the configuration file", "[configuration tests][parser][hybrid signatures]") {
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--fork.peano_activation_time", "1900000000"};
+        std::ostringstream error;
+        REQUIRE(parser.parse(5, argv, error));
+        CHECK(parser.configured.chain.peano_activation_time == 1'900'000'000);
+    }
+    SECTION("in the configuration file") {
+        config_file file("hybrid_date", "fork.peano_activation_time=1900000000");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        REQUIRE(parser.parse_from_file(file.path(), error));
+        CHECK(parser.configured.chain.peano_activation_time == 1'900'000'000);
+    }
+}
+#else
+// A build without the feature cannot validate a chain with hybrid signatures,
+// so it does not start as if it could.
+TEST_CASE("a date for Peano is refused in a build that cannot validate hybrid signatures", "[configuration tests][parser][hybrid signatures]") {
+    auto const refusal = "fork.peano_activation_time needs a build with the option hybrid_signatures";
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--fork.peano_activation_time", "1900000000"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find(refusal) != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("hybrid_refused", "fork.peano_activation_time=1900000000");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find(refusal) != std::string::npos);
+    }
+}
+#endif
+#endif // KTH_CURRENCY_BCH
+
 #if ! defined(KTH_WITH_BLOOM_FILTERS)
 // A build without the feature serves no bloom filters, so it does not start as
 // if it did.

@@ -1004,7 +1004,11 @@ TEST_CASE("script checksig single uses one hash", "[script]") {
     static auto const index = 1u;
     static constexpr script_flags_t active_flags = script_flags::no_rules;
     REQUIRE(parse_signature(signature, distinguished, true));
-    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags).first);
+#if defined(KTH_CURRENCY_BCH)
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, max_uint64).first);
+#else
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, script_version::unversioned, max_uint64).first);
+#endif
 }
 
 TEST_CASE("script checksig normal success", "[script]") {
@@ -1029,7 +1033,11 @@ TEST_CASE("script checksig normal success", "[script]") {
     static auto const index = 0u;
     static constexpr script_flags_t active_flags = script_flags::no_rules;
     REQUIRE(parse_signature(signature, distinguished, true));
-    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags).first);
+#if defined(KTH_CURRENCY_BCH)
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, max_uint64).first);
+#else
+    REQUIRE(script::check_signature(signature, sighash_algorithm::single, pubkey, script_code, parent_tx, index, active_flags, script_version::unversioned, max_uint64).first);
+#endif
 }
 
 TEST_CASE("script create endorsement - single input single output", "[script]") {
@@ -1098,7 +1106,11 @@ TEST_CASE("script generate signature hash - all", "[script]") {
     auto const index = 0u;
     auto const sighash_type = sighash_algorithm::all;
     static constexpr script_flags_t active_flags = script_flags::no_rules;
-    auto const sighash = script::generate_signature_hash(new_tx, index, prevout_script, sighash_type, active_flags);
+#if defined(KTH_CURRENCY_BCH)
+    auto const sighash = script::generate_signature_hash(new_tx, index, prevout_script, sighash_type, active_flags, max_uint64);
+#else
+    auto const sighash = script::generate_signature_hash(new_tx, index, prevout_script, sighash_type, active_flags, script_version::unversioned, max_uint64);
+#endif
     auto const result2 = encode_base16(sighash.first);
     REQUIRE( ! result2.empty());
     auto const expected = "f89572635651b2e4f89778350616989183c98d1a721c911324bf9f17a0cf5bf0";
@@ -1568,3 +1580,335 @@ TEST_CASE("script verification gives the same verdicts with the hashes of the tr
         REQUIRE((alone == error::success) == (index != 2));
     }
 }
+
+#if defined(KTH_CURRENCY_BCH)
+
+// Whole-input verification: what the unlocking, locking and redeem scripts of
+// one input count together toward its limits.
+// The first cases follow BCHN's `test_verifyscript` (vmlimits_tests.cpp), with
+// real signatures where BCHN uses a signature checker that accepts anything.
+
+namespace {
+
+ec_secret const input_cost_secret = "ce8f4b713ffdd2658900845251890f30371856be201cd1f5b3d970f793634333"_hash;
+constexpr uint64_t input_cost_value = 300000;
+// The rules of a current block: the latest upgrade, on top of pay to script hash.
+constexpr script_flags_t input_cost_flags = to_flags(upgrade::bch_leibniz) | script_flags_t(script_flags::bip16_rule);
+
+void append_push(data_chunk& out, data_chunk const& data) {
+    if (data.size() <= 75) {
+        out.push_back(uint8_t(data.size()));
+    } else if (data.size() <= 0xff) {
+        out.push_back(0x4c);    // OP_PUSHDATA1
+        out.push_back(uint8_t(data.size()));
+    } else {
+        out.push_back(0x4d);    // OP_PUSHDATA2
+        out.push_back(uint8_t(data.size() & 0xff));
+        out.push_back(uint8_t(data.size() >> 8));
+    }
+    out.insert(out.end(), data.begin(), data.end());
+}
+
+data_chunk pushes(std::initializer_list<data_chunk> items) {
+    data_chunk out;
+    for (auto const& item : items) {
+        append_push(out, item);
+    }
+    return out;
+}
+
+data_chunk concat(data_chunk left, data_chunk const& right) {
+    left.insert(left.end(), right.begin(), right.end());
+    return left;
+}
+
+// A transaction whose input 0 carries `unlocking` and spends an output locked
+// with `locking`.
+chain::transaction spend_of(data_chunk const& unlocking, data_chunk const& locking) {
+    script const prevout_script(locking, false);
+    hash_digest previous{};
+    previous[0] = 0x01;
+    chain::input::list ins;
+    ins.emplace_back(chain::output_point{previous, 0}, script(unlocking, false), 0xffffffffu);
+    chain::output::list outs;
+    outs.emplace_back(uint64_t(1000), prevout_script, std::nullopt);
+    chain::transaction tx(2, 0, std::move(ins), std::move(outs));
+    tx.inputs()[0].previous_output().validation.cache = chain::output(input_cost_value, prevout_script, std::nullopt);
+    return tx;
+}
+
+std::pair<code, metrics> verify_scripts(data_chunk const& unlocking, data_chunk const& locking, script_flags_t flags) {
+    auto const tx = spend_of(unlocking, locking);
+    return chain::verify_with_metrics(tx, 0, flags, tx.inputs()[0].script(),
+        tx.inputs()[0].previous_output().validation.cache.script(), input_cost_value, nullptr);
+}
+
+data_chunk input_cost_public_key() {
+    ec_compressed point{};
+    REQUIRE(secret_to_public(point, input_cost_secret));
+    return data_chunk(point.begin(), point.end());
+}
+
+// The locking script of a pay to script hash output, of 20 or of 32 bytes.
+data_chunk p2sh_locking(data_chunk const& redeem, bool hash_32) {
+    data_chunk out;
+    if (hash_32) {
+        auto const hash = bitcoin_hash(redeem);
+        out = {0xaa, 0x20};     // OP_HASH256, push of 32 bytes
+        out.insert(out.end(), hash.begin(), hash.end());
+    } else {
+        auto const hash = bitcoin_short_hash(redeem);
+        out = {0xa9, 0x14};     // OP_HASH160, push of 20 bytes
+        out.insert(out.end(), hash.begin(), hash.end());
+    }
+    out.push_back(0x87);        // OP_EQUAL
+    return out;
+}
+
+// A redeem script of a known cost: OP_DUP OP_DROP 1049 times, then
+// OP_0 <zeros> OP_NUM2BIN OP_DROP, which builds and drops a value of `zeros`
+// bytes, then OP_DROP OP_1, which drops the padding below and leaves true.
+// Each byte of the built value is one unit of operation cost.
+data_chunk costly_redeem_script(uint16_t zeros) {
+    data_chunk out;
+    for (size_t i = 0; i < 1049; ++i) {
+        out.push_back(0x76);    // OP_DUP
+        out.push_back(0x75);    // OP_DROP
+    }
+    out.push_back(0x00);        // OP_0
+    out.push_back(0x02);        // push of 2 bytes
+    out.push_back(uint8_t(zeros & 0xff));
+    out.push_back(uint8_t(zeros >> 8));
+    out.push_back(0x80);        // OP_NUM2BIN
+    out.push_back(0x75);        // OP_DROP
+    out.push_back(0x75);        // OP_DROP
+    out.push_back(0x51);        // OP_1
+    return out;
+}
+
+// Spend a pay to script hash output with `costly_redeem_script(zeros)` under
+// 6,000 bytes of padding. The unlocking script is 8,112 bytes, so the
+// operation cost limit of the input is (41 + 8,112) * 800 = 6,522,400.
+std::pair<code, metrics> spend_costly(uint16_t zeros, bool hash_32) {
+    auto const redeem = costly_redeem_script(zeros);
+    return verify_scripts(pushes({data_chunk(6000, 0x5a), redeem}), p2sh_locking(redeem, hash_32),
+        input_cost_flags);
+}
+
+// A redeem script that hashes a value of `zeros` bytes twice:
+// OP_0 <zeros> OP_NUM2BIN OP_DUP OP_SHA256 OP_DROP OP_SHA256.
+data_chunk hashing_redeem_script(uint16_t zeros) {
+    return {0x00, 0x02, uint8_t(zeros & 0xff), uint8_t(zeros >> 8), 0x80, 0x76, 0xa8, 0x75, 0xa8};
+}
+
+// Spend a pay to script hash output with `hashing_redeem_script(zeros)` alone.
+// The unlocking script is 10 bytes, so the hash iteration limit of the input
+// is (41 + 10) * 7 / 2 = 178.
+std::pair<code, metrics> spend_hashing(uint16_t zeros, bool hash_32) {
+    auto const redeem = hashing_redeem_script(zeros);
+    return verify_scripts(pushes({redeem}), p2sh_locking(redeem, hash_32), input_cost_flags);
+}
+
+} // namespace
+
+TEST_CASE("script verification counts a lone push", "[script][vm_limits]") {
+    auto const [ec, counted] = verify_scripts({0x51}, {}, input_cost_flags);
+    REQUIRE(ec == error::success);
+    CHECK(counted.sig_checks() == 0);
+    CHECK(counted.hash_digest_iterations() == 0);
+    CHECK(counted.composite_op_cost(false) == 101);
+}
+
+TEST_CASE("script verification counts a signature pushed by the unlocking script and checked by the locking script", "[script][vm_limits]") {
+    static constexpr script_flags_t flags = input_cost_flags;
+    auto const public_key = input_cost_public_key();
+    auto const locking = concat(pushes({public_key}), {0xac});     // <public key> OP_CHECKSIG
+
+    auto const unsigned_tx = spend_of({}, locking);
+    auto const endorsement = script::create_endorsement(input_cost_secret, script(locking, false), unsigned_tx, 0,
+        uint8_t(sighash_algorithm::all | sighash_algorithm::forkid), flags, input_cost_value);
+    REQUIRE(endorsement.has_value());
+
+    auto const [ec, counted] = verify_scripts(pushes({*endorsement}), locking, flags);
+    REQUIRE(ec == error::success);
+    CHECK(counted.sig_checks() == 1);
+    // The signed message is 192 bytes, hashed twice: 1 + (192 + 8) / 64, plus one.
+    CHECK(counted.hash_digest_iterations() == 5);
+    CHECK(counted.composite_op_cost(false) ==
+        100 + endorsement->size() + 100 + public_key.size() + 100 + 1 + 5 * 64 + 26'000);
+}
+
+TEST_CASE("script verification counts the locking step of a segwit recovery spend", "[script][vm_limits]") {
+    // The redeem script is a witness program, which is not run: the count is
+    // the push of the unlocking script and the locking script's own work.
+    auto const redeem = concat({0x00, 0x14}, data_chunk(20, 0x00));
+    REQUIRE(redeem.size() == 22);
+
+    auto const [ec, counted] = verify_scripts(pushes({redeem}), p2sh_locking(redeem, false),
+        input_cost_flags);
+    REQUIRE(ec == error::success);
+    CHECK(counted.sig_checks() == 0);
+    CHECK(counted.hash_digest_iterations() == 2);
+    CHECK(counted.composite_op_cost(false) == 100 + 22 + 300 + 20 + 64 * 2 + 20 + 1);
+}
+
+TEST_CASE("script verification counts signature checks made by the unlocking script", "[script][vm_limits]") {
+    // Possible only where the unlocking script is not limited to pushes, as in
+    // old blocks.
+    static constexpr script_flags_t flags = input_cost_flags & ~script_flags_t(script_flags::bch_sigpushonly);
+    auto const public_key = input_cost_public_key();
+    data_chunk const message{0x73, 0x69, 0x67, 0x63, 0x68, 0x65, 0x63, 0x6b, 0x73};
+    auto const digest = sha256_hash(message);
+
+    ec_signature schnorr{};
+    REQUIRE(sign_schnorr(schnorr, input_cost_secret, digest));
+    ec_signature compact{};
+    REQUIRE(sign_ecdsa(compact, input_cost_secret, digest));
+    der_signature ecdsa;
+    REQUIRE(encode_signature(ecdsa, compact));
+
+    // <signature> <message> <public key> OP_CHECKDATASIG
+    auto const unlocking = concat(pushes({data_chunk(schnorr.begin(), schnorr.end()), message, public_key}), {0xba});
+    // <signature> <message> <public key> OP_CHECKDATASIGVERIFY
+    auto const locking = concat(pushes({ecdsa, message, public_key}), {0xbb});
+
+    auto const [ec, counted] = verify_scripts(unlocking, locking, flags);
+    REQUIRE(ec == error::success);
+    CHECK(counted.sig_checks() == 2);
+    CHECK(counted.hash_digest_iterations() == 2);
+    CHECK(counted.composite_op_cost(false) ==
+          400 + schnorr.size() + message.size() + public_key.size() + 1
+        + 400 + ecdsa.size() + message.size() + public_key.size() + 1
+        + 2 * 26'000 + 64 * 2);
+}
+
+TEST_CASE("script verification counts the three scripts of a pay to script hash input together", "[script][vm_limits]") {
+    REQUIRE(costly_redeem_script(7086).size() == 2106);
+
+    // The locking script hashes the 2,106 bytes of the redeem script twice,
+    // 35 iterations, and compares the result with the hash it carries:
+    // 300 for its three operations, the two hashes it pushes, 1 for the
+    // result, and 64 for each iteration.
+    for (bool const hash_32 : {true, false}) {
+        CAPTURE(hash_32);
+        auto const hash_size = hash_32 ? 32 : 20;
+        auto const locking_step = 300 + 2 * hash_size + 1 + 64 * 35;
+
+        auto const low = spend_costly(1000, hash_32);
+        auto const high = spend_costly(1001, hash_32);
+        REQUIRE(low.first == error::success);
+        REQUIRE(high.first == error::success);
+        CHECK(high.second.composite_op_cost(false) == low.second.composite_op_cost(false) + 1);
+        CHECK(low.second.hash_digest_iterations() == 35);
+
+        // The unlocking script: two pushes. The redeem script: 2,098 stack
+        // operations, of which each OP_DUP copies 6,000 bytes, and then the
+        // value built and dropped.
+        auto const unlocking_cost = 100 + 6000 + 100 + 2106;
+        auto const redeem_cost = 1049 * (100 + 6000 + 100) + 100 + 100 + 2 + 100 + 1000 + 100 + 100 + 100 + 1;
+        CHECK(low.second.composite_op_cost(false) == unlocking_cost + locking_step + redeem_cost);
+    }
+}
+
+TEST_CASE("the operation cost limit of a pay to script hash input covers its three scripts", "[script][vm_limits]") {
+    // Pay to script hash of 32 bytes: 7,086 bytes built is exactly the limit.
+    auto const at_limit = spend_costly(7086, true);
+    REQUIRE(at_limit.first == error::success);
+    CHECK(at_limit.second.composite_op_cost(false) == (41 + 8112) * 800);
+    CHECK(spend_costly(7087, true).first == error::op_cost_limit);
+    CHECK(spend_costly(8388, true).first == error::op_cost_limit);
+    CHECK(spend_costly(9692, true).first == error::op_cost_limit);
+
+    // Pay to script hash of 20 bytes: the locking script costs 24 less.
+    auto const at_limit_20 = spend_costly(7110, false);
+    REQUIRE(at_limit_20.first == error::success);
+    CHECK(at_limit_20.second.composite_op_cost(false) == (41 + 8112) * 800);
+    CHECK(spend_costly(7111, false).first == error::op_cost_limit);
+    CHECK(spend_costly(9692, false).first == error::op_cost_limit);
+}
+
+TEST_CASE("the hash iteration limit of a pay to script hash input covers its three scripts", "[script][vm_limits]") {
+    // The locking script hashes the 9 bytes of the redeem script twice: 2
+    // iterations. The redeem script hashes its value twice, 1 + (size + 8) / 64
+    // iterations each time: 88 each up to 5,623 bytes, 89 from 5,624.
+    for (bool const hash_32 : {true, false}) {
+        CAPTURE(hash_32);
+        auto const at_limit = spend_hashing(5623, hash_32);
+        REQUIRE(at_limit.first == error::success);
+        CHECK(at_limit.second.hash_digest_iterations() == 178);
+        CHECK(spend_hashing(5624, hash_32).first == error::too_many_hash_iters);
+        CHECK(spend_hashing(5688, hash_32).first == error::too_many_hash_iters);
+    }
+}
+
+namespace {
+
+// OP_DUP OP_DROP `rounds` times, then OP_0 <zeros> OP_NUM2BIN OP_DROP, then
+// OP_DROP OP_1.
+data_chunk cost_family_script(size_t rounds, uint16_t zeros) {
+    data_chunk out;
+    for (size_t i = 0; i < rounds; ++i) {
+        out.push_back(0x76);    // OP_DUP
+        out.push_back(0x75);    // OP_DROP
+    }
+    return concat(std::move(out), {0x00, 0x02, uint8_t(zeros & 0xff), uint8_t(zeros >> 8), 0x80, 0x75, 0x75, 0x51});
+}
+
+// OP_DUP OP_HASH256 OP_DROP `rounds` times, then
+// OP_0 <zeros> OP_NUM2BIN OP_HASH256 OP_DROP, then OP_DROP OP_1.
+data_chunk hash_family_script(size_t rounds, uint16_t zeros) {
+    data_chunk out;
+    for (size_t i = 0; i < rounds; ++i) {
+        out.push_back(0x76);    // OP_DUP
+        out.push_back(0xaa);    // OP_HASH256
+        out.push_back(0x75);    // OP_DROP
+    }
+    return concat(std::move(out), {0x00, 0x02, uint8_t(zeros & 0xff), uint8_t(zeros >> 8), 0x80, 0xaa, 0x75, 0x75, 0x51});
+}
+
+enum class spend_kind { bare, p2sh_20, p2sh_32 };
+
+// Spend `body` over `padding` bytes: as the locking script itself, or as the
+// redeem script of a pay to script hash output.
+code spend_over_padding(spend_kind kind, data_chunk const& body, size_t padding) {
+    data_chunk const blob(padding, 0x5a);
+    if (kind == spend_kind::bare) {
+        return verify_scripts(pushes({blob}), body, input_cost_flags).first;
+    }
+    return verify_scripts(pushes({blob, body}), p2sh_locking(body, kind == spend_kind::p2sh_32), input_cost_flags).first;
+}
+
+} // namespace
+
+TEST_CASE("the limits of an input sit where BCHN has them", "[script][vm_limits]") {
+    // For each script, the largest value BCHN 29.2.0 takes in a block, found
+    // by proposing blocks to it on regtest. One byte more is over the limit.
+    struct edge {
+        char const* name;
+        spend_kind kind;
+        bool hashing;
+        size_t rounds;
+        size_t padding;
+        uint16_t largest;
+        error::error_code_t refusal;
+    };
+    static constexpr edge edges[] = {
+        {"operation cost, pay to script hash 32", spend_kind::p2sh_32, false, 1049, 6000, 7086, error::op_cost_limit},
+        {"operation cost, pay to script hash 20", spend_kind::p2sh_20, false, 1050, 6000, 2508, error::op_cost_limit},
+        {"operation cost, bare script",           spend_kind::bare,    false,  778, 6000, 4897, error::op_cost_limit},
+        {"hash iterations, pay to script hash 32", spend_kind::p2sh_32, true,  240, 9000, 7799, error::too_many_hash_iters},
+        {"hash iterations, pay to script hash 20", spend_kind::p2sh_20, true,  240, 9000, 7799, error::too_many_hash_iters},
+        {"hash iterations, bare script",           spend_kind::bare,    true,  222, 9000, 8247, error::too_many_hash_iters},
+    };
+
+    for (auto const& item : edges) {
+        CAPTURE(item.name);
+        auto const script_of = [&item](uint16_t zeros) {
+            return item.hashing ? hash_family_script(item.rounds, zeros) : cost_family_script(item.rounds, zeros);
+        };
+        CHECK(spend_over_padding(item.kind, script_of(item.largest), item.padding) == error::success);
+        CHECK(spend_over_padding(item.kind, script_of(uint16_t(item.largest + 1)), item.padding) == item.refusal);
+    }
+}
+
+#endif // KTH_CURRENCY_BCH

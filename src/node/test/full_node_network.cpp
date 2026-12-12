@@ -62,3 +62,43 @@ TEST_CASE("full node retains explicit tempnet context when wire identity is shar
 }
 
 #endif
+
+#if defined(KTH_CURRENCY_BCH) && ! defined(KTH_DB_READONLY)
+// A network made from chipnet with a wire identifier of its own, as the
+// temporary networks that try a proposal are.
+TEST_CASE("a database is initialized for the configured network when the identifier is not the network's", "[node][network_context]") {
+    node::parser parser(domain::config::network::mainnet);
+    std::ostringstream errors;
+    char const* argv[]{"kth", "--network", "chipnet", "--net.identifier", "2933569506"};
+    REQUIRE(parser.parse(5, argv, errors));
+    auto config = parser.configured;
+    REQUIRE(config.net == domain::config::network::chipnet);
+    REQUIRE(config.network.identifier == 0xaedab7e2);
+
+    struct owned_directory {
+        path directory = std::filesystem::temp_directory_path() /
+            ("kth_full_node_network_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        bool owned = std::filesystem::create_directory(directory);
+        ~owned_directory() { if (owned) { std::error_code ec; std::filesystem::remove_all(directory, ec); } }
+    } storage;
+    REQUIRE(storage.owned);
+    // The executor creates the database directory itself, and its log files
+    // must not be what creates it.
+    config.database.directory = storage.directory / "chain";
+    config.network.debug_file = storage.directory / "debug.log";
+    config.network.error_file = storage.directory / "error.log";
+    config.network.outbound_connections = 0;
+    config.network.inbound_connections = 0;
+    {
+        node::executor initialiser(config, false);
+        REQUIRE(initialiser.do_initchain("network context"));
+    }
+
+    node::full_node instance(config);
+    REQUIRE(instance.chain().start(get_disk_magic(config.net)));
+    auto const genesis = instance.chain().get_block_hash(0);
+    REQUIRE(genesis);
+    CHECK(*genesis == domain::chain::block::genesis_chipnet().hash());
+    CHECK(*genesis != domain::chain::block::genesis_mainnet().hash());
+}
+#endif

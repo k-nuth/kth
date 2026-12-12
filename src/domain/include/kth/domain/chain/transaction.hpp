@@ -23,6 +23,7 @@
 #include <kth/domain/chain/utxo.hpp>
 #include <kth/domain/constants.hpp>
 #include <kth/domain/define.hpp>
+#include <kth/domain/machine/metrics.hpp>
 #include <kth/domain/machine/opcode.hpp>
 #include <kth/domain/machine/script_flags.hpp>
 
@@ -325,6 +326,14 @@ KD_API std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint
 /// \pre `shared`, when not null, was created for `tx`.
 KD_API std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t input_index, script_flags_t flags, script const& input_script, script const& prevout_script, uint64_t value, sighash_cache* shared);
 KD_API std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t input, script_flags_t flags, sighash_cache* shared);
+
+/// Script result and what the three scripts of the input counted together
+/// toward its limits: signature checks, hash iterations and operation cost.
+/// The count is meaningful on success.
+/// \pre `input_script` is the script of `tx.inputs()[input_index]`: the limits
+/// of the input come from the size of the script the transaction carries.
+/// \pre `shared`, when not null, was created for `tx`.
+KD_API std::pair<code, machine::metrics> verify_with_metrics(transaction const& tx, uint32_t input_index, script_flags_t flags, script const& input_script, script const& prevout_script, uint64_t value, sighash_cache* shared);
 
 code verify(transaction const& tx, uint32_t input_index, script_flags_t flags, script const& input_script, script const& prevout_script, uint64_t /*value*/);
 code verify(transaction const& tx, uint32_t input, script_flags_t flags);

@@ -49,6 +49,7 @@
 #include <kth/capi/domain/message/prefilled_transaction.h>
 #include <kth/capi/domain/message/prefilled_transaction_list.h>
 #include <kth/capi/domain/chain/script.h>
+#include <kth/capi/domain/chain/sighash_cache.h>
 #include <kth/capi/chain/script_flags.h>
 #include <kth/capi/chain/script_pattern.h>
 #include <kth/capi/chain/script_version.h>
@@ -97,6 +98,9 @@
 #include <kth/capi/hash.h>
 #include <kth/capi/hash_list.h>
 #include <kth/capi/secure_memory.h>
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+#include <kth/capi/slhdsa.h>
+#endif
 #include <kth/capi/string_list.h>
 #include <kth/capi/u32_list.h>
 #include <kth/capi/u64_list.h>

@@ -51,7 +51,7 @@ def main():
         if passed and args.mode == "options":
             text = log.read_text()
             names = ("leibniz_activation_time", "cantor_activation_time",
-                     "asert_half_life")
+                     "peano_activation_time", "asert_half_life")
             counts = {name: len(re.findall(r'app\s*\.\s*add_option\s*\(\s*"--fork\.'
                                           + name + r'"', text)) for name in names}
             expected = 1 if currency == "BCH" else 0

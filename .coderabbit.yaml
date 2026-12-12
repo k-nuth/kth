@@ -40,7 +40,9 @@ reviews:
     - "!.gitignore"
     - "!.github/**"
     - "!**/tools/**"
-    - "!**/*.ipp"
+    # Test vectors kept as .ipp data. The .ipp files outside the tests are
+    # template and inline implementations, and are reviewed.
+    - "!**/test/**/*.ipp"
     - "!**/*.S.in"
     - "!tui_screenshot.png"
     - "!doc/**"

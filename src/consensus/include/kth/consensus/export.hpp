@@ -117,6 +117,10 @@ typedef enum verify_result_type {
     , verify_result_must_use_forkid
 
     , verify_result_sigchecks_limit_exceeded
+
+    // Signature schemes and compound keys (CHIP-2026-06)
+    , verify_result_sig_compound
+    , verify_result_sig_scheme
 #endif
 
 #if ! defined(KTH_CURRENCY_BCH)
@@ -315,6 +319,12 @@ typedef enum verify_flags_type {
      * SCRIPT_ENABLE_MAY2026 (BCH).
      */
     , verify_flags_enable_may2026 = (1U << 30)
+
+    /**
+     * SCRIPT_ENABLE_SIG_SCHEMES (BCH): the registry of signature schemes and
+     * the compound keys of CHIP-2026-06.
+     */
+    , verify_flags_enable_sig_schemes = (1U << 31)
 
 #else
     // BTC only flags
