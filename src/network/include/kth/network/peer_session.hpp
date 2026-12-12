@@ -68,6 +68,10 @@ struct raw_message {
 };
 
 /// Modern coroutine-based peer session, replaces proxy/channel
+/// The largest payload a session of `settings` reads: the limit of the network
+/// the settings are of.
+[[nodiscard]] KN_API size_t maximum_payload(settings const& settings);
+
 class KN_API peer_session : public std::enable_shared_from_this<peer_session> {
 public:
     using ptr = std::shared_ptr<peer_session>;

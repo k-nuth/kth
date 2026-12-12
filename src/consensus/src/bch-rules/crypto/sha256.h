@@ -37,6 +37,13 @@ public:
 std::string SHA256AutoDetect();
 
 /**
+ * Perform a single 64-byte SHA-256 block compression in place using the
+ * autodetected hardware/portable Transform. `state` holds 8 words in host byte
+ * order; `block` holds 64 raw message bytes.
+ */
+void SHA256Transform(uint32_t state[8], const uint8_t block[64]);
+
+/**
  * Compute multiple double-SHA256's of 64-byte blobs.
  * output:  pointer to a blocks*32 byte output buffer
  * input:   pointer to a blocks*64 byte input buffer

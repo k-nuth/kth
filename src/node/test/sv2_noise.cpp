@@ -323,6 +323,12 @@ TEST_CASE("sv2 noise keys and certificates reject invalid inputs", "[sv2 noise]"
     auto const backwards = noise_certificate::sign(secret(4), server, valid_until, valid_from);
     REQUIRE_FALSE(backwards);
     CHECK(backwards.error() == noise_error::invalid_validity);
+    // No certificate is made for a static key that is no point on the curve.
+    CHECK_FALSE(noise_public_key_valid(invalid));
+    CHECK(noise_public_key_valid(server));
+    auto const off_curve_static = noise_certificate::sign(secret(4), invalid, valid_from, valid_until);
+    REQUIRE_FALSE(off_curve_static);
+    CHECK(off_curve_static.error() == noise_error::invalid_public_key);
     cert.signature[0] ^= 1;
     CHECK_FALSE(cert.verify(authority, server, now));
     cert = certificate();

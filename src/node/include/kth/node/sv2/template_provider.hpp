@@ -197,6 +197,11 @@ struct template_provider {
     // first channel.
     std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(30);
 
+    // The longest an offline certificate's watch waits before it reads the
+    // time again. A wait runs on a steady clock, and the certificate's moments
+    // are on the system clock, which can jump, as when it is set at boot.
+    static constexpr std::chrono::seconds certificate_recheck{60};
+
 private:
     ::asio::awaitable<void> run_owned();
     // `closed` is the connection's: it closes it when its inputs end, which

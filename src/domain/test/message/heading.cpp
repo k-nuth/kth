@@ -257,3 +257,13 @@ TEST_CASE("heading maximum size always matches satoshi fixed size", "[heading]")
 }
 
 // End Test Suite
+
+#if defined(KTH_CURRENCY_BCH)
+TEST_CASE("heading maximum payload size is the one of the network", "[heading]") {
+    using domain::config::network;
+    REQUIRE(heading::maximum_payload_size(0, network::scalenet) == max_payload_size_scalenet);
+    REQUIRE(heading::maximum_payload_size(0, network::mainnet) == max_payload_size);
+    REQUIRE(heading::maximum_payload_size(0, network::chipnet) == max_payload_size);
+    REQUIRE(max_payload_size_scalenet != max_payload_size);
+}
+#endif

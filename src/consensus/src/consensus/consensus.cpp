@@ -188,6 +188,11 @@ verify_result_type script_error_to_verify_result(ScriptError code) {
         case ScriptError::SIGCHECKS_LIMIT_EXCEEDED:
             return verify_result_sigchecks_limit_exceeded;
 
+        case ScriptError::SIG_COMPOUND:
+            return verify_result_sig_compound;
+        case ScriptError::SIG_SCHEME:
+            return verify_result_sig_scheme;
+
         // Other
         case ScriptError::OP_RETURN:
             return verify_result_op_return;

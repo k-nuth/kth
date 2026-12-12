@@ -189,6 +189,15 @@ if (${CURRENCY} STREQUAL "BCH")
     src/bch-rules/script/script_num_encoding.cpp
     src/bch-rules/script/sigencoding.h
     src/bch-rules/script/sigencoding.cpp
+    src/bch-rules/script/sigschemes.h
+    src/bch-rules/script/sigschemes.cpp
+
+    src/bch-rules/slhdsa.h
+    src/bch-rules/slhdsa.cpp
+    src/bch-rules/slhdsa/sha2_256.c
+    src/bch-rules/slhdsa/sha2_512.c
+    src/bch-rules/slhdsa/slh_dsa.c
+    src/bch-rules/slhdsa/slh_sha2.c
 
     src/bch-rules/support/cleanse.h
     src/bch-rules/support/cleanse.cpp

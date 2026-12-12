@@ -644,9 +644,9 @@ static void ProcRand(uint8_t *out, int num, RNGLevel level) {
 void GetRandBytes(uint8_t *buf, int num) noexcept {
     ProcRand(buf, num, RNGLevel::FAST);
 }
-// void GetStrongRandBytes(uint8_t *buf, int num) noexcept {
-//     ProcRand(buf, num, RNGLevel::SLOW);
-// }
+void GetStrongRandBytes(uint8_t *buf, int num) noexcept {
+    ProcRand(buf, num, RNGLevel::SLOW);
+}
 // void RandAddSeedSleep() {
 //     ProcRand(nullptr, 0, RNGLevel::SLEEP);
 // }

@@ -49,17 +49,19 @@ std::expected<noise_keypair, std::string> secret_keypair(detail::posix_noise_fil
     for (auto const& stale : operations.stale_temporaries(path)) {
         (void)operations.unlink(stale);
     }
-    std::expected<hash_digest, std::string> secret = std::unexpected(std::string{});
-    if (create) {
-        secret = detail::load_noise_secret(operations, path,
-            [] { return noise_keypair::generate().secret(); });
-    } else {
+    // Initialized from the reader's own result, never assigned: an
+    // assignment would leave the secret in a temporary that is not wiped.
+    auto secret = [&]() -> std::expected<hash_digest, std::string> {
+        if (create) {
+            return detail::load_noise_secret(operations, path,
+                [] { return noise_keypair::generate().secret(); });
+        }
         auto const fd = operations.open_read(path);
         if (fd == -1) {
             return std::unexpected(detail::noise_file_error("cannot open", path, operations.error()));
         }
-        secret = detail::read_noise_file<32>(operations, fd, path, true);
-    }
+        return detail::read_noise_file<32>(operations, fd, path, true);
+    }();
     if ( ! secret) return std::unexpected(secret.error());
     detail::scope_action erase([&] { pseudo_random::wipe(*secret); }, true);
     hash_digest entropy{};
@@ -173,6 +175,15 @@ std::expected<noise_credentials, std::string> load_offline(sv2_settings const& s
     return noise_credentials{std::move(*static_key), *pinned, std::nullopt, 0, *certificate};
 }
 
+// What the signer says of a certificate it wrote or kept.
+std::string described(noise_certificate const& certificate, hash_digest const& static_public,
+    hash_digest const& authority) {
+    return "a certificate for the static public key " + encode_base16(static_public)
+        + ", valid from " + std::to_string(certificate.valid_from) + " to "
+        + std::to_string(certificate.not_valid_after) + ", signed by the authority "
+        + noise_authority_key(authority);
+}
+
 #endif
 
 std::filesystem::path anchored(std::string const& path, std::filesystem::path const& directory,
@@ -191,6 +202,12 @@ std::expected<std::string, std::string> sign_noise_certificate_file(sv2_settings
     if ( ! static_public) {
         return std::unexpected(std::string("the static public key to sign must be 64 hexadecimal "
             "digits, as the node logs it"));
+    }
+    // No provider could show a certificate for a key that is no point on the
+    // curve: refused before the authority's secret is read or a file written.
+    if ( ! noise_public_key_valid(*static_public)) {
+        return std::unexpected("the static public key to sign is "
+            + std::string(to_string(noise_error::invalid_public_key)));
     }
     if (settings.certificate_file.empty()) {
         return std::unexpected(std::string("sv2.certificate_file names the file to write"));
@@ -213,16 +230,32 @@ std::expected<std::string, std::string> sign_noise_certificate_file(sv2_settings
     if ( ! certificate) {
         return std::unexpected("cannot sign a certificate: " + std::string(to_string(certificate.error())));
     }
+    auto const authority_public = authority->public_key();
     auto const bytes = certificate->bytes();
     auto const written = detail::create_noise_file(operations, certificate_path, bytes);
-    if ( ! written) return std::unexpected(written.error());
-    if ( ! *written) {
-        return std::unexpected(certificate_path.string() + " already exists, and is not replaced");
+    if ( ! written && ! written.error().in_place) return std::unexpected(written.error().message);
+    if (written && *written) {
+        return "wrote " + certificate_path.string() + ": "
+            + described(*certificate, *static_public, authority_public);
     }
-    return "wrote " + certificate_path.string() + ": a certificate for the static public key "
-        + encode_base16(*static_public) + ", valid from " + std::to_string(certificate->valid_from)
-        + " to " + std::to_string(certificate->not_valid_after) + ", signed by the authority "
-        + noise_authority_key(authority->public_key());
+    // A file is at the path, and is never replaced: the one this run linked
+    // and could not flush the directory of, or one already there, which may
+    // be an earlier run's that could not either. A certificate for this
+    // static key, signed by this authority and valid now, is kept, and its
+    // directory flushed again. Anything else is refused as it is.
+    auto const kept = detail::keep_noise_file<noise_certificate::size>(operations,
+        certificate_path, false, [&](byte_array<noise_certificate::size> const& existing)
+            -> std::expected<noise_certificate, std::string> {
+        auto const found = noise_certificate::parse(existing);
+        if ( ! found) return std::unexpected("it is " + std::string(to_string(found.error())));
+        auto const valid = found->verify(authority_public, *static_public, now);
+        if ( ! valid) return std::unexpected("it is " + std::string(to_string(valid.error())));
+        return *found;
+    });
+    if ( ! kept) return std::unexpected(kept.error());
+    return certificate_path.string() + " holds "
+        + described(*kept, *static_public, authority_public) + "; it is kept, and its directory "
+        "is flushed";
 #else
     (void)settings;
     (void)data_directory;

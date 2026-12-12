@@ -161,6 +161,7 @@ struct KD_API chain_state {
                 // , galois_t galois_activation_time
                 // , leibniz_t leibniz_activation_time
                 , cantor_t cantor_activation_time
+                , peano_t peano_activation_time = bch_peano_activation_time
 #endif  //KTH_CURRENCY_BCH
     );
 
@@ -249,6 +250,9 @@ struct KD_API chain_state {
 
     [[nodiscard]]
     cantor_t cantor_activation_time() const;
+
+    [[nodiscard]]
+    peano_t peano_activation_time() const;
 
     static
     bool is_faster_blocks_activated(uint32_t parent_median_time_past, cantor_t activation_time);
@@ -351,6 +355,12 @@ struct KD_API chain_state {
 
     [[nodiscard]]
     bool is_cantor_enabled() const;
+
+    /// Peano has a date only where one is given. So far it carries the
+    /// compound public keys of CHIP-2026-06, and only in a build with the
+    /// option hybrid_signatures.
+    [[nodiscard]]
+    bool is_peano_enabled() const;
 #endif  //KTH_CURRENCY_BCH
 
     static
@@ -380,6 +390,7 @@ protected:
             // , galois_t galois_activation_time
             // , leibniz_t leibniz_activation_time
             , cantor_t cantor_activation_time
+            , peano_t peano_activation_time = bch_peano_activation_time
 #endif  //KTH_CURRENCY_BCH
     );
 
@@ -578,6 +589,7 @@ private:
     // galois_t const galois_activation_time_;
     // leibniz_t const leibniz_activation_time_;
     cantor_t const cantor_activation_time_;
+    peano_t const peano_activation_time_;
 #endif  //KTH_CURRENCY_BCH
 };
 

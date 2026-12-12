@@ -406,21 +406,20 @@ template_provider::template_provider(sv2_settings const& settings,
     if (read_error) {
         co_return std::unexpected("its first flight did not arrive: " + read_error.message());
     }
-    auto const now = clock_.now();
-    if ( ! now) co_return std::unexpected(std::string(to_string(now.error())));
-    auto const certificate = credentials_->certificate_at(*now);
-    if ( ! certificate) {
-        // Only a certificate signed offline is refused here, and every later
-        // handshake for the same reason until it is renewed: said once.
+    // Only a certificate signed offline is refused, and every later handshake
+    // for the same reason until it is renewed: said once.
+    auto const refused = [this](noise_error error) {
         if ( ! certificate_refusal_logged_) {
             certificate_refusal_logged_ = true;
             spdlog::error("[sv2] Refusing every Noise handshake: the certificate in {} is {}; "
-                "sign a new one and restart", settings_.certificate_file,
-                to_string(certificate.error()));
+                "sign a new one and restart", settings_.certificate_file, to_string(error));
         }
-        co_return std::unexpected("the certificate of this provider is "
-            + std::string(to_string(certificate.error())));
-    }
+        return std::unexpected("the certificate of this provider is " + std::string(to_string(error)));
+    };
+    auto const now = clock_.now();
+    if ( ! now) co_return std::unexpected(std::string(to_string(now.error())));
+    auto const certificate = credentials_->certificate_at(*now);
+    if ( ! certificate) co_return refused(certificate.error());
 
     // A new ephemeral key and two ECDH for every handshake. They are posted to
     // handshakes_, and the flight they make is posted back to owner_: owner_,
@@ -453,6 +452,18 @@ template_provider::template_provider(sv2_settings const& settings,
             });
         }, ::asio::use_awaitable);
     if ( ! response) co_return std::unexpected(std::string(to_string(response.error())));
+
+    // The client checks the window when the answer reaches it, so it is
+    // checked again before the answer is sent: a certificate signed offline
+    // that ended while the answer was computed is not sent. One the node
+    // signs itself was signed for this handshake.
+    if ( ! credentials_->authority) {
+        auto const sending = clock_.now();
+        if ( ! sending) co_return std::unexpected(std::string(to_string(sending.error())));
+        if (auto const current = certificate->valid_at(*sending); ! current) {
+            co_return refused(current.error());
+        }
+    }
 
     auto [write_error, written] = co_await ::asio::async_write(socket,
         ::asio::buffer(response->flight), ::asio::as_tuple(::asio::use_awaitable));
@@ -1114,7 +1125,9 @@ void template_provider::stop() {
     // An offline certificate is renewed by its operator, who has to sign a
     // new one and restart: warned once less than half of its window is left,
     // and told when it has ended. Online, the node signs its own. Each moment
-    // is waited for on the provider's clock, then the time is read again.
+    // is waited for on the provider's clock, at most certificate_recheck at a
+    // time, then the time is read again: a system clock that jumps past a
+    // moment is noticed within that, not when a wait for the old time ends.
     auto watch_certificate = [&]() -> ::asio::awaitable<void> {
         using namespace ::asio::experimental;
         if ( ! credentials_ || credentials_->authority) co_return;
@@ -1136,8 +1149,9 @@ void template_provider::stop() {
                     co_return false;
                 }
                 if (*now >= moment) co_return true;
+                auto const left = std::chrono::seconds(moment - *now);
                 auto const waited = co_await (stopped()
-                    || clock_.wait(std::chrono::seconds(moment - *now)));
+                    || clock_.wait(std::min<std::chrono::seconds>(left, certificate_recheck)));
                 if (waited.index() == 0) co_return false;
             }
         };

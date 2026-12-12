@@ -5,6 +5,7 @@
 #include <test_helpers.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <expected>
 #include <functional>
@@ -37,6 +38,8 @@
 #include <kth/domain/message/version.hpp>
 #include <kth/domain/message/get_data.hpp>
 #include <kth/domain/message/not_found.hpp>
+#include <kth/domain/wallet/coin_selection.hpp>
+#include <kth/domain/wallet/payment_address.hpp>
 #if defined(KTH_CURRENCY_BCH)
 #include "../../blockchain/test/transaction_size_fixture.hpp"
 #include <kth/blockchain/validate/batch_validate.hpp>
@@ -1604,3 +1607,114 @@ TEST_CASE("the mempool's snapshot holds everything pooled, in admission order",
     CHECK(snapshot.entries[0].entry_id < snapshot.entries[1].entry_id);
     CHECK(snapshot.last == snapshot.entries[1].entry_id);
 }
+
+#if defined(KTH_CURRENCY_BCH)
+// =============================================================================
+// The wallet's token templates, signed, through real admission
+// =============================================================================
+//
+// create_token_tx_template and create_nft_tx_template build what a wallet signs
+// and broadcasts: each category's tokens balanced, every NFT kept, a fee the
+// relay floor takes. Signed with the miner key and submitted here, they meet the
+// CashTokens rules and the policy any transaction from a peer meets.
+
+namespace {
+
+// Signs each input of a wallet template with the miner key. `prevouts[i]` is the
+// output input i spends: the signature hash reads its value and its token data.
+domain::chain::transaction sign_template(domain::chain::transaction const& unsigned_tx,
+                                          std::vector<domain::chain::output> const& prevouts,
+                                          domain::script_flags_t flags) {
+    using namespace domain::chain;
+    REQUIRE(unsigned_tx.inputs().size() == prevouts.size());
+    transaction tx = unsigned_tx;
+    for (size_t i = 0; i < prevouts.size(); ++i) {
+        tx.inputs()[i].previous_output().validation.cache = prevouts[i];
+    }
+    input::list signed_ins;
+    for (size_t i = 0; i < prevouts.size(); ++i) {
+        auto const sig = script::create_endorsement(miner_secret(), miner_script(), tx, uint32_t(i),
+            uint8_t(infrastructure::machine::sighash_algorithm::forkid_all), flags, prevouts[i].value());
+        REQUIRE(sig);
+        auto const& point = tx.inputs()[i].previous_output();
+        signed_ins.emplace_back(output_point{point.hash(), point.index()},
+            script(script::to_pay_public_key_hash_pattern_unlocking(*sig, miner_public())),
+            tx.inputs()[i].sequence());
+    }
+    return transaction{tx.version(), tx.locktime(), std::move(signed_ins), output::list(tx.outputs())};
+}
+
+// The outputs of `tx` as a wallet's UTXO set holds them.
+std::vector<domain::chain::utxo> holdings(domain::chain::transaction const& tx) {
+    std::vector<domain::chain::utxo> utxos;
+    for (uint32_t i = 0; i < tx.outputs().size(); ++i) {
+        utxos.emplace_back(domain::chain::output_point{tx.hash(), i}, tx.outputs()[i].value(),
+            tx.outputs()[i].token_data());
+    }
+    return utxos;
+}
+
+std::vector<domain::chain::output> spent(domain::chain::transaction const& tx, std::vector<uint32_t> const& indices) {
+    std::vector<domain::chain::output> outputs;
+    for (auto const i : indices) {
+        outputs.push_back(tx.outputs()[i]);
+    }
+    return outputs;
+}
+
+} // namespace
+
+TEST_CASE("the wallet's token and nft templates pass admission once signed", "[mempool][admission][wallet]") {
+    using namespace domain::chain;
+    admission_chain built("wallet_token_send", trunk_len);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const submit = [&](transaction const& tx) {
+        auto const ptr = std::make_shared<domain::message::transaction>(tx);
+        return run_on_chain(chain, [&] { return chain.submit_transaction(ptr); });
+    };
+    auto const miner = domain::wallet::payment_address::from_shorthash(
+        bitcoin_short_hash(miner_public().to_data()), domain::wallet::payment_address::testnet_p2kh).value();
+
+    // A category's genesis: the coinbase of block 1, spent at its output 0, becomes
+    // 1000 units with a mutable 128-byte commitment NFT in one output, and BCH in another.
+    auto const& coinbase = built.trunk.front().transactions().front();
+    auto const category = coinbase.hash();
+    data_chunk const commitment(128, 0x2a);
+    transaction const genesis_unsigned{2, 0,
+        input::list{input{output_point{category, 0}, script{}, 0xffffffff}},
+        output::list{
+            output{1500, miner_script(), token_data_opt{make_both(category, 1000, capability_t::mut, commitment)}},
+            output{coinbase.outputs()[0].value() - 1500 - fee, miner_script(), std::nullopt}}};
+    auto const genesis = sign_template(genesis_unsigned, {coinbase.outputs()[0]}, flags);
+    REQUIRE(submit(genesis) == error::success);
+
+    // 300 units to the destination; 700 and the 128-byte NFT (at 1035 sats dust) come back.
+    auto const tokens = domain::wallet::create_token_tx_template(holdings(genesis), category, 300, miner, miner);
+    REQUIRE(tokens.has_value());
+    auto const& [token_tx, token_inputs, token_addresses, token_amounts] = *tokens;
+    auto const token_nft_out = std::find_if(token_tx.outputs().begin(), token_tx.outputs().end(), [](output const& o) {
+        return o.token_data().has_value() && has_nft(*o.token_data());
+    });
+    REQUIRE(token_nft_out != token_tx.outputs().end());
+    CHECK(token_nft_out->value() == 1035);
+    auto const token_send = sign_template(token_tx, spent(genesis, token_inputs), flags);
+    CHECK(submit(token_send) == error::success);
+    CHECK(chain.mempool_ref().contains(token_send.hash()));
+
+    // The NFT goes on from the output it came back in, with default destination_satoshis (1035).
+    auto const owned = holdings(token_send);
+    auto const nft = std::find_if(owned.begin(), owned.end(), [](utxo const& u) {
+        return u.token_data().has_value() && has_nft(*u.token_data());
+    });
+    REQUIRE(nft != owned.end());
+    auto const nfts = domain::wallet::create_nft_tx_template(owned, nft->point(), miner, miner);
+    REQUIRE(nfts.has_value());
+    auto const& [nft_tx, nft_inputs, nft_addresses, nft_amounts] = *nfts;
+    CHECK(nft_tx.outputs()[0].value() == 1035);
+    auto const nft_send = sign_template(nft_tx, spent(token_send, nft_inputs), flags);
+    CHECK(get_nft(*nft_send.outputs()[0].token_data()) == non_fungible{capability_t::mut, commitment});
+    CHECK(submit(nft_send) == error::success);
+    CHECK(chain.mempool_ref().size() == 3);
+}
+#endif // KTH_CURRENCY_BCH

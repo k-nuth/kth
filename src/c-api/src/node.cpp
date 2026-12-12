@@ -34,6 +34,11 @@ extern "C" {
 
 kth_node_t kth_node_construct(kth_settings const* settings, kth_bool_t stdout_enabled) {
     auto cpp = kth::capi::helpers::settings_to_cpp(*settings);
+    // A node that cannot validate the chain it was asked to follow is not
+    // built, rather than left to follow another one.
+    if ( ! kth::node::peano_date_refusal(cpp).empty()) {
+        return nullptr;
+    }
     return kth::make_owned<kth::node::executor>(cpp, stdout_enabled);
 }
 
