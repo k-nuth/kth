@@ -6,6 +6,7 @@ requirement and component models and all recipe methods under test are real.
 
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -465,6 +466,163 @@ class RpcCMakeTests(unittest.TestCase):
                         continue
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((root / "build/selected").read_text(), expected)
+
+
+class RpcParityTests(unittest.TestCase):
+    """Keep the typed backends, their schemas, their docs and the equivalence
+    table in docs/json-rpc.md in agreement."""
+
+    @staticmethod
+    def _extract_brace_block(text, header_pattern):
+        match = re.search(header_pattern, text)
+        if match is None:
+            raise AssertionError(f"Missing block matching {header_pattern!r}")
+        start = text.find("{", match.start())
+        depth = 0
+        for index in range(start, len(text)):
+            ch = text[index]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start + 1:index]
+        raise AssertionError(f"Unclosed block matching {header_pattern!r}")
+
+    @staticmethod
+    def _parse_markdown_table(text, heading):
+        pos = text.find(heading)
+        if pos < 0:
+            raise AssertionError(f"Missing heading {heading!r}")
+        rows = []
+        in_table = False
+        for line in text[pos + len(heading):].splitlines():
+            stripped = line.strip()
+            if stripped.startswith("|") and stripped.endswith("|"):
+                in_table = True
+                rows.append([cell.strip() for cell in stripped.strip("|").split("|")])
+            elif in_table:
+                break
+        if len(rows) < 3:
+            raise AssertionError(f"Missing table under {heading!r}")
+        # Skip header and separator rows.
+        return rows[2:]
+
+    @staticmethod
+    def _first_backtick(cell):
+        match = re.search(r"`([^`]+)`", cell)
+        return match.group(1) if match else None
+
+    def test_backends_docs_and_equivalence_table_match(self):
+        methods_cpp = (ROOT / "src/node/src/rpc/methods.cpp").read_text()
+        register_body = self._extract_brace_block(
+            methods_cpp, r"void\s+register_builtin_methods\s*\([^)]*\)\s*\{"
+        )
+        jsonrpc_methods = set(re.findall(r'\bd\.add\("([^"]+)"', register_body))
+        self.assertTrue(jsonrpc_methods)
+        for expected in (
+            "sendrawtransaction",
+            "getblocktemplate",
+            "getblocktemplatelight",
+            "submitblock",
+            "submitblocklight",
+        ):
+            self.assertIn(expected, jsonrpc_methods)
+
+        proto = (ROOT / "src/node/proto/kth/rpc/v1/node.proto").read_text()
+        proto_clean = re.sub(r"//.*", "", proto)
+        service_body = self._extract_brace_block(
+            proto_clean, r"\bservice\s+NodeService\s*\{"
+        )
+        proto_methods = set(re.findall(r"\brpc\s+([A-Za-z0-9_]+)\s*\(", service_body))
+        self.assertTrue(proto_methods)
+
+        transport = (ROOT / "src/node/src/grpc_rpc/transport.cpp").read_text()
+        aliases = dict(re.findall(
+            r"\busing\s+([A-Za-z0-9_]+)\s*=\s*call<&v1::NodeService::AsyncService::Request([A-Za-z0-9_]+)>\s*;",
+            transport,
+        ))
+        serve_all_body = self._extract_brace_block(
+            transport, r"::asio::awaitable<void>\s+serve_all\s*\(\s*\)\s*\{"
+        )
+        registered_aliases = re.findall(
+            r"\bregister_(?:method|stream)<([A-Za-z0-9_]+)>", serve_all_body
+        )
+        self.assertEqual(set(registered_aliases) - set(aliases), set())
+        transport_methods = {aliases[alias] for alias in registered_aliases}
+        self.assertEqual(transport_methods, proto_methods)
+
+        grpc_doc = (ROOT / "docs/grpc.md").read_text()
+        grpc_doc_rows = self._parse_markdown_table(grpc_doc, "## API (v1)")
+        grpc_doc_methods = {self._first_backtick(row[0]) for row in grpc_doc_rows}
+        self.assertNotIn(None, grpc_doc_methods)
+        self.assertEqual(grpc_doc_methods, proto_methods)
+
+        capnp = (ROOT / "src/node/schema/kth/rpc/v1/chain.capnp").read_text()
+        capnp_clean = re.sub(r"#.*", "", capnp)
+        chain_iface = self._extract_brace_block(
+            capnp_clean, r"\binterface\s+Chain\b[^{]*\{"
+        )
+        capnp_chain_methods = set(re.findall(
+            r"^\s*([A-Za-z0-9_]+)\s*@\d+\s*\(", chain_iface, re.M
+        ))
+        self.assertTrue(capnp_chain_methods)
+
+        kj_service = (ROOT / "src/node/src/capnp_rpc/kj_service.cpp").read_text()
+        chain_server_body = self._extract_brace_block(
+            kj_service, r"\bclass\s+chain_server\b[^{]*\{"
+        )
+        capnp_server_methods = set(re.findall(
+            r"kj::Promise<void>\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*override",
+            chain_server_body,
+        ))
+        self.assertEqual(capnp_server_methods, capnp_chain_methods)
+
+        capnp_doc = (ROOT / "docs/capnproto-rpc.md").read_text()
+        capnp_doc_rows = self._parse_markdown_table(capnp_doc, "## API (v1)")
+        capnp_doc_methods = {
+            (self._first_backtick(row[0]) or "").split("(", 1)[0]
+            for row in capnp_doc_rows
+        }
+        self.assertNotIn("", capnp_doc_methods)
+        self.assertEqual(capnp_doc_methods, capnp_chain_methods)
+
+        json_doc = (ROOT / "docs/json-rpc.md").read_text()
+        eq_rows = self._parse_markdown_table(json_doc, "### Typed counterparts")
+        eq_grpc = set()
+        eq_capnp = set()
+        for row in eq_rows:
+            self.assertEqual(len(row), 3, f"Expected 3 columns in row {row!r}")
+            json_cell, grpc_cell, capnp_cell = row
+            json_name = self._first_backtick(json_cell)
+            if json_name is not None:
+                self.assertIn(json_name, jsonrpc_methods)
+            else:
+                self.assertTrue(
+                    json_cell.startswith("—") and len(json_cell) > 1,
+                    f"Missing JSON-RPC entry must explain why: {json_cell!r}",
+                )
+
+            grpc_name = self._first_backtick(grpc_cell)
+            if grpc_name is not None:
+                eq_grpc.add(grpc_name)
+            else:
+                self.assertTrue(
+                    grpc_cell.startswith("—") and len(grpc_cell) > 1,
+                    f"Missing gRPC entry must explain why: {grpc_cell!r}",
+                )
+
+            capnp_name = self._first_backtick(capnp_cell)
+            if capnp_name is not None:
+                eq_capnp.add(capnp_name.split("(", 1)[0])
+            else:
+                self.assertTrue(
+                    capnp_cell.startswith("—") and len(capnp_cell) > 1,
+                    f"Missing Cap'n Proto entry must explain why: {capnp_cell!r}",
+                )
+
+        self.assertEqual(eq_grpc, proto_methods)
+        self.assertEqual(eq_capnp, capnp_chain_methods)
 
 
 if __name__ == "__main__":

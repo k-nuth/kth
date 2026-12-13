@@ -146,13 +146,17 @@ callback (`kth_chain_async_*`) flavor.
 
 ### Typed counterparts
 
-The writes the gRPC and Cap'n Proto backends offer go through the same decision
-as the JSON-RPC method they answer for, so a backend translates the outcome and
-never decides it: `kth/node/rpc/tx_submission.hpp` for a transaction and
+The reads, writes and mining calls the gRPC and Cap'n Proto backends offer go
+through the same chain decisions as the JSON-RPC method they answer for, so a
+backend translates the outcome and never decides it:
+`kth/node/rpc/tx_submission.hpp` for transaction submission and
 `kth/node/rpc/mining_work.hpp` for mining.
 
 | JSON-RPC method | gRPC (`NodeService`) | Cap'n Proto (`Chain`) |
 |---|---|---|
+| `getblockchaininfo` (heights and best block hash) | `GetChainInfo` | `getChainInfo` |
+| `getblock` (verbosity `0`, active chain only) | `GetBlock` | `getBlock` |
+| `getrawtransaction` (raw wire bytes, mempool only) | `GetTransaction` | `getTransaction` |
 | `sendrawtransaction` | `SubmitTransaction` | `submitTransaction` |
 | `getblocktemplate` (template mode, without long polling) | `GetBlockTemplate` | `getBlockTemplate` |
 | `getblocktemplatelight` | `GetBlockTemplateLight` | `getBlockTemplateLight` |

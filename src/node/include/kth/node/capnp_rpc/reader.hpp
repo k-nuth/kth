@@ -164,11 +164,19 @@ struct reader {
     // coinbase (submit_block_light), invalid_argument when it is not. A job
     // the reader does not have is not_found. Admission cannot be interrupted
     // once it has begun, as for a transaction.
-    virtual ::asio::awaitable<result<full_template>> get_block_template() = 0;
-    virtual ::asio::awaitable<result<light_template>> get_block_template_light() = 0;
-    virtual ::asio::awaitable<result<submitted_block>> submit_block(data_chunk const& wire) = 0;
-    virtual ::asio::awaitable<result<submitted_block>> submit_block_light(data_chunk const& wire,
-        std::string const& job_id) = 0;
+    virtual ::asio::awaitable<result<full_template>> get_block_template() {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
+    virtual ::asio::awaitable<result<light_template>> get_block_template_light() {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
+    virtual ::asio::awaitable<result<submitted_block>> submit_block(data_chunk const&) {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
+    virtual ::asio::awaitable<result<submitted_block>> submit_block_light(data_chunk const&,
+        std::string const&) {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
 };
 
 // The production reader: the real blockchain APIs. The chain must outlive it.
