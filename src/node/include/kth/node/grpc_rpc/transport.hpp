@@ -65,6 +65,17 @@ using result = std::expected<T, rpc_status>;
 template <typename Request, typename Response>
 using handler = std::function<::asio::awaitable<result<Response>>(Request const&)>;
 
+/// Sink passed to a server-streaming handler. Returns false when writing
+/// fails, the client is gone, or the server is shutting down; the handler
+/// should return promptly then.
+template <typename Event>
+using stream_sink = std::function<::asio::awaitable<bool>(Event const&)>;
+
+/// A typed server-streaming handler, run on the transport's thread like unary
+/// handlers and cancelled when the client leaves or the transport stops.
+template <typename Request, typename Event>
+using stream_handler = std::function<::asio::awaitable<result<void>>(Request const&, stream_sink<Event>)>;
+
 struct handlers {
     handler<::kth::rpc::v1::GetChainInfoRequest, ::kth::rpc::v1::GetChainInfoResponse> get_chain_info;
     handler<::kth::rpc::v1::GetBlockRequest, ::kth::rpc::v1::GetBlockResponse> get_block;
@@ -74,6 +85,9 @@ struct handlers {
     handler<::kth::rpc::v1::GetBlockTemplateLightRequest, ::kth::rpc::v1::GetBlockTemplateLightResponse> get_block_template_light;
     handler<::kth::rpc::v1::SubmitBlockRequest, ::kth::rpc::v1::SubmitBlockResponse> submit_block;
     handler<::kth::rpc::v1::SubmitBlockLightRequest, ::kth::rpc::v1::SubmitBlockResponse> submit_block_light;
+    stream_handler<::kth::rpc::v1::WatchMiningWorkRequest, ::kth::rpc::v1::MiningWorkEvent> watch_mining_work;
+    /// Optional work-change pump run on the transport's thread until stop_token fires.
+    std::function<::asio::awaitable<void>(std::stop_token)> background;
 };
 
 struct KND_API transport_options {
@@ -88,6 +102,9 @@ struct KND_API transport_options {
     std::string password;
     /// Calls being served at once; the next one is refused with RESOURCE_EXHAUSTED.
     size_t max_in_flight{16};
+    /// Server-streaming calls open at once (kept apart from max_in_flight so
+    /// long-lived watchers never starve unary calls); excess streams get RESOURCE_EXHAUSTED.
+    size_t max_streams{16};
     /// Largest request message accepted: the largest message a peer may send
     /// (max_payload_size, and so the largest block one can relay), for
     /// SubmitBlock, plus room for the message around it. A bigger one is
@@ -139,8 +156,15 @@ public:
     [[nodiscard]]
     size_t in_flight() const;
 
+    /// Streaming calls currently admitted, with the same thread/lifetime contract.
+    [[nodiscard]]
+    size_t streams_in_flight() const;
+
 private:
     struct impl;
+
+    [[nodiscard]]
+    size_t read_counter(size_t impl::* member) const;
 
     // A stop request, from whichever thread makes it, hands the shutdown to
     // the transport's thread.

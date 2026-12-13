@@ -29,6 +29,7 @@
 #include <kth/node/define.hpp>
 #include <kth/node/grpc_rpc/transport.hpp>
 #include <kth/node/mining/job_store.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/rpc/mining_work.hpp>
 #include <kth/node/rpc/tx_submission.hpp>
 
@@ -99,6 +100,10 @@ struct chain_reader {
     std::function<::asio::awaitable<result<rpc::block_outcome>>(block_const_ptr)> submit_block;
     std::function<::asio::awaitable<result<rpc::block_outcome>>(
         std::shared_ptr<domain::message::block const>, std::string)> submit_light;
+    /// Published tip + mempool state and work-change doorbell for
+    /// WatchMiningWork. Without both, WatchMiningWork answers UNIMPLEMENTED.
+    std::function<result<rpc::work_snapshot>()> work_snapshot;
+    mining::doorbell* work_changes{nullptr};
 };
 
 /// The node's network as the API enum.
@@ -121,6 +126,9 @@ KND_API rpc_status to_status(rpc::block_submit_failure const& failed);
 
 /// A verdict on a block as the API enum.
 KND_API ::kth::rpc::v1::BlockVerdict to_proto(rpc::block_verdict verdict);
+
+/// A classified mining-work movement as the API enum.
+KND_API ::kth::rpc::v1::MiningWorkChange to_proto(rpc::work_change change);
 
 /// Exactly 32 bytes become a hash, in the order given (no reversal).
 KND_API result<hash_digest> to_hash(std::string const& bytes, std::string_view field);
@@ -219,8 +227,11 @@ chain_reader make_chain_reader(Chain& chain) {
 /// The production reader over a real chain: the reads above, `submit` through
 /// the submission every RPC backend shares (rpc/tx_submission.hpp), and the
 /// mining through the mining work they share (rpc/mining_work.hpp), with light
-/// jobs kept in `jobs`. The chain and `jobs` must outlive the reader.
-KND_API chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store& jobs);
+/// jobs kept in `jobs`. When `work_changes` is supplied, WatchMiningWork wakes
+/// from it instead of polling. The chain, `jobs` and `work_changes` must
+/// outlive the reader and handlers.
+KND_API chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store& jobs,
+    mining::doorbell* work_changes = nullptr);
 
 /// Block bodies read at once by default: each can be tens of megabytes, read
 /// on the chain's pool, which validation shares.

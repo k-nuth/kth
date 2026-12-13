@@ -5,8 +5,14 @@
 #include <kth/node/grpc_rpc/chain_handlers.hpp>
 
 #include <algorithm>
+#include <stop_token>
 #include <string_view>
 
+#include <asio/as_tuple.hpp>
+#include <asio/deferred.hpp>
+#include <asio/error.hpp>
+#include <asio/experimental/channel_select.hpp>
+#include <asio/this_coro.hpp>
 #include <fmt/format.h>
 
 #include <kth/blockchain/interface/block_chain.hpp>
@@ -59,6 +65,10 @@ using reader_ptr = std::shared_ptr<chain_reader const>;
     co_return co_await reader->submit_light(std::move(solved), std::move(job_id));
 }
 
+::asio::awaitable<result<rpc::work_snapshot>> read_work_snapshot(reader_ptr reader) {
+    co_return reader->work_snapshot();
+}
+
 std::string as_bytes(hash_digest const& hash) {
     return std::string(reinterpret_cast<char const*>(hash.data()), hash.size());
 }
@@ -95,6 +105,14 @@ void fill(v1::SubmitBlockResponse& out, rpc::block_outcome const& outcome, hash_
     out.set_verdict(to_proto(outcome.verdict));
     out.set_reason(outcome.reason);
     out.set_hash(as_bytes(hash));
+}
+
+v1::MiningWorkEvent make_work_event(rpc::work_snapshot const& snap, v1::MiningWorkChange change) {
+    v1::MiningWorkEvent event;
+    event.set_best_block_hash(as_bytes(snap.tip));
+    event.set_block_height(snap.height);
+    event.set_change(change);
+    return event;
 }
 
 template <typename Awaitable>
@@ -190,6 +208,15 @@ v1::BlockVerdict to_proto(rpc::block_verdict verdict) {
     return v1::BLOCK_VERDICT_UNSPECIFIED;
 }
 
+v1::MiningWorkChange to_proto(rpc::work_change change) {
+    switch (change) {
+        case rpc::work_change::none: return v1::MINING_WORK_CHANGE_UNSPECIFIED;
+        case rpc::work_change::tip: return v1::MINING_WORK_CHANGE_TIP;
+        case rpc::work_change::mempool: return v1::MINING_WORK_CHANGE_MEMPOOL;
+    }
+    return v1::MINING_WORK_CHANGE_UNSPECIFIED;
+}
+
 result<hash_digest> to_hash(std::string const& bytes, std::string_view field) {
     hash_digest hash;
     if (bytes.size() != hash.size()) {
@@ -200,7 +227,8 @@ result<hash_digest> to_hash(std::string const& bytes, std::string_view field) {
     return hash;
 }
 
-chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store& jobs) {
+chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store& jobs,
+    mining::doorbell* work_changes) {
     auto reader = make_chain_reader<blockchain::block_chain>(chain);
     reader.submit = [&chain](transaction_ptr tx) -> ::asio::awaitable<result<hash_digest>> {
         auto const submitted = co_await rpc::submit_transaction(chain, tx);
@@ -243,6 +271,14 @@ chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store
             co_return std::unexpected(to_status(outcome.error()));
         }
         co_return std::move(*outcome);
+    };
+    reader.work_changes = work_changes;
+    reader.work_snapshot = [&chain]() -> result<rpc::work_snapshot> {
+        auto snap = rpc::read_work_snapshot(chain);
+        if ( ! snap) {
+            return std::unexpected(to_status(snap.error()));
+        }
+        return *snap;
     };
     return reader;
 }
@@ -409,6 +445,53 @@ handlers make_chain_handlers(chain_reader reader, v1::Network network,
             v1::SubmitBlockResponse response;
             fill(response, *outcome, hash);
             co_return response;
+        };
+    }
+
+    if (shared->work_snapshot && shared->work_changes != nullptr) {
+        auto bell = std::make_shared<mining::work_bell>();
+        out.background = [changes = shared->work_changes, bell](std::stop_token token)
+                -> ::asio::awaitable<void> {
+            mining::doorbell ends{1};
+            std::stop_callback const on_stop(token, [&ends] { ends.close(); });
+            co_await mining::ring_on_work_changes(*changes, *bell, ends);
+        };
+        out.watch_mining_work = [shared, chain_executor, bell](
+                v1::WatchMiningWorkRequest const&, stream_sink<v1::MiningWorkEvent> send)
+                -> ::asio::awaitable<result<void>> {
+            auto const executor = co_await ::asio::this_coro::executor;
+            // Arm before reading so a change racing the initial snapshot is never missed.
+            auto watching = bell->watch();
+            auto const initial = co_await on_chain(chain_executor, read_work_snapshot(shared));
+            if ( ! initial) {
+                co_return std::unexpected(initial.error());
+            }
+            auto last = *initial;
+            if ( ! co_await send(make_work_event(last, v1::MINING_WORK_CHANGE_INITIAL))) {
+                co_return result<void>{};
+            }
+            for (;;) {
+                auto const [ec, selected] = co_await ::asio::experimental::make_select(
+                    ::asio::experimental::receive(*watching)
+                ).async_wait(executor, ::asio::experimental::channel_select_options{},
+                    std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+                if (ec == ::asio::error::operation_aborted || selected.index != 0) {
+                    co_return result<void>{};
+                }
+                watching = bell->watch();
+                auto const current = co_await on_chain(chain_executor, read_work_snapshot(shared));
+                if ( ! current) {
+                    co_return std::unexpected(current.error());
+                }
+                auto const change = rpc::classify_work_change(last, *current);
+                if (change == rpc::work_change::none) {
+                    continue;
+                }
+                last = *current;
+                if ( ! co_await send(make_work_event(last, to_proto(change)))) {
+                    co_return result<void>{};
+                }
+            }
         };
     }
 

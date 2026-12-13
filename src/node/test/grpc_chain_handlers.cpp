@@ -124,7 +124,7 @@ std::string as_bytes(data_chunk const& data) {
 struct harness {
     explicit harness(v1::Network network = v1::NETWORK_MAINNET, transport_options options = {},
                      size_t max_block_reads = default_max_block_reads, bool with_submit = true,
-                     bool with_mining = true)
+                     bool with_mining = true, bool with_work_stream = true)
         : chain_pool(1)
     {
         // The pool's single thread is the "chain thread": learn its id by running on it.
@@ -185,6 +185,13 @@ struct harness {
                 co_return judge(*solved);
             };
         }
+        if (with_mining && with_work_stream) {
+            reader.work_changes = &work_changes;
+            reader.work_snapshot = [this]() -> result<node::rpc::work_snapshot> {
+                chain.note();
+                return work_snap();
+            };
+        }
         service = std::make_unique<transport>(options,
             make_chain_handlers(std::move(reader), network, chain_pool.get_executor(),
                 max_block_reads));
@@ -212,6 +219,15 @@ struct harness {
         [](domain::message::block const&) {
             return result<node::rpc::block_outcome>(node::rpc::block_outcome{node::rpc::block_verdict::accepted, ""});
         };
+    std::atomic<uint64_t> mempool_gen{1};
+    node::mining::doorbell work_changes{1};
+    std::function<result<node::rpc::work_snapshot>()> work_snap = [this]() -> result<node::rpc::work_snapshot> {
+        auto const view = chain.chain_view();
+        if ( ! view) {
+            return std::unexpected(rpc_status{status_code::unavailable, "no tip"});
+        }
+        return node::rpc::work_snapshot{view->tip_hash, view->connected_tip_height, mempool_gen.load()};
+    };
     std::vector<std::shared_ptr<domain::message::block const>> submitted;
     std::vector<std::string> jobs_asked;
     ::asio::thread_pool chain_pool;
@@ -788,4 +804,95 @@ TEST_CASE("grpc mining is not offered by a reader without it", "[grpc chain][grp
     CHECK(client(h.port).submit_block_light(wire, "job").status.error_code() == grpc::StatusCode::UNIMPLEMENTED);
     // The reads are served all the same.
     CHECK(client(h.port).chain_info().status.ok());
+}
+
+TEST_CASE("grpc WatchMiningWork streams initial, mempool and tip updates and suppresses spurious rings", "[grpc chain][grpc mining]") {
+    harness h;
+    auto const tip1 = domain::chain::block::genesis_mainnet().hash();
+    auto const tip2 = domain::chain::block::genesis_regtest().hash();
+    std::atomic<bool> use_second_tip{false};
+    h.chain.published = [&] {
+        return std::make_shared<fake_chain::view const>(
+            use_second_tip.load() ? fake_chain::view{tip2, 791} : fake_chain::view{tip1, 790});
+    };
+
+    grpc::ClientContext ctx1;
+    auto r1 = client(h.port).watch_mining_work(ctx1);
+    v1::MiningWorkEvent ev1;
+    REQUIRE(r1->Read(&ev1));
+    CHECK(ev1.change() == v1::MINING_WORK_CHANGE_INITIAL);
+    CHECK(ev1.block_height() == 790u);
+    CHECK(ev1.best_block_hash() == as_bytes(tip1));
+
+    grpc::ClientContext ctx2;
+    auto r2 = client(h.port).watch_mining_work(ctx2);
+    v1::MiningWorkEvent ev2;
+    REQUIRE(r2->Read(&ev2));
+    CHECK(ev2.change() == v1::MINING_WORK_CHANGE_INITIAL);
+    CHECK(ev2.block_height() == 790u);
+
+    // Spurious ring with identical tip and mempool generation emits nothing;
+    // bumping the mempool next makes MEMPOOL the next event observed.
+    REQUIRE(h.work_changes.try_send(std::monostate{}));
+    h.mempool_gen.store(2);
+    (void)h.work_changes.try_send(std::monostate{});
+
+    REQUIRE(r1->Read(&ev1));
+    CHECK(ev1.change() == v1::MINING_WORK_CHANGE_MEMPOOL);
+    CHECK(ev1.block_height() == 790u);
+    CHECK(ev1.best_block_hash() == as_bytes(tip1));
+
+    REQUIRE(r2->Read(&ev2));
+    CHECK(ev2.change() == v1::MINING_WORK_CHANGE_MEMPOOL);
+    CHECK(ev2.block_height() == 790u);
+
+    // Simultaneous tip and mempool movement reports TIP.
+    use_second_tip.store(true);
+    h.mempool_gen.store(3);
+    (void)h.work_changes.try_send(std::monostate{});
+
+    REQUIRE(r1->Read(&ev1));
+    CHECK(ev1.change() == v1::MINING_WORK_CHANGE_TIP);
+    CHECK(ev1.block_height() == 791u);
+    CHECK(ev1.best_block_hash() == as_bytes(tip2));
+
+    REQUIRE(r2->Read(&ev2));
+    CHECK(ev2.change() == v1::MINING_WORK_CHANGE_TIP);
+    CHECK(ev2.block_height() == 791u);
+    CHECK(ev2.best_block_hash() == as_bytes(tip2));
+
+    for (auto const& id : h.chain.threads) {
+        CHECK(id == h.chain_thread);
+    }
+
+    ctx1.TryCancel();
+    ctx2.TryCancel();
+    while (r1->Read(&ev1)) {}
+    while (r2->Read(&ev2)) {}
+    (void)r1->Finish();
+    (void)r2->Finish();
+}
+
+TEST_CASE("grpc WatchMiningWork reports UNAVAILABLE when chain snapshot fails and UNIMPLEMENTED when absent", "[grpc chain][grpc mining]") {
+    {
+        harness h;
+        h.work_snap = [] {
+            return result<node::rpc::work_snapshot>(
+                std::unexpected(rpc_status{status_code::unavailable, "chain not ready"}));
+        };
+        grpc::ClientContext ctx;
+        auto reader = client(h.port).watch_mining_work(ctx);
+        v1::MiningWorkEvent ev;
+        CHECK_FALSE(reader->Read(&ev));
+        CHECK(reader->Finish().error_code() == grpc::StatusCode::UNAVAILABLE);
+    }
+    {
+        harness h(v1::NETWORK_MAINNET, {}, default_max_block_reads, /*with_submit*/ true,
+            /*with_mining*/ true, /*with_work_stream*/ false);
+        grpc::ClientContext ctx;
+        auto reader = client(h.port).watch_mining_work(ctx);
+        v1::MiningWorkEvent ev;
+        CHECK_FALSE(reader->Read(&ev));
+        CHECK(reader->Finish().error_code() == grpc::StatusCode::UNIMPLEMENTED);
+    }
 }

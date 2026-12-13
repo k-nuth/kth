@@ -16,8 +16,11 @@
 #include <thread>
 
 #include <asio/as_tuple.hpp>
+#include <asio/deferred.hpp>
+#include <asio/experimental/channel_select.hpp>
 #include <asio/experimental/concurrent_channel.hpp>
 #include <asio/system_executor.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 
 #include "grpc_test_support.hpp"
@@ -351,6 +354,12 @@ TEST_CASE("grpc transport refuses unsafe or invalid configuration before binding
         transport server(options, echo_handlers());
         CHECK_FALSE(server.start().has_value());
     }
+    SECTION("zero stream admission") {
+        auto options = loopback_options();
+        options.max_streams = 0;
+        transport server(options, echo_handlers());
+        CHECK_FALSE(server.start().has_value());
+    }
     SECTION("ipv6 loopback is accepted") {
         auto options = loopback_options();
         options.bind = "::1";
@@ -416,4 +425,116 @@ TEST_CASE("grpc transport shuts down with a call in flight", "[grpc transport]")
 
     // Once down, nothing answers.
     CHECK_FALSE(client(*port).chain_info().status.ok());
+}
+
+TEST_CASE("grpc transport enforces auth and unimplemented on WatchMiningWork", "[grpc transport]") {
+    std::atomic<int> invoked{0};
+    auto h = echo_handlers();
+    transport unimplemented(loopback_options(), h);
+    auto const unimpl_port = unimplemented.start();
+    REQUIRE(unimpl_port.has_value());
+    {
+        grpc::ClientContext ctx;
+        auto reader = client(*unimpl_port).watch_mining_work(ctx);
+        v1::MiningWorkEvent ev;
+        CHECK_FALSE(reader->Read(&ev));
+        CHECK(reader->Finish().error_code() == grpc::StatusCode::UNIMPLEMENTED);
+    }
+    unimplemented.stop();
+    unimplemented.join();
+
+    h.watch_mining_work = [&invoked](v1::WatchMiningWorkRequest const&,
+            stream_sink<v1::MiningWorkEvent>) -> ::asio::awaitable<result<void>> {
+        ++invoked;
+        co_return result<void>{};
+    };
+    transport server(loopback_options(), std::move(h));
+    auto const port = server.start();
+    REQUIRE(port.has_value());
+
+    for (auto const& bad_auth : {std::string{}, basic_auth("user", "wrong"), basic_auth("other", "secret")}) {
+        grpc::ClientContext ctx;
+        auto reader = client(*port, bad_auth).watch_mining_work(ctx);
+        v1::MiningWorkEvent ev;
+        CHECK_FALSE(reader->Read(&ev));
+        CHECK(reader->Finish().error_code() == grpc::StatusCode::UNAUTHENTICATED);
+    }
+    CHECK(invoked == 0);
+}
+
+TEST_CASE("grpc transport caps WatchMiningWork with max_streams independently of max_in_flight", "[grpc transport]") {
+    auto options = loopback_options();
+    options.max_in_flight = 1;
+    options.max_streams = 2;
+    options.shutdown_grace = std::chrono::seconds(5);
+
+    auto h = echo_handlers();
+    h.watch_mining_work = [](v1::WatchMiningWorkRequest const&,
+            stream_sink<v1::MiningWorkEvent> send) -> ::asio::awaitable<result<void>> {
+        v1::MiningWorkEvent initial;
+        initial.set_change(v1::MINING_WORK_CHANGE_INITIAL);
+        initial.set_block_height(42);
+        initial.set_best_block_hash(hash_bytes(0x11));
+        if ( ! co_await send(initial)) {
+            co_return result<void>{};
+        }
+        ::asio::experimental::select_channel<std::monostate> never{1};
+        auto const executor = co_await ::asio::this_coro::executor;
+        (void)co_await ::asio::experimental::make_select(
+            ::asio::experimental::receive(never)
+        ).async_wait(executor, ::asio::experimental::channel_select_options{},
+            std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        co_return result<void>{};
+    };
+    transport server(options, std::move(h));
+    auto const port = server.start();
+    REQUIRE(port.has_value());
+    client c(*port);
+
+    grpc::ClientContext ctx1;
+    auto r1 = c.watch_mining_work(ctx1);
+    v1::MiningWorkEvent ev1;
+    REQUIRE(r1->Read(&ev1));
+    CHECK(ev1.block_height() == 42u);
+
+    grpc::ClientContext ctx2;
+    auto r2 = c.watch_mining_work(ctx2);
+    v1::MiningWorkEvent ev2;
+    REQUIRE(r2->Read(&ev2));
+    CHECK(server.streams_in_flight() == 2u);
+    CHECK(server.in_flight() == 0u);
+
+    // A third stream is refused, while unary calls still have their own admission pool.
+    {
+        grpc::ClientContext ctx3;
+        auto r3 = c.watch_mining_work(ctx3);
+        v1::MiningWorkEvent ev3;
+        CHECK_FALSE(r3->Read(&ev3));
+        CHECK(r3->Finish().error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED);
+    }
+    CHECK(c.chain_info().status.ok());
+
+    // Cancelling one stream frees its slot promptly.
+    ctx1.TryCancel();
+    while (r1->Read(&ev1)) {}
+    CHECK(r1->Finish().error_code() == grpc::StatusCode::CANCELLED);
+    REQUIRE(eventually([&] { return server.streams_in_flight() == 1u; }));
+
+    grpc::ClientContext ctx4;
+    auto r4 = c.watch_mining_work(ctx4);
+    v1::MiningWorkEvent ev4;
+    REQUIRE(r4->Read(&ev4));
+    CHECK(server.streams_in_flight() == 2u);
+
+    // Stopping the transport ends idle streams promptly with UNAVAILABLE (well before shutdown_grace).
+    auto const before_stop = std::chrono::steady_clock::now();
+    server.stop();
+    v1::MiningWorkEvent tail;
+    CHECK_FALSE(r2->Read(&tail));
+    CHECK(r2->Finish().error_code() == grpc::StatusCode::UNAVAILABLE);
+    CHECK_FALSE(r4->Read(&tail));
+    CHECK(r4->Finish().error_code() == grpc::StatusCode::UNAVAILABLE);
+    server.join();
+    CHECK(std::chrono::steady_clock::now() - before_stop < std::chrono::seconds(2));
+    CHECK(server.streams_in_flight() == 0u);
 }

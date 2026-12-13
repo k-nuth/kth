@@ -111,6 +111,20 @@ public:
         return call<v1::SubmitBlockResponse>(&v1::NodeService::Stub::SubmitBlockLight, request);
     }
 
+    std::unique_ptr<grpc::ClientReader<v1::MiningWorkEvent>> watch_mining_work(
+        grpc::ClientContext& context,
+        std::function<void(grpc::ClientContext&)> const& configure = {}) const
+    {
+        context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(20));
+        if ( ! authorization_.empty()) {
+            context.AddMetadata("authorization", authorization_);
+        }
+        if (configure) {
+            configure(context);
+        }
+        return stub_->WatchMiningWork(&context, v1::WatchMiningWorkRequest{});
+    }
+
     v1::NodeService::Stub& stub() const { return *stub_; }
 
 private:

@@ -16,6 +16,7 @@
 #include <kth/node/define.hpp>
 #include <kth/node/grpc_rpc/transport.hpp>
 #include <kth/node/mining/job_store.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/settings.hpp>
 
 namespace kth::blockchain {
@@ -50,7 +51,8 @@ public:
     /// privately is a start() failure.
     server(rpc_settings const& settings, blockchain::block_chain& chain,
         domain::config::network network,
-        std::filesystem::path cookie_path = ".cookie");
+        std::filesystem::path cookie_path = ".cookie",
+        mining::doorbell* work_changes = nullptr);
 
     [[nodiscard]]
     std::expected<uint16_t, std::string> start();

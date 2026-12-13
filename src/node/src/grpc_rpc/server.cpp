@@ -162,12 +162,13 @@ std::expected<void, std::string> write_private_file(
 }
 
 server::server(rpc_settings const& settings, blockchain::block_chain& chain,
-    domain::config::network network, std::filesystem::path cookie_path)
+    domain::config::network network, std::filesystem::path cookie_path,
+    mining::doorbell* work_changes)
     : settings_(settings)
     , cookie_path_(std::move(cookie_path))
     , jobs_(settings.gbt_cache_size, settings.gbt_store_time)
     , transport_(to_options(settings, network),
-        make_chain_handlers(make_chain_reader(chain, jobs_), to_proto(network), chain.executor()))
+        make_chain_handlers(make_chain_reader(chain, jobs_, work_changes), to_proto(network), chain.executor()))
 {}
 
 std::expected<uint16_t, std::string> server::start() {

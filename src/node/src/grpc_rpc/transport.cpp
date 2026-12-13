@@ -16,10 +16,15 @@
 #include <agrpc/asio_grpc.hpp>
 #include <grpcpp/grpcpp.h>
 
+#include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/deferred.hpp>
 #include <asio/ip/address.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
+#include <asio/experimental/channel_select.hpp>
+#include <variant>
 
 #include <asio/post.hpp>
 #include <fmt/format.h>
@@ -52,6 +57,7 @@ using get_block_template_call = call<&v1::NodeService::AsyncService::RequestGetB
 using get_block_template_light_call = call<&v1::NodeService::AsyncService::RequestGetBlockTemplateLight>;
 using submit_block_call = call<&v1::NodeService::AsyncService::RequestSubmitBlock>;
 using submit_block_light_call = call<&v1::NodeService::AsyncService::RequestSubmitBlockLight>;
+using watch_mining_work_call = call<&v1::NodeService::AsyncService::RequestWatchMiningWork>;
 
 grpc::StatusCode to_grpc(status_code code) {
     switch (code) {
@@ -111,7 +117,9 @@ struct transport::impl {
     // The transport's thread's own: every call is admitted, served and
     // released on it.
     size_t in_flight{0};
+    size_t streams_in_flight{0};
     bool shutting_down{false};
+    ::asio::experimental::select_channel<std::monostate> shutdown_bell{1};
     // Started by the transport's thread, joined by the owner after that
     // thread ends.
     std::thread shutdown_thread;
@@ -125,6 +133,7 @@ struct transport::impl {
             return;
         }
         shutting_down = true;
+        shutdown_bell.close();
         auto const deadline = std::chrono::system_clock::now() + owner.options_.shutdown_grace;
         shutdown_thread = std::thread([this, deadline] {
             server->Shutdown(deadline);
@@ -152,6 +161,15 @@ struct transport::impl {
             return false;
         }
         ++in_flight;
+        return true;
+    }
+
+    [[nodiscard]]
+    bool admit_stream() {
+        if (streams_in_flight >= owner.options_.max_streams) {
+            return false;
+        }
+        ++streams_in_flight;
         return true;
     }
 
@@ -249,6 +267,171 @@ struct transport::impl {
         co_await rpc.finish(outcome->value(), grpc::Status::OK, ::asio::use_awaitable);
     }
 
+    template <typename Request, typename Event>
+    static ::asio::awaitable<result<void>> invoke_stream(
+        stream_handler<Request, Event> const& run, Request const& request,
+        stream_sink<Event> send)
+    {
+        std::string failure_msg;
+        try {
+            co_return co_await run(request, std::move(send));
+        } catch (std::exception const& error) {
+            failure_msg = error.what();
+        } catch (...) {
+            failure_msg = "unknown exception";
+        }
+        auto const cancelled =
+            (co_await ::asio::this_coro::cancellation_state).cancelled() != ::asio::cancellation_type::none;
+        if (cancelled) {
+            co_return std::unexpected(rpc_status{status_code::unavailable, "cancelled"});
+        }
+        spdlog::error("[grpc] stream handler failed: {}", failure_msg);
+        co_return std::unexpected(rpc_status{status_code::internal, "internal error"});
+    }
+
+    template <typename Call, typename Request, typename Event>
+    ::asio::awaitable<void> serve_stream(Call& rpc, Request& request,
+        stream_handler<Request, Event> const& run)
+    {
+        using namespace ::asio::experimental::awaitable_operators;
+
+        if ( ! authorized(rpc.context())) {
+            co_await rpc.finish(
+                grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "missing or invalid authorization"),
+                ::asio::use_awaitable);
+            co_return;
+        }
+
+        if ( ! admit_stream()) {
+            co_await rpc.finish(
+                grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                    "server is at its stream limit; retry later"),
+                ::asio::use_awaitable);
+            co_return;
+        }
+        slot const admitted(streams_in_flight);
+
+        if ( ! run) {
+            co_await rpc.finish(
+                grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "method has no handler"),
+                ::asio::use_awaitable);
+            co_return;
+        }
+
+        if (shutting_down) {
+            co_await rpc.finish(
+                grpc::Status(grpc::StatusCode::UNAVAILABLE, "server is shutting down"),
+                ::asio::use_awaitable);
+            co_return;
+        }
+
+        // Server-streaming ServerRPC has finish() (no finish_with_error), and
+        // cancelling an in-flight write invokes ServerContext::TryCancel(),
+        // after which no further operations may be started on the rpc.
+        bool write_failed = false;
+        bool write_cancelled = false;
+        size_t oversized_bytes = 0;
+
+        stream_sink<Event> send = [&](Event const& event) -> ::asio::awaitable<bool> {
+            auto const size = event.ByteSizeLong();
+            if (size > owner.options_.max_response_bytes) {
+                oversized_bytes = size;
+                co_return false;
+            }
+            if (shutting_down || rpc.is_done()) {
+                co_return false;
+            }
+            struct write_guard {
+                bool& cancelled;
+                bool completed = false;
+                ~write_guard() {
+                    if ( ! completed) {
+                        cancelled = true;
+                    }
+                }
+            } guard{write_cancelled};
+            auto const ok = co_await rpc.write(event, ::asio::use_awaitable);
+            auto const aborted =
+                (co_await ::asio::this_coro::cancellation_state).cancelled() != ::asio::cancellation_type::none;
+            if (aborted) {
+                write_cancelled = true;
+            }
+            guard.completed = true;
+            if ( ! ok) {
+                write_failed = true;
+            }
+            co_return ok && ! aborted;
+        };
+
+        enum class stream_end { client_done, server_shutdown };
+        auto wait_shutdown = [this]() -> ::asio::awaitable<stream_end> {
+            auto const executor = co_await ::asio::this_coro::executor;
+            (void)co_await ::asio::experimental::make_select(
+                ::asio::experimental::receive(shutdown_bell)
+            ).async_wait(executor, ::asio::experimental::channel_select_options{},
+                std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+            co_return stream_end::server_shutdown;
+        };
+        auto wait_end = [&]() -> ::asio::awaitable<stream_end> {
+            auto end = co_await (rpc.wait_for_done(::asio::use_awaitable) || wait_shutdown());
+            co_return end.index() == 0 ? stream_end::client_done : stream_end::server_shutdown;
+        };
+
+        std::optional<result<void>> outcome;
+        std::optional<stream_end> end_reason;
+        try {
+            auto raced = co_await (invoke_stream<Request, Event>(run, request, std::move(send)) || wait_end());
+            if (raced.index() == 0) {
+                outcome.emplace(std::move(std::get<0>(raced)));
+            } else {
+                end_reason.emplace(std::get<1>(raced));
+            }
+        } catch (std::exception const& error) {
+            spdlog::error("[grpc] stream handler failed: {}", error.what());
+            outcome.emplace(std::unexpected(rpc_status{status_code::internal, "internal error"}));
+        } catch (...) {
+            spdlog::error("[grpc] stream handler failed with an unknown exception");
+            outcome.emplace(std::unexpected(rpc_status{status_code::internal, "internal error"}));
+        }
+
+        if (end_reason) {
+            if (*end_reason == stream_end::server_shutdown && ! write_failed && ! write_cancelled && ! rpc.is_done()) {
+                co_await rpc.finish(
+                    grpc::Status(grpc::StatusCode::UNAVAILABLE, "server is shutting down"),
+                    ::asio::use_awaitable);
+            }
+            co_return;
+        }
+
+        if (shutting_down) {
+            if ( ! write_failed && ! write_cancelled && ! rpc.is_done()) {
+                co_await rpc.finish(
+                    grpc::Status(grpc::StatusCode::UNAVAILABLE, "server is shutting down"),
+                    ::asio::use_awaitable);
+            }
+            co_return;
+        }
+
+        if ( ! outcome || write_failed || write_cancelled || rpc.is_done()) {
+            co_return;
+        }
+
+        if (oversized_bytes > owner.options_.max_response_bytes) {
+            co_await rpc.finish(
+                grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                    fmt::format("response of {} bytes exceeds the {} byte limit",
+                        oversized_bytes, owner.options_.max_response_bytes)),
+                ::asio::use_awaitable);
+            co_return;
+        }
+
+        if ( ! *outcome) {
+            co_await rpc.finish(to_grpc(outcome->error()), ::asio::use_awaitable);
+            co_return;
+        }
+        co_await rpc.finish(grpc::Status::OK, ::asio::use_awaitable);
+    }
+
     template <typename Call, typename Request, typename Response>
     ::asio::awaitable<void> register_method(handler<Request, Response> const& run) {
         co_await agrpc::register_awaitable_rpc_handler<Call>(
@@ -257,6 +440,22 @@ struct transport::impl {
                 return serve<Call, Request, Response>(rpc, request, run);
             },
             ::asio::use_awaitable);
+    }
+
+    template <typename Call, typename Request, typename Event>
+    ::asio::awaitable<void> register_stream(stream_handler<Request, Event> const& run) {
+        co_await agrpc::register_awaitable_rpc_handler<Call>(
+            *grpc_context, service,
+            [this, &run](Call& rpc, typename Call::Request& request) {
+                return serve_stream<Call, Request, Event>(rpc, request, run);
+            },
+            ::asio::use_awaitable);
+    }
+
+    ::asio::awaitable<void> run_background() {
+        if (owner.handlers_.background) {
+            co_await owner.handlers_.background(owner.stop_.get_token());
+        }
     }
 
     ::asio::awaitable<void> serve_all() {
@@ -270,7 +469,9 @@ struct transport::impl {
             register_method<get_block_template_call>(table.get_block_template) &&
             register_method<get_block_template_light_call>(table.get_block_template_light) &&
             register_method<submit_block_call>(table.submit_block) &&
-            register_method<submit_block_light_call>(table.submit_block_light));
+            register_method<submit_block_light_call>(table.submit_block_light) &&
+            register_stream<watch_mining_work_call>(table.watch_mining_work) &&
+            run_background());
     }
 };
 
@@ -315,6 +516,9 @@ std::expected<uint16_t, std::string> transport::start() {
     }
     if (options_.max_in_flight == 0) {
         return std::unexpected(std::string("max_in_flight must be at least 1"));
+    }
+    if (options_.max_streams == 0) {
+        return std::unexpected(std::string("max_streams must be at least 1"));
     }
     std::error_code address_error;
     auto const address = ::asio::ip::make_address(options_.bind, address_error);
@@ -391,21 +595,29 @@ void transport::join() {
     joined_ = true;
 }
 
-size_t transport::in_flight() const {
+size_t transport::read_counter(size_t impl::* member) const {
     if ( ! impl_) {
         return 0;
     }
     // Asking a thread that has ended would wait for ever; joined, its count is
     // this thread's to read.
     if (joined_) {
-        return impl_->in_flight;
+        return impl_.get()->*member;
     }
     std::promise<size_t> answer;
     auto counted = answer.get_future();
-    ::asio::post(*impl_->grpc_context, [state = impl_.get(), &answer] {
-        answer.set_value(state->in_flight);
+    ::asio::post(*impl_->grpc_context, [state = impl_.get(), member, &answer] {
+        answer.set_value(state->*member);
     });
     return counted.get();
+}
+
+size_t transport::in_flight() const {
+    return read_counter(&impl::in_flight);
+}
+
+size_t transport::streams_in_flight() const {
+    return read_counter(&impl::streams_in_flight);
 }
 
 } // namespace kth::node::grpc_rpc

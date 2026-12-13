@@ -265,7 +265,8 @@ full_node::~full_node() {
 // The gRPC server binds first: if it cannot, nothing else has started yet.
 #if defined(KTH_WITH_GRPC) && ! defined(__EMSCRIPTEN__)
     if (rpc_settings_.enabled) {
-        grpc_server_ = std::make_unique<grpc_rpc::server>(rpc_settings_, chain_, network_type_);
+        grpc_server_ = std::make_unique<grpc_rpc::server>(
+            rpc_settings_, chain_, network_type_, ".cookie", &work_changes_.subscribe());
         auto const port = grpc_server_->start();
         if ( ! port) {
             // Asked for and unavailable is a failed start, not a node quietly

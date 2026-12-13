@@ -24,9 +24,9 @@
 //   INVALID_ARGUMENT    malformed request (for instance a hash that is not 32
 //                       bytes, or bytes that are not one transaction).
 //   NOT_FOUND           the node does not have the object.
-//   RESOURCE_EXHAUSTED  the server is at its in-flight limit (retry later), the
-//                       request is larger than the server's request limit, or the
-//                       result is larger than its response limit.
+//   RESOURCE_EXHAUSTED  the server is at its in-flight or stream limit (retry
+//                       later), the request is larger than the server's request
+//                       limit, or the result is larger than its response limit.
 //   UNAUTHENTICATED     missing or wrong `authorization` metadata.
 //   UNAVAILABLE         the node is shutting down or its chain is not serving.
 //   ABORTED             the chain tip moved while the answer was assembled; retry.
@@ -58,6 +58,10 @@
 //                        or a reorganization is under way. Ask again.
 //   INTERNAL             the node failed to build the template or to judge
 //                        the block; the message says how.
+//
+// WatchMiningWork streams an INITIAL snapshot once subscribed, then TIP or
+// MEMPOOL events whenever mining work moves, until the client cancels or the
+// node shuts down (UNAVAILABLE) or refuses the chain state (UNAVAILABLE).
 //
 // Compatibility: fields are only ever added; numbers are never reused. The
 // package is versioned in its name (v1).
@@ -103,6 +107,11 @@ service NodeService {
   // it: the solved header and the coinbase. The node adds the job's
   // transactions after the coinbase and judges the block as SubmitBlock does.
   rpc SubmitBlockLight(SubmitBlockLightRequest) returns (SubmitBlockResponse);
+
+  // Stream changes that outdate a miner's current work: sends INITIAL once
+  // when subscribed, then TIP whenever the active chain tip changes and MEMPOOL
+  // whenever the mempool changes at the same tip.
+  rpc WatchMiningWork(WatchMiningWorkRequest) returns (stream MiningWorkEvent);
 }
 
 enum Network {
@@ -297,4 +306,20 @@ message Confirmation {
 
   // Position of the transaction inside that block (coinbase is 0).
   uint64 index_in_block = 2;
+}
+
+message WatchMiningWorkRequest {}
+
+enum MiningWorkChange {
+  MINING_WORK_CHANGE_UNSPECIFIED = 0;
+  MINING_WORK_CHANGE_INITIAL = 1;
+  MINING_WORK_CHANGE_TIP = 2;
+  MINING_WORK_CHANGE_MEMPOOL = 3;
+}
+
+message MiningWorkEvent {
+  // Best validated tip block hash: 32 bytes, internal byte order.
+  bytes best_block_hash = 1;
+  uint64 block_height = 2;
+  MiningWorkChange change = 3;
 }
