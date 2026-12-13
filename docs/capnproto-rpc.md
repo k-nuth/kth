@@ -3,13 +3,13 @@
 A typed node API over [Cap'n Proto RPC](https://capnproto.org/rpc.html):
 real capnp RPC (promises, capabilities, cancellation) over capnp serialization,
 not capnp bytes inside a custom protocol. It is one of the build-time RPC
-backends (see [json-rpc.md](json-rpc.md)); exactly one is compiled in. A node
-built with `rpc=capnproto` therefore has no JSON-RPC, nothing but the calls
+backends (see [json-rpc.md](json-rpc.md)); exactly one is compiled in. A node built with `rpc=capnproto` therefore has no JSON-RPC, nothing but the calls
 below: three reads, `submitTransaction`, the counterpart of
-`sendrawtransaction`, and the four mining calls, the counterparts of
+`sendrawtransaction`, the four single-shot mining calls, the counterparts of
 `getblocktemplate`, `getblocktemplatelight`, `submitblock` and
-`submitblocklight`. It suits indexers, explorers, clients that broadcast their
-own transactions, and miners and pools.
+`submitblocklight`, and `createNewBlock` returning a stateful `MiningTemplate`
+capability (`getTransactions`, `waitNext`, `submitSolution`). It suits indexers,
+explorers, clients that broadcast their own transactions, and miners and pools.
 
 ## Building
 
@@ -73,8 +73,20 @@ non-loopback `rpc.bind`. Remote clients should tunnel (SSH, stunnel...).
 | `submitTransaction(wire)` | `hash` of the transaction, once the mempool holds it |
 | `getBlockTemplate()` | `nextBlock` (a `BlockTemplate`), `transactions` (each with its `wire`, `hash`, `depends`, `fee` and `sigchecks`) |
 | `getBlockTemplateLight()` | `nextBlock`, `jobId`, `merkleBranch` |
-| `submitBlock(wire)` | `hash` of the block, `verdict`, `reason` |
+| `submitBlock` (wire) | `hash` of the block, `verdict`, `reason` |
 | `submitBlockLight(wire, jobId)` | `hash` of the block, `verdict`, `reason` |
+| `createNewBlock()` | `NewBlock` (`nextBlock`, `merkleBranch`, and `MiningTemplate` capability) |
+
+### MiningTemplate
+
+`createNewBlock()` returns a `MiningTemplate` capability holding the template's
+transaction list on the node instead of serializing it eagerly on creation:
+
+| Call | Returns |
+| --- | --- |
+| `getTransactions()` | list of `TemplateTransaction` (same order and `max_payload_bytes` bound as `getBlockTemplate`) |
+| `waitNext(options)` | `next` (a new `NewBlock`), or `timedOut` if `timeoutMs` elapsed first |
+| `submitSolution(version, timestamp, nonce, coinbase)` | `hash` of the block, `verdict`, `reason` (reassembled from the template and submitted as `submitBlock` does) |
 
 * **Hash byte order.** A hash is exactly 32 raw bytes in the node's internal
   order, i.e. the order inside serialized headers and transactions. That is the
@@ -148,6 +160,22 @@ non-loopback `rpc.bind`. Remote clients should tunnel (SSH, stunnel...).
   `invalidArgument`; `unavailable` (the node is stopping) and `internal` (it
   could not judge the block) say nothing about the block. The bytes are
   decoded on the owner strand, as a transaction's are.
+
+  `createNewBlock()` and the `MiningTemplate` capability mirror Bitcoin Core's
+  `Mining.createNewBlock` / `BlockTemplate` pattern and Libbitcoin's split
+  subscribe + coinbase submission (`submitSolution` takes the solved header's
+  `version`, `timestamp`, `nonce` and serialized `coinbase` transaction and folds
+  the stored template transactions via `coinbase_merkle_root`).
+  `waitNext(WaitNextOptions)` parks without polling on the node's `work_changes`
+  doorbell using a separate waiter admission pool (`max_waiters`) so parked
+  miners never starve `submitSolution()` or reads. A new tip wakes `waitNext`
+  immediately regardless of `minMempoolWaitMs` or `feeThreshold`; once
+  `minMempoolWaitMs` (default `60000` ms) has elapsed, a mempool change wakes
+  `waitNext` when the newly selected template gains at least `feeThreshold`
+  satoshis (`0` wakes on any mempool movement; `UInt64` max ignores mempool
+  changes). Dropping all client references to a `MiningTemplate`, cancelling a
+  call, or closing the connection releases the node-side template entry via the
+  owner strand.
 * `getBlock` serves only validated blocks of the active chain at or below the
   connected tip, from the flat-file block store (`fetch_blocks_raw`). The read is
   blocking disk I/O, so it runs on the chain's own worker pool while the owner
@@ -179,6 +207,8 @@ All bounded, none queue without limit (`capnp_rpc::limits`, defaults in parenthe
 | logged-in connections (16) | the login is answered `resourceExhausted` and the connection closed |
 | connections not logged in yet (4) | the new connection is closed; logged-in clients are never kept out by them |
 | calls in flight, total (16) and per connection (4) | the call is answered `resourceExhausted` at once, nothing is queued |
+| parked `waitNext` waiters, total (16) and per connection (2) | `waitNext` is answered `resourceExhausted` without affecting `max_in_flight` |
+| held `MiningTemplate` capabilities, total (32) and per connection (8) | `createNewBlock` / `waitNext` is answered `resourceExhausted` until an existing capability is dropped |
 | block bodies being read (2) | the `getBlock` is answered `resourceExhausted`; other calls go on |
 | answers written and not yet read by their clients, total (96 MiB) | further calls are answered `resourceExhausted` until clients read |
 | incoming message (32 MiB + 16 KiB, 256 MB + 16 KiB on scalenet) | the connection is closed (Cap'n Proto's own traversal limit) |

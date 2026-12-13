@@ -33,8 +33,12 @@
 #include <capnp/rpc-twoparty.h>
 #include <kj/async-io.h>
 
+#include <kth/domain/chain/compact.hpp>
 #include <kth/node/capnp_rpc/reader.hpp>
 #include <kth/node/capnp_rpc/server.hpp>
+#include <kth/node/mining/block_submit.hpp>
+#include <kth/node/mining/work_changes.hpp>
+#include <kth/node/p2p_node.hpp>
 #include <kth/rpc/v1/chain.capnp.h>
 
 #if ! defined(_WIN32)
@@ -89,6 +93,20 @@ struct fake_reader final : crpc::reader {
         [](data_chunk const&, std::string const&) {
             return crpc::submitted_block{filled(0x55), crpc::block_verdict::accepted, ""};
         };
+    std::function<crpc::result<crpc::created_template>()> create_template = [] {
+        return crpc::created_template{1, {}, {}};
+    };
+    std::function<crpc::result<crpc::template_transactions>(uint64_t)> template_txs = [](uint64_t) {
+        return crpc::template_transactions{};
+    };
+    std::function<::asio::awaitable<crpc::result<crpc::wait_next_outcome>>(
+        uint64_t, crpc::wait_next_options const&, node::mining::work_bell*)> wait_next;
+    std::function<crpc::result<crpc::submitted_block>(uint64_t, crpc::solution_submission const&)> submit_sol =
+        [](uint64_t, crpc::solution_submission const&) {
+            return crpc::submitted_block{filled(0x55), crpc::block_verdict::accepted, ""};
+        };
+    std::function<void(uint64_t)> on_release;
+    std::atomic<uint64_t> released_count{0};
 
     // While true each call parks on the gate until released or cancelled.
     std::atomic<bool> hold{false};
@@ -180,6 +198,34 @@ struct fake_reader final : crpc::reader {
             std::string const& job_id) override {
         co_await enter();
         co_return block_submit(wire, job_id);
+    }
+    ::asio::awaitable<crpc::result<crpc::created_template>> create_new_block() override {
+        co_await enter();
+        co_return create_template();
+    }
+    ::asio::awaitable<crpc::result<crpc::template_transactions>> get_template_transactions(
+            uint64_t id) override {
+        co_await enter();
+        co_return template_txs(id);
+    }
+    ::asio::awaitable<crpc::result<crpc::wait_next_outcome>> wait_next_template(
+            uint64_t id, crpc::wait_next_options const& opts,
+            node::mining::work_bell* bell) override {
+        if (wait_next) {
+            co_return co_await wait_next(id, opts, bell);
+        }
+        co_await enter();
+        co_return crpc::wait_next_outcome{std::nullopt};
+    }
+    ::asio::awaitable<crpc::result<crpc::submitted_block>> submit_solution(
+            uint64_t id, crpc::solution_submission const& solution) override {
+        co_await enter();
+        co_return submit_sol(id, solution);
+    }
+    void release_template(uint64_t id) override {
+        ++released_count;
+        if (on_release) on_release(id);
+        changed();
     }
 };
 
@@ -1116,13 +1162,24 @@ TEST_CASE("capnp rpc bridge never blocks on a full mailbox and keeps admission u
     limits.max_in_flight = 1;
     crpc::detail::bridge shared(pool.get_executor(), limits);
 
-    // Admission: one slot, held until the owner releases it, however many
-    // cancels were lost.
+    // Admission: one regular slot, one waiter slot, one template slot.
     CHECK(shared.try_admit());
     CHECK( ! shared.try_admit());
     shared.release();
     CHECK(shared.try_admit());
     shared.release();
+
+    crpc::limits tight;
+    tight.max_in_flight = 1;
+    tight.max_waiters = 1;
+    tight.max_templates = 1;
+    crpc::detail::bridge tight_bridge(pool.get_executor(), tight);
+    CHECK(tight_bridge.try_admit_waiter());
+    CHECK( ! tight_bridge.try_admit_waiter());
+    tight_bridge.release_waiter();
+    CHECK(tight_bridge.try_admit_template());
+    CHECK( ! tight_bridge.try_admit_template());
+    tight_bridge.release_template_slot();
 
     // The mailbox is bounded and post() reports "full" instead of waiting; the
     // one-off wake/cancel messages are the ones allowed to be lost.
@@ -1130,7 +1187,7 @@ TEST_CASE("capnp rpc bridge never blocks on a full mailbox and keeps admission u
     while (shared.post(crpc::detail::cancel_msg{accepted})) {
         REQUIRE(++accepted < 1000);
     }
-    CHECK(accepted == 2 * limits.max_in_flight + 8);
+    CHECK(accepted == 2 * (limits.max_in_flight + limits.max_waiters) + limits.max_templates + 16);
     CHECK( ! shared.post(crpc::detail::wake_msg{}));
     pool.join();
 }
@@ -1473,4 +1530,561 @@ TEST_CASE("capnp rpc full template larger than the payload limit is refused", "[
             CHECK(response.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
         }
     }
+}
+
+namespace {
+
+hash_digest hash_of(capnp::Data::Reader data) {
+    hash_digest hash{};
+    REQUIRE(data.size() == hash.size());
+    std::copy(data.begin(), data.end(), hash.begin());
+    return hash;
+}
+
+uint32_t solve_nonce(v1::BlockTemplate::Reader tmpl, hash_digest const& coinbase_hash,
+    std::vector<hash_digest> const& branch, uint32_t timestamp) {
+    auto const prev = hash_of(tmpl.getPreviousBlockHash());
+    auto const merkle = node::mining::coinbase_merkle_root(coinbase_hash, branch);
+    auto const bits = tmpl.getBits();
+    for (uint64_t nonce = 0; nonce <= std::numeric_limits<uint32_t>::max(); ++nonce) {
+        domain::chain::header header{tmpl.getVersion(), prev, merkle, timestamp, bits, uint32_t(nonce)};
+        if (header.is_valid_proof_of_work(domain::chain::hash(header), /*retarget*/ false)) {
+            return uint32_t(nonce);
+        }
+    }
+    throw std::runtime_error("no nonce satisfied regtest target");
+}
+
+struct real_mining_node {
+    explicit real_mining_node(char const* tag, uint32_t seed_blocks = 0)
+        : pool(2)
+        , submissions(std::make_shared<blockchain::block_submission_channel>(4, 1))
+        , chain(tag, 0)
+    {
+        REQUIRE(chain.created());
+        REQUIRE(chain.start(submissions));
+        if (seed_blocks > 0) {
+            auto const base_time = uint32_t(zulu_time()) - (seed_blocks + 30) * test::block_spacing;
+            auto prev = domain::chain::block::genesis_regtest().hash();
+            trunk.reserve(seed_blocks);
+            for (uint32_t h = 1; h <= seed_blocks; ++h) {
+                trunk.push_back(test::mine_block(prev, h, base_time + h * test::block_spacing, 0, {}, 0));
+                prev = trunk.back().hash();
+            }
+            REQUIRE(chain.organizer().add_headers(test::headers_of(trunk)).headers_added == seed_blocks);
+            test::persist_headers(chain, trunk, 1);
+            test::connect_bodies(chain, trunk, 1);
+        }
+
+        p2p_cfg.identifier = 0xdab5bffa;
+        p2p_cfg.protocol_maximum = 70015;
+        p2p_cfg.inbound_port = 0;
+        p2p_cfg.inbound_connections = 0;
+        p2p_cfg.outbound_connections = 0;
+        p2p_cfg.threads = 1;
+        p2p_cfg.hosts_file = chain.dir() / "hosts.dat";
+        p2p_cfg.banlist_file = chain.dir() / "banlist.dat";
+        p2p_cfg.peers_file = chain.dir() / "peers.dat";
+        network = std::make_unique<node::p2p_node>(p2p_cfg);
+        auto net_start = ::asio::co_spawn(pool, network->start(), ::asio::use_future);
+        REQUIRE(net_start.get() == error::success);
+
+        sync_done = ::asio::co_spawn(pool,
+            node::sync::sync_orchestrator(chain.chain(), chain.organizer(), *network,
+                domain::config::network::regtest,
+                [](std::string const& reason) { FAIL("sync failed: " << reason); },
+                node::sync::node_header_walk_timing, submissions.get()),
+            ::asio::use_future);
+
+        reader = std::make_unique<crpc::chain_reader>(chain.chain());
+        rpc_cfg.enabled = true;
+        rpc_cfg.port = 0;
+        rpc_cfg.user = test_user;
+        rpc_cfg.password = test_password;
+        crpc::server_options options;
+        options.work_changes = &changes.subscribe();
+        options.on_listening = [this](uint16_t bound) { listening.set_value(bound); };
+        server = std::make_unique<crpc::server>(rpc_cfg, *reader, pool.get_executor(), options);
+
+        // Start work_changes after subscribing and before running the server.
+        changes_done = ::asio::co_spawn(pool, changes.run(chain.chain()), ::asio::use_future);
+        server_done = ::asio::co_spawn(pool, server->run(), ::asio::use_future);
+
+        auto ready = listening.get_future();
+        REQUIRE(ready.wait_for(10s) == std::future_status::ready);
+        port = ready.get();
+    }
+
+    ~real_mining_node() {
+        if (server) {
+            server->stop();
+            if (server_done.valid()) (void)server_done.wait_for(15s);
+        }
+        changes.stop();
+        if (changes_done.valid()) (void)changes_done.wait_for(10s);
+        if (network) {
+            network->stop();
+            if (sync_done.valid()) (void)sync_done.wait_for(15s);
+        }
+        server.reset();
+        reader.reset();
+        network.reset();
+        pool.join();
+    }
+
+    ::asio::thread_pool pool;
+    std::shared_ptr<blockchain::block_submission_channel> submissions;
+    test::chain_fixture chain;
+    std::vector<domain::chain::block> trunk;
+    node::mining::work_changes changes;
+    kth::network::settings p2p_cfg;
+    node::rpc_settings rpc_cfg;
+    std::unique_ptr<node::p2p_node> network;
+    std::unique_ptr<crpc::chain_reader> reader;
+    std::unique_ptr<crpc::server> server;
+    std::promise<uint16_t> listening;
+    std::future<void> sync_done;
+    std::future<void> changes_done;
+    std::future<void> server_done;
+    uint16_t port{0};
+};
+
+} // namespace
+
+TEST_CASE("capnp rpc createNewBlock, getTransactions and submitSolution round-trip fields and limits", "[capnp rpc][capnp mining]") {
+    std::atomic<uint64_t> seen_tx_id{0};
+    std::atomic<uint64_t> seen_sol_id{0};
+    uint32_t seen_version = 0;
+    uint32_t seen_timestamp = 0;
+    uint32_t seen_nonce = 0;
+    data_chunk seen_coinbase;
+
+    crpc::limits limits;
+    limits.max_payload_bytes = 10;
+    harness node(limits, [&](fake_reader& reader) {
+        reader.create_template = [] {
+            return crpc::created_template{7, sample_next_block(true), {filled(0x41), filled(0x42)}};
+        };
+        reader.template_txs = [&](uint64_t id) {
+            seen_tx_id = id;
+            crpc::template_transactions out;
+            out.transactions.push_back({data_chunk(5, 1), filled(0x31), {}, 100, 1});
+            out.transactions.push_back({data_chunk(5, 2), filled(0x32), {1}, 200, 2});
+            return out;
+        };
+        reader.submit_sol = [&](uint64_t id, crpc::solution_submission const& sol) {
+            seen_sol_id = id;
+            seen_version = sol.version;
+            seen_timestamp = sol.timestamp;
+            seen_nonce = sol.nonce;
+            seen_coinbase = sol.coinbase;
+            return crpc::submitted_block{filled(0x88), crpc::block_verdict::accepted, ""};
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+
+    auto created = env.wait(chain.createNewBlockRequest().send());
+    REQUIRE(created.getResult().isOk());
+    auto ok = created.getResult().getOk();
+    CHECK(ok.getNextBlock().getHeight() == 801u);
+    REQUIRE(ok.getMerkleBranch().size() == 2u);
+    CHECK(vector_of(ok.getMerkleBranch()[0]) == std::vector<uint8_t>(32, 0x41));
+    auto tmpl = ok.getTemplate();
+
+    // 10 bytes fits max_payload_bytes = 10.
+    auto txs = env.wait(tmpl.getTransactionsRequest().send());
+    REQUIRE(txs.getResult().isOk());
+    REQUIRE(txs.getResult().getOk().size() == 2u);
+    CHECK(seen_tx_id == 7u);
+    CHECK(vector_of(txs.getResult().getOk()[0].getWire()) == std::vector<uint8_t>(5, 1));
+    CHECK(txs.getResult().getOk()[1].getDepends().size() == 1u);
+
+    auto sol = tmpl.submitSolutionRequest();
+    sol.setVersion(0x20000000u);
+    sol.setTimestamp(1700u);
+    sol.setNonce(99u);
+    data_chunk const cb{0xaa, 0xbb, 0xcc};
+    sol.setCoinbase(kj::arrayPtr(cb.data(), cb.size()));
+    auto sub = env.wait(sol.send());
+    REQUIRE(sub.getResult().isOk());
+    CHECK(sub.getResult().getOk().getVerdict() == v1::BlockVerdict::ACCEPTED);
+    CHECK(seen_sol_id == 7u);
+    CHECK(seen_version == 0x20000000u);
+    CHECK(seen_timestamp == 1700u);
+    CHECK(seen_nonce == 99u);
+    CHECK(seen_coinbase == cb);
+
+    // 11 bytes exceeds max_payload_bytes = 10.
+    crpc::limits tight;
+    tight.max_payload_bytes = 9;
+    harness small(tight, [](fake_reader& reader) {
+        reader.create_template = [] {
+            return crpc::created_template{1, sample_next_block(false), {}};
+        };
+        reader.template_txs = [](uint64_t) {
+            crpc::template_transactions out;
+            out.transactions.push_back({data_chunk(5, 1), filled(0x31), {}, 0, 0});
+            out.transactions.push_back({data_chunk(5, 2), filled(0x32), {}, 0, 0});
+            return out;
+        };
+    });
+    client c2(env, small.port());
+    auto tmpl2 = env.wait(c2.chain().createNewBlockRequest().send()).getResult().getOk().getTemplate();
+    auto refused = env.wait(tmpl2.getTransactionsRequest().send());
+    REQUIRE(refused.getResult().isError());
+    CHECK(refused.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
+}
+
+TEST_CASE("capnp rpc waitNext uses its own waiter pool and handles next, timedOut, cancel and stop", "[capnp rpc][capnp mining]") {
+    crpc::limits limits;
+    limits.max_in_flight = 1;
+    limits.max_in_flight_per_connection = 1;
+    limits.max_waiters = 1;
+    limits.max_waiters_per_connection = 1;
+
+    std::atomic<int> wait_running{0};
+    std::atomic<int> wait_cancelled{0};
+    std::atomic<bool> block_wait{true};
+    harness node(limits, [&](fake_reader& reader) {
+        reader.create_template = [] {
+            return crpc::created_template{1, sample_next_block(false), {}};
+        };
+        reader.wait_next = [&](uint64_t, crpc::wait_next_options const& opts,
+                node::mining::work_bell*) -> ::asio::awaitable<crpc::result<crpc::wait_next_outcome>> {
+            if (block_wait.load()) {
+                ++wait_running;
+                reader.changed();
+                struct leave {
+                    std::atomic<int>& running;
+                    fake_reader& reader;
+                    ~leave() { --running; reader.changed(); }
+                } guard{wait_running, reader};
+                try {
+                    co_await reader.gate.async_receive(::asio::use_awaitable);
+                } catch (std::system_error const&) {
+                    ++wait_cancelled;
+                    reader.changed();
+                    throw;
+                }
+            }
+            if (opts.timeout_ms == 1) {
+                co_return crpc::wait_next_outcome{std::nullopt};
+            }
+            auto next = sample_next_block(true);
+            next.height = 802u;
+            co_return crpc::wait_next_outcome{crpc::created_template{2, next, {filled(0x99)}}};
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+    auto tmpl = env.wait(chain.createNewBlockRequest().send()).getResult().getOk().getTemplate();
+
+    {
+        auto req = tmpl.waitNextRequest();
+        req.getOptions().setTimeoutMs(5000);
+        auto parked = req.send();
+        REQUIRE(eventually(env, node.reader, [&] { return wait_running == 1; }));
+
+        // Second waitNext hits max_waiters, while regular calls (getChainInfo & submitSolution) proceed.
+        auto busy_wait = env.wait(tmpl.waitNextRequest().send());
+        REQUIRE(busy_wait.getResult().isError());
+        CHECK(busy_wait.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
+
+        CHECK(env.wait(chain.getChainInfoRequest().send()).getResult().isOk());
+        CHECK(env.wait(tmpl.submitSolutionRequest().send()).getResult().isOk());
+    }   // dropped promise cancels owner-strand wait and frees waiter slot
+
+    REQUIRE(eventually(env, node.reader, [&] { return wait_cancelled == 1 && wait_running == 0; }));
+
+    // Cancel unwinds fake_reader::wait_next before run_operation's completion
+    // handler runs shared.release_waiter() on the owner strand, so flush the
+    // owner strand via a lightweight read and retry if still draining.
+    (void)env.wait(chain.getChainInfoRequest().send());
+    block_wait = false;
+    {
+        bool timed_out = false;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            auto req = tmpl.waitNextRequest();
+            req.getOptions().setTimeoutMs(1);
+            auto resp = env.wait(req.send());
+            if (resp.getResult().isError() &&
+                resp.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED) {
+                env.sleep(5ms);
+                continue;
+            }
+            timed_out = resp.getResult().isTimedOut();
+            break;
+        }
+        CHECK(timed_out);
+    }
+    {
+        bool got_next = false;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            auto req = tmpl.waitNextRequest();
+            req.getOptions().setTimeoutMs(500);
+            auto resp = env.wait(req.send());
+            if (resp.getResult().isError() &&
+                resp.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED) {
+                env.sleep(5ms);
+                continue;
+            }
+            REQUIRE(resp.getResult().isNext());
+            CHECK(resp.getResult().getNext().getNextBlock().getHeight() == 802u);
+            REQUIRE(resp.getResult().getNext().getMerkleBranch().size() == 1u);
+            got_next = true;
+            break;
+        }
+        REQUIRE(got_next);
+    }
+
+    // Blocking again then calling stop() unwinds the parked waitNext promptly.
+    (void)env.wait(chain.getChainInfoRequest().send());
+    block_wait = true;
+    auto parked = tmpl.waitNextRequest().send();
+    REQUIRE(eventually(env, node.reader, [&] { return wait_running == 1; }));
+    REQUIRE(node.stop_and_join());
+    CHECK(wait_running == 0);
+}
+
+TEST_CASE("capnp rpc bounds held MiningTemplate capabilities and releases them on drop and disconnect", "[capnp rpc][capnp mining]") {
+    crpc::limits limits;
+    limits.max_templates = 3;
+    limits.max_templates_per_connection = 2;
+
+    std::atomic<uint64_t> next_id{1};
+    harness node(limits, [&](fake_reader& reader) {
+        reader.create_template = [&] {
+            return crpc::created_template{next_id.fetch_add(1), sample_next_block(false), {}};
+        };
+    });
+    kj_env env;
+    client a(env, node.port());
+    auto chain_a = a.chain();
+
+    auto t1 = env.wait(chain_a.createNewBlockRequest().send()).getResult().getOk().getTemplate();
+    auto t2 = env.wait(chain_a.createNewBlockRequest().send()).getResult().getOk().getTemplate();
+    // Third on the same connection hits max_templates_per_connection.
+    auto refused_a = env.wait(chain_a.createNewBlockRequest().send());
+    REQUIRE(refused_a.getResult().isError());
+    CHECK(refused_a.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
+
+    {
+        client b(env, node.port());
+        auto chain_b = b.chain();
+        auto t3 = env.wait(chain_b.createNewBlockRequest().send()).getResult().getOk().getTemplate();
+        // Global max_templates = 3 is now full even for connection B.
+        auto refused_b = env.wait(chain_b.createNewBlockRequest().send());
+        REQUIRE(refused_b.getResult().isError());
+        CHECK(refused_b.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
+    }   // connection B closed: t3 is released
+    REQUIRE(eventually(env, node.reader, [&] { return node.reader.released_count >= 1u; }));
+
+    // Drop t1 on connection A: releases its slot so A can allocate again.
+    t1 = nullptr;
+    (void)env.wait(chain_a.getChainInfoRequest().send());
+    REQUIRE(eventually(env, node.reader, [&] { return node.reader.released_count >= 2u; }));
+
+    auto t4 = env.wait(chain_a.createNewBlockRequest().send());
+    CHECK(t4.getResult().isOk());
+    CHECK(node.stop_and_join());
+}
+
+TEST_CASE("capnp rpc createNewBlock and submitSolution mine onto a real chain", "[capnp rpc][capnp mining]") {
+    real_mining_node node("capnp_real_mining", /*seed_blocks*/ 1);
+    kj_env env;
+    client c(env, node.port);
+    auto chain = c.chain();
+
+    auto created = env.wait(chain.createNewBlockRequest().send());
+    REQUIRE(created.getResult().isOk());
+    auto ok = created.getResult().getOk();
+    auto next = ok.getNextBlock();
+    REQUIRE(next.getHeight() == 2u);
+    REQUIRE(hash_of(next.getPreviousBlockHash()) == node.trunk.back().hash());
+    CHECK(ok.getMerkleBranch().size() == 0u);
+
+    auto tmpl = ok.getTemplate();
+    auto txs = env.wait(tmpl.getTransactionsRequest().send());
+    REQUIRE(txs.getResult().isOk());
+    CHECK(txs.getResult().getOk().size() == 0u);
+
+    auto submit_sol = [&](uint32_t version, uint32_t ts, uint32_t nonce, data_chunk const& cb) {
+        auto req = tmpl.submitSolutionRequest();
+        req.setVersion(version);
+        req.setTimestamp(ts);
+        req.setNonce(nonce);
+        req.setCoinbase(kj::arrayPtr(cb.data(), cb.size()));
+        return env.wait(req.send());
+    };
+
+    // Malformed / non-coinbase bytes return invalidArgument.
+    {
+        auto resp = submit_sol(next.getVersion(), next.getCurrentTime(), 0, data_chunk{0x01, 0x02});
+        REQUIRE(resp.getResult().isError());
+        CHECK(resp.getResult().getError().getCode() == v1::ErrorCode::INVALID_ARGUMENT);
+    }
+
+    auto const cb = test::coinbase_tx(2, 11, next.getCoinbaseValue());
+    auto const cb_wire = to_data_chunk(cb, /*wire*/ true);
+
+    // Nonce whose header hash misses the target is rejected as high-hash.
+    uint32_t const good_nonce = solve_nonce(next, cb.hash(), {}, next.getCurrentTime());
+    uint32_t bad_nonce = good_nonce + 1;
+    auto const prev_hash = hash_of(next.getPreviousBlockHash());
+    auto const merkle = node::mining::coinbase_merkle_root(cb.hash(), {});
+    for (;; ++bad_nonce) {
+        domain::chain::header h{next.getVersion(), prev_hash, merkle, next.getCurrentTime(),
+            next.getBits(), bad_nonce};
+        if ( ! h.is_valid_proof_of_work(domain::chain::hash(h), false)) {
+            break;
+        }
+    }
+    {
+        auto resp = submit_sol(next.getVersion(), next.getCurrentTime(), bad_nonce, cb_wire);
+        REQUIRE(resp.getResult().isOk());
+        CHECK(resp.getResult().getOk().getVerdict() == v1::BlockVerdict::REJECTED);
+        CHECK(std::string(resp.getResult().getOk().getReason().cStr()) == "high-hash");
+    }
+
+    // Overclaiming coinbase with valid PoW is rejected as bad-cb-amount.
+    {
+        auto const greedy = test::coinbase_tx(2, 12, next.getCoinbaseValue() + 1);
+        uint32_t const greedy_nonce = solve_nonce(next, greedy.hash(), {}, next.getCurrentTime());
+        auto resp = submit_sol(next.getVersion(), next.getCurrentTime(), greedy_nonce,
+            to_data_chunk(greedy, /*wire*/ true));
+        REQUIRE(resp.getResult().isOk());
+        CHECK(resp.getResult().getOk().getVerdict() == v1::BlockVerdict::REJECTED);
+        CHECK(std::string(resp.getResult().getOk().getReason().cStr()) == "bad-cb-amount");
+    }
+
+    // Valid solution is accepted and advances the tip; re-submitting it is duplicate.
+    auto accepted = submit_sol(next.getVersion(), next.getCurrentTime(), good_nonce, cb_wire);
+    REQUIRE(accepted.getResult().isOk());
+    CHECK(accepted.getResult().getOk().getVerdict() == v1::BlockVerdict::ACCEPTED);
+    auto const mined_hash = hash_of(accepted.getResult().getOk().getHash());
+    REQUIRE(node.chain.chain().chain_view()->tip_hash == mined_hash);
+    REQUIRE(node.chain.chain().chain_view()->connected_tip_height == 2u);
+
+    auto duplicate = submit_sol(next.getVersion(), next.getCurrentTime(), good_nonce, cb_wire);
+    REQUIRE(duplicate.getResult().isOk());
+    CHECK(duplicate.getResult().getOk().getVerdict() == v1::BlockVerdict::DUPLICATE);
+}
+
+TEST_CASE("capnp rpc waitNext wakes on tip and obeys +/-1 satoshi mempool feeThreshold on a real chain", "[capnp rpc][capnp mining]") {
+    real_mining_node node("capnp_real_wait_next", /*seed_blocks*/ 100);
+    kj_env env;
+    client c(env, node.port);
+    auto chain = c.chain();
+
+    auto created = env.wait(chain.createNewBlockRequest().send());
+    REQUIRE(created.getResult().isOk());
+    auto nb0 = created.getResult().getOk().getNextBlock();
+    REQUIRE(nb0.getHeight() == 101u);
+    auto t0 = created.getResult().getOk().getTemplate();
+
+    // No changes within timeout -> timedOut.
+    {
+        auto req = t0.waitNextRequest();
+        req.getOptions().setTimeoutMs(60);
+        req.getOptions().setMinMempoolWaitMs(0);
+        req.getOptions().setFeeThreshold(0);
+        auto resp = env.wait(req.send());
+        CHECK(resp.getResult().isTimedOut());
+    }
+
+    // New tip wakes waitNext immediately even with minMempoolWaitMs = 60s and max feeThreshold.
+    v1::MiningTemplate::Client t1 = t0;
+    {
+        auto wait_req = t0.waitNextRequest();
+        wait_req.getOptions().setTimeoutMs(10000);
+        wait_req.getOptions().setMinMempoolWaitMs(60000);
+        wait_req.getOptions().setFeeThreshold(std::numeric_limits<uint64_t>::max());
+        auto parked_wait = wait_req.send();
+
+        auto const cb = test::coinbase_tx(101, 21, nb0.getCoinbaseValue());
+        uint32_t const nonce = solve_nonce(nb0, cb.hash(), {}, nb0.getCurrentTime());
+        auto sub_req = t0.submitSolutionRequest();
+        sub_req.setVersion(nb0.getVersion());
+        sub_req.setTimestamp(nb0.getCurrentTime());
+        sub_req.setNonce(nonce);
+        auto const cb_wire = to_data_chunk(cb, /*wire*/ true);
+        sub_req.setCoinbase(kj::arrayPtr(cb_wire.data(), cb_wire.size()));
+        auto sub_resp = env.wait(sub_req.send());
+        REQUIRE(sub_resp.getResult().isOk());
+        REQUIRE(sub_resp.getResult().getOk().getVerdict() == v1::BlockVerdict::ACCEPTED);
+        auto const block101_hash = hash_of(sub_resp.getResult().getOk().getHash());
+
+        auto wait_resp = env.wait(kj::mv(parked_wait));
+        REQUIRE(wait_resp.getResult().isNext());
+        auto next1 = wait_resp.getResult().getNext();
+        CHECK(next1.getNextBlock().getHeight() == 102u);
+        CHECK(hash_of(next1.getNextBlock().getPreviousBlockHash()) == block101_hash);
+        t1 = next1.getTemplate();
+    }
+
+    // Admit a mempool transaction paying exact fee F = 1500 satoshis, and pin
+    // +/-1 satoshi around F on feeThreshold.
+    constexpr uint64_t exact_fee = 1500;
+    auto const flags = node.chain.chain().chain_settings().enabled_flags();
+    auto const& matured_cb = node.trunk.front().transactions().front();
+    auto const spend = test::spend_p2pkh(matured_cb, 0, matured_cb.outputs()[0].value() - exact_fee, flags);
+    auto const spend_wire = to_data_chunk(spend, /*wire*/ true);
+    REQUIRE(env.wait(submit_request(chain, spend_wire).send()).getResult().isOk());
+    REQUIRE(node.chain.chain().mempool_ref().contains(spend.hash()));
+
+    // F + 1 does not wake.
+    {
+        auto req = t1.waitNextRequest();
+        req.getOptions().setTimeoutMs(100);
+        req.getOptions().setMinMempoolWaitMs(0);
+        req.getOptions().setFeeThreshold(exact_fee + 1);
+        CHECK(env.wait(req.send()).getResult().isTimedOut());
+    }
+
+    // UINT64_MAX ignores mempool changes (tip-only).
+    {
+        auto req = t1.waitNextRequest();
+        req.getOptions().setTimeoutMs(100);
+        req.getOptions().setMinMempoolWaitMs(0);
+        req.getOptions().setFeeThreshold(std::numeric_limits<uint64_t>::max());
+        CHECK(env.wait(req.send()).getResult().isTimedOut());
+    }
+
+    // Exact feeThreshold = F wakes and delivers the template containing `spend`.
+    auto req_ok = t1.waitNextRequest();
+    req_ok.getOptions().setTimeoutMs(5000);
+    req_ok.getOptions().setMinMempoolWaitMs(0);
+    req_ok.getOptions().setFeeThreshold(exact_fee);
+    auto wake_resp = env.wait(req_ok.send());
+    REQUIRE(wake_resp.getResult().isNext());
+    auto next2 = wake_resp.getResult().getNext();
+    auto nb2 = next2.getNextBlock();
+    CHECK(nb2.getHeight() == 102u);
+    CHECK(nb2.getCoinbaseValue() == domain::chain::block::subsidy(102u, false) + exact_fee);
+    REQUIRE(next2.getMerkleBranch().size() == 1u);
+    std::vector<hash_digest> branch2{hash_of(next2.getMerkleBranch()[0])};
+
+    auto t2 = next2.getTemplate();
+    auto txs2 = env.wait(t2.getTransactionsRequest().send());
+    REQUIRE(txs2.getResult().isOk());
+    REQUIRE(txs2.getResult().getOk().size() == 1u);
+    CHECK(hash_of(txs2.getResult().getOk()[0].getHash()) == spend.hash());
+    CHECK(txs2.getResult().getOk()[0].getFee() == exact_fee);
+
+    // Solve and submit t2 through MiningTemplate.submitSolution; confirm `spend`.
+    auto const cb2 = test::coinbase_tx(102, 22, nb2.getCoinbaseValue());
+    uint32_t const nonce2 = solve_nonce(nb2, cb2.hash(), branch2, nb2.getCurrentTime());
+    auto sub2_req = t2.submitSolutionRequest();
+    sub2_req.setVersion(nb2.getVersion());
+    sub2_req.setTimestamp(nb2.getCurrentTime());
+    sub2_req.setNonce(nonce2);
+    auto const cb2_wire = to_data_chunk(cb2, /*wire*/ true);
+    sub2_req.setCoinbase(kj::arrayPtr(cb2_wire.data(), cb2_wire.size()));
+    auto sub2_resp = env.wait(sub2_req.send());
+    REQUIRE(sub2_resp.getResult().isOk());
+    CHECK(sub2_resp.getResult().getOk().getVerdict() == v1::BlockVerdict::ACCEPTED);
+    CHECK( ! node.chain.chain().mempool_ref().contains(spend.hash()));
 }

@@ -35,6 +35,7 @@
 #include <asio/cancellation_signal.hpp>
 #include <asio/cancellation_state.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/experimental/awaitable_operators.hpp>
 #include <asio/ip/address.hpp>
 #include <asio/strand.hpp>
 #include <asio/this_coro.hpp>
@@ -179,6 +180,13 @@ struct server::impl {
         , shared(owner, this->options.limits)
     {
         shared.on_connection_released = this->options.on_connection_released;
+        shared.release_template = [this](uint64_t id) {
+            ::asio::post(owner, [this, id] {
+                this->handlers.release_template(id);
+                shared.pending_releases.fetch_sub(1, std::memory_order_acq_rel);
+                if (stopping) (void)shared.post(wake_msg{});
+            });
+        };
     }
 
     // The KJ thread can only end once told to; this keeps destruction from
@@ -193,6 +201,7 @@ struct server::impl {
         ::asio::cancellation_signal signal;
         bool cancelled = false;
         bool block = false;
+        bool waiter = false;
     };
 
     ::asio::awaitable<void> run_owned();
@@ -214,6 +223,8 @@ struct server::impl {
     boost::unordered_flat_map<uint64_t, std::unique_ptr<entry>> active;
     size_t block_reads = 0;
     bool stopping = false;
+    mining::work_bell work_bell;
+    mining::doorbell work_watch_ends{1};
     // Set when the KJ thread has finished with every KJ object, posted here
     // by it, with the error that ended it.
     bool kj_exited = false;
@@ -224,6 +235,7 @@ void server::impl::begin_shutdown() {
     if (stopping) return;
     stopping = true;
     shared.stop.request_stop();
+    work_watch_ends.close();
     // Cancel each operation at its owner. Whatever cannot be interrupted ends on
     // its own and is joined in run_owned.
     for (auto& [id, running] : active) {
@@ -262,6 +274,42 @@ void server::impl::begin_shutdown() {
                 case op_kind::submit_block_light:
                     answer = to_reply(co_await handlers.submit_block_light(request.payload, request.job_id));
                     break;
+                case op_kind::create_new_block: {
+                    auto created = co_await handlers.create_new_block();
+                    if (created) {
+                        auto const id = created->id;
+                        answer = reply{std::in_place_type<owned_template>, std::move(*created),
+                            owner_template_guard{id, &shared}};
+                    } else {
+                        answer = reply{std::move(created.error())};
+                    }
+                    break;
+                }
+                case op_kind::template_transactions:
+                    answer = to_reply(co_await handlers.get_template_transactions(request.template_id));
+                    break;
+                case op_kind::wait_next_template: {
+                    auto waited = co_await handlers.wait_next_template(
+                        request.template_id, request.wait_options,
+                        options.work_changes != nullptr ? &work_bell : nullptr);
+                    if (waited) {
+                        std::optional<owned_template> next;
+                        if (waited->next) {
+                            auto const id = waited->next->id;
+                            next.emplace(owned_template{std::move(*waited->next),
+                                owner_template_guard{id, &shared}});
+                        }
+                        answer = reply{std::in_place_type<owned_wait_next>, std::move(next)};
+                    } else {
+                        answer = reply{std::move(waited.error())};
+                    }
+                    break;
+                }
+                case op_kind::submit_solution:
+                    answer = to_reply(co_await handlers.submit_solution(request.template_id,
+                        solution_submission{request.version, request.timestamp, request.nonce,
+                            std::move(request.payload)}));
+                    break;
             }
         } catch (std::exception const& error) {
             // Asio operations report cancellation with their own codes
@@ -283,7 +331,8 @@ void server::impl::begin_shutdown() {
         using type = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<type, block_data> || std::is_same_v<type, transaction_data>) {
             return value.wire.size();
-        } else if constexpr (std::is_same_v<type, full_template>) {
+        } else if constexpr (std::is_same_v<type, full_template> ||
+                             std::is_same_v<type, template_transactions>) {
             size_t total = 0;
             for (auto const& tx : value.transactions) {
                 total += tx.wire.size();
@@ -304,11 +353,17 @@ void server::impl::begin_shutdown() {
 }
 
 void server::impl::finish(uint64_t id, std::exception_ptr error) {
+    bool waiter = false;
     if (auto const found = active.find(id); found != active.end()) {
         if (found->second->block) --block_reads;
+        waiter = found->second->waiter;
         active.erase(found);
     }
-    shared.release();
+    if (waiter) {
+        shared.release_waiter();
+    } else {
+        shared.release();
+    }
     if (error) {
         try {
             std::rethrow_exception(error);
@@ -327,10 +382,18 @@ void server::impl::handle(command&& message) {
     std::visit([this](auto&& value) {
         using type = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<type, request_msg>) {
+            bool const waiter = value.kind == op_kind::wait_next_template;
+            auto const release_admission = [&] {
+                if (waiter) {
+                    shared.release_waiter();
+                } else {
+                    shared.release();
+                }
+            };
             if (stopping) {
                 // Admitted just before shutdown: answer, never start.
                 value.done->fulfill(reply{failure{status::unavailable, "node is stopping"}});
-                shared.release();
+                release_admission();
                 return;
             }
             // A body can be tens of megabytes, read on the chain's pool, which
@@ -339,12 +402,13 @@ void server::impl::handle(command&& message) {
             if (block && block_reads >= options.limits.max_block_reads) {
                 value.done->fulfill(reply{failure{status::resource_exhausted,
                     "too many blocks are being read; retry later"}});
-                shared.release();
+                release_admission();
                 return;
             }
             auto const id = value.id;
             auto running = std::make_unique<entry>();
             running->block = block;
+            running->waiter = waiter;
             if (block) ++block_reads;
             auto* raw = running.get();
             active.emplace(id, std::move(running));
@@ -414,7 +478,8 @@ void server::impl::handle(command&& message) {
     std::exception_ptr failure_ptr;
     bool reported = false;
     auto const done = [&] {
-        return stopping && active.empty() && kj_exited;
+        return stopping && active.empty() && kj_exited &&
+            shared.pending_releases.load(std::memory_order_acquire) == 0;
     };
     auto const check = [&] {
         if (shared.stop.stop_requested()) begin_shutdown();
@@ -429,28 +494,39 @@ void server::impl::handle(command&& message) {
         }
     };
 
-    try {
-        for (;;) {
-            check();
-            if (done()) break;
-            auto message = co_await shared.mailbox.async_receive(::asio::use_awaitable);
-            handle(std::move(message));
+    auto receive_loop = [&]() -> ::asio::awaitable<void> {
+        try {
+            for (;;) {
+                check();
+                if (done()) break;
+                auto message = co_await shared.mailbox.async_receive(::asio::use_awaitable);
+                handle(std::move(message));
+            }
+        } catch (...) {
+            failure_ptr = std::current_exception();
         }
-    } catch (...) {
-        failure_ptr = std::current_exception();
-    }
 
-    // Past this point nothing may abandon the join: cancellation of this
-    // coroutine is ignored and every wait below is for work that is finishing.
-    begin_shutdown();
-    if ( ! done()) {
-        co_await ::asio::this_coro::reset_cancellation_state(::asio::disable_cancellation());
-        for (;;) {
-            check();
-            if (done()) break;
-            auto message = co_await shared.mailbox.async_receive(::asio::use_awaitable);
-            handle(std::move(message));
+        // Past this point nothing may abandon the join: cancellation of this
+        // coroutine is ignored and every wait below is for work that is finishing.
+        begin_shutdown();
+        if ( ! done()) {
+            co_await ::asio::this_coro::reset_cancellation_state(::asio::disable_cancellation());
+            for (;;) {
+                check();
+                if (done()) break;
+                auto message = co_await shared.mailbox.async_receive(::asio::use_awaitable);
+                handle(std::move(message));
+            }
         }
+    };
+    auto ring_work = [&]() -> ::asio::awaitable<void> {
+        if (options.work_changes != nullptr) {
+            co_await mining::ring_on_work_changes(*options.work_changes, work_bell, work_watch_ends);
+        }
+    };
+    {
+        using namespace ::asio::experimental::awaitable_operators;
+        co_await (receive_loop() && ring_work());
     }
 
     // The KJ thread has destroyed every KJ object and is returning; this wait is

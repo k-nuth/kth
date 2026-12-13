@@ -178,23 +178,37 @@ void set_next_block(v1::BlockTemplate::Builder out, next_block const& block) {
     }
 }
 
+void fill_template_txs(capnp::List<v1::TemplateTransaction>::Builder out,
+    std::vector<template_transaction> const& txs) {
+    for (size_t i = 0; i < txs.size(); ++i) {
+        auto const& tx = txs[i];
+        auto entry = out[unsigned(i)];
+        set_data(entry.initWire(tx.wire.size()), tx.wire);
+        set_hash(entry.initHash(hash_size), tx.hash);
+        auto depends = entry.initDepends(unsigned(tx.depends.size()));
+        for (size_t j = 0; j < tx.depends.size(); ++j) {
+            depends.set(unsigned(j), tx.depends[j]);
+        }
+        entry.setFee(tx.fee);
+        entry.setSigchecks(tx.sigchecks);
+    }
+}
+
 void fill(v1::FullTemplateResult::Builder out, reply const& answer) {
     if (auto const* full = std::get_if<full_template>(&answer)) {
         auto ok = out.initOk();
         set_next_block(ok.initNextBlock(), full->block);
-        auto txs = ok.initTransactions(unsigned(full->transactions.size()));
-        for (size_t i = 0; i < full->transactions.size(); ++i) {
-            auto const& tx = full->transactions[i];
-            auto entry = txs[unsigned(i)];
-            set_data(entry.initWire(tx.wire.size()), tx.wire);
-            set_hash(entry.initHash(hash_size), tx.hash);
-            auto depends = entry.initDepends(unsigned(tx.depends.size()));
-            for (size_t j = 0; j < tx.depends.size(); ++j) {
-                depends.set(unsigned(j), tx.depends[j]);
-            }
-            entry.setFee(tx.fee);
-            entry.setSigchecks(tx.sigchecks);
-        }
+        fill_template_txs(ok.initTransactions(unsigned(full->transactions.size())), full->transactions);
+    } else if (auto const* error = std::get_if<failure>(&answer)) {
+        set_error(out.initError(), *error);
+    } else {
+        set_error(out.initError(), unexpected_reply());
+    }
+}
+
+void fill(v1::TemplateTransactionsResult::Builder out, reply const& answer) {
+    if (auto const* txs = std::get_if<template_transactions>(&answer)) {
+        fill_template_txs(out.initOk(unsigned(txs->transactions.size())), txs->transactions);
     } else if (auto const* error = std::get_if<failure>(&answer)) {
         set_error(out.initError(), *error);
     } else {
@@ -257,6 +271,8 @@ struct conn_state : kj::Refcounted {
     credentials const& creds;
     kj::Timer& timer;
     size_t in_flight = 0;
+    size_t waiters_in_flight = 0;
+    size_t templates_held = 0;
     size_t login_failures = 0;
     bool authenticated = false;
     bool closing = false;
@@ -276,10 +292,10 @@ struct conn_state : kj::Refcounted {
 // it before the answer arrived is the cancellation signal: the client dropped
 // the call, the connection closed, or the transport is shutting down.
 struct call_guard {
-    call_guard(bridge& shared, kj::Own<conn_state> conn, uint64_t id)
-        : shared(shared), conn(kj::mv(conn)), id(id) {}
+    call_guard(bridge& shared, kj::Own<conn_state> conn, uint64_t id, bool waiter)
+        : shared(shared), conn(kj::mv(conn)), id(id), is_waiter(waiter) {}
     ~call_guard() {
-        --conn->in_flight;
+        --(is_waiter ? conn->waiters_in_flight : conn->in_flight);
         if ( ! answered) {
             // A full mailbox only loses the early cancel; the owner still ends
             // the operation, and cancels everything left on shutdown.
@@ -289,8 +305,203 @@ struct call_guard {
     bridge& shared;
     kj::Own<conn_state> conn;
     uint64_t id;
+    bool is_waiter = false;
     bool answered = false;
 };
+
+struct template_reservation {
+    explicit template_reservation(kj::Own<conn_state> conn)
+        : conn(kj::mv(conn)) {}
+    ~template_reservation() {
+        if (held) {
+            --conn->templates_held;
+            conn->shared.release_template_slot();
+        }
+    }
+    bool try_acquire() {
+        auto const& lim = conn->shared.lim;
+        if (conn->templates_held >= lim.max_templates_per_connection ||
+            ! conn->shared.try_admit_template()) {
+            return false;
+        }
+        ++conn->templates_held;
+        held = true;
+        return true;
+    }
+    void release_ownership() noexcept { held = false; }
+
+    kj::Own<conn_state> conn;
+    bool held = false;
+};
+
+template <typename Deliver>
+kj::Promise<void> submit_call(conn_state& conn, request_msg request, bool is_waiter,
+    Deliver deliver) {
+    auto const& lim = conn.shared.lim;
+    auto reject = [&](failure const& why) {
+        deliver(reply{why});
+        return kj::READY_NOW;
+    };
+
+    // Answers count against the transport until their clients read them: a
+    // client that asks and never reads would otherwise grow them without
+    // bound. Past the bound, nothing more is answered until they drain.
+    if (conn.transport.queued_bytes() >= lim.max_queued_bytes) {
+        return reject({status::resource_exhausted,
+            "answers are waiting for their clients to read them; retry later"});
+    }
+    auto& conn_count = is_waiter ? conn.waiters_in_flight : conn.in_flight;
+    auto const conn_limit = is_waiter ? lim.max_waiters_per_connection : lim.max_in_flight_per_connection;
+    bool admitted = false;
+    if (conn_count < conn_limit) {
+        admitted = is_waiter ? conn.shared.try_admit_waiter() : conn.shared.try_admit();
+    }
+    if ( ! admitted) {
+        return reject({status::resource_exhausted,
+            is_waiter ? "too many template waiters in flight; retry later"
+                      : "too many calls in flight; retry later"});
+    }
+
+    auto paf = kj::newPromiseAndCrossThreadFulfiller<reply>();
+    auto const id = conn.shared.next_id++;
+    ++conn_count;
+    auto guard = kj::heap<call_guard>(conn.shared, kj::addRef(conn), id, is_waiter);
+    request.id = id;
+    request.done = kj::mv(paf.fulfiller);
+
+    if ( ! conn.shared.post(std::move(request))) {
+        // The mailbox holds a request and a cancel per admitted call, but a
+        // cancel for a call answered a moment ago can still be in it: then
+        // this call is refused rather than queued.
+        if (is_waiter) conn.shared.release_waiter();
+        else conn.shared.release();
+        guard->answered = true;
+        return reject({status::unavailable, "node is busy; retry later"});
+    }
+
+    auto* raw = guard.get();
+    return kj::mv(paf.promise).then([raw, deliver = kj::mv(deliver)](reply&& answer) mutable {
+        raw->answered = true;
+        deliver(std::move(answer));
+    }).attach(kj::mv(guard));
+}
+
+template <typename SetError, typename Deliver>
+kj::Promise<void> submit_with_template(conn_state& conn, request_msg request, bool is_waiter,
+    SetError set_err, Deliver deliver) {
+    auto reserved = kj::heap<template_reservation>(kj::addRef(conn));
+    if ( ! reserved->try_acquire()) {
+        set_err(failure{status::resource_exhausted, "too many templates held; retry later"});
+        return kj::READY_NOW;
+    }
+    auto* raw_res = reserved.get();
+    return submit_call(conn, std::move(request), is_waiter,
+        [deliver = kj::mv(deliver), raw_res](reply&& answer) mutable {
+            deliver(std::move(answer), *raw_res);
+        }).attach(kj::mv(reserved));
+}
+
+class mining_template_server final : public v1::MiningTemplate::Server {
+public:
+    mining_template_server(kj::Own<conn_state> conn, uint64_t template_id,
+        owner_template_guard guard)
+        : conn_(kj::mv(conn))
+        , template_id_(template_id)
+        , owner_guard_(std::move(guard)) {}
+
+    ~mining_template_server() noexcept {
+        --conn_->templates_held;
+        conn_->shared.release_template_slot();
+    }
+
+protected:
+    kj::Promise<void> getTransactions(GetTransactionsContext context) override {
+        request_msg req;
+        req.kind = op_kind::template_transactions;
+        req.template_id = template_id_;
+        return submit_call(*conn_, std::move(req), /*is_waiter*/ false,
+            [context](reply&& answer) mutable {
+                fill(context.getResults().initResult(), answer);
+            });
+    }
+
+    kj::Promise<void> waitNext(WaitNextContext context) override;
+
+    kj::Promise<void> submitSolution(SubmitSolutionContext context) override {
+        auto const params = context.getParams();
+        auto const coinbase = params.getCoinbase();
+        request_msg req;
+        req.kind = op_kind::submit_solution;
+        req.template_id = template_id_;
+        req.version = params.getVersion();
+        req.timestamp = params.getTimestamp();
+        req.nonce = params.getNonce();
+        req.payload = data_chunk(coinbase.begin(), coinbase.end());
+        return submit_call(*conn_, std::move(req), /*is_waiter*/ false,
+            [context](reply&& answer) mutable {
+                fill(context.getResults().initResult(), answer);
+            });
+    }
+
+private:
+    kj::Own<conn_state> conn_;
+    uint64_t template_id_;
+    owner_template_guard owner_guard_;
+};
+
+void fill_new_block(v1::NewBlock::Builder out, owned_template&& created,
+    kj::Own<conn_state> conn, template_reservation& reserved) {
+    set_next_block(out.initNextBlock(), created.tmpl.block);
+    auto branch = out.initMerkleBranch(unsigned(created.tmpl.merkle_branch.size()));
+    for (size_t i = 0; i < created.tmpl.merkle_branch.size(); ++i) {
+        set_hash(branch.init(unsigned(i), hash_size), created.tmpl.merkle_branch[i]);
+    }
+    reserved.release_ownership();
+    out.setTemplate(kj::heap<mining_template_server>(
+        kj::mv(conn), created.tmpl.id, std::move(created.guard)));
+}
+
+void fill(v1::MiningTemplateResult::Builder out, reply&& answer,
+    kj::Own<conn_state> conn, template_reservation& reserved) {
+    if (auto* created = std::get_if<owned_template>(&answer)) {
+        fill_new_block(out.initOk(), std::move(*created), kj::mv(conn), reserved);
+    } else if (auto const* error = std::get_if<failure>(&answer)) {
+        set_error(out.initError(), *error);
+    } else {
+        set_error(out.initError(), unexpected_reply());
+    }
+}
+
+void fill(v1::WaitNextResult::Builder out, reply&& answer,
+    kj::Own<conn_state> conn, template_reservation& reserved) {
+    if (auto* waited = std::get_if<owned_wait_next>(&answer)) {
+        if (waited->next) {
+            fill_new_block(out.initNext(), std::move(*waited->next), kj::mv(conn), reserved);
+        } else {
+            out.setTimedOut();
+        }
+    } else if (auto const* error = std::get_if<failure>(&answer)) {
+        set_error(out.initError(), *error);
+    } else {
+        set_error(out.initError(), unexpected_reply());
+    }
+}
+
+kj::Promise<void> mining_template_server::waitNext(WaitNextContext context) {
+    auto const opts = context.getParams().getOptions();
+    request_msg req;
+    req.kind = op_kind::wait_next_template;
+    req.template_id = template_id_;
+    req.wait_options = wait_next_options{
+        opts.getTimeoutMs(), opts.getMinMempoolWaitMs(), opts.getFeeThreshold()};
+    return submit_with_template(*conn_, std::move(req), /*is_waiter*/ true,
+        [context](failure const& why) mutable {
+            set_error(context.getResults().initResult().initError(), why);
+        },
+        [context, conn = kj::addRef(*conn_)](reply&& answer, template_reservation& reserved) mutable {
+            fill(context.getResults().initResult(), std::move(answer), kj::mv(conn), reserved);
+        });
+}
 
 class chain_server final : public v1::Chain::Server {
 public:
@@ -370,6 +581,18 @@ protected:
             });
     }
 
+    kj::Promise<void> createNewBlock(CreateNewBlockContext context) override {
+        request_msg req;
+        req.kind = op_kind::create_new_block;
+        return submit_with_template(*conn_, std::move(req), /*is_waiter*/ false,
+            [context](failure const& why) mutable {
+                set_error(context.getResults().initResult().initError(), why);
+            },
+            [context, conn = kj::addRef(*conn_)](reply&& answer, template_reservation& reserved) mutable {
+                fill(context.getResults().initResult(), std::move(answer), kj::mv(conn), reserved);
+            });
+    }
+
 private:
     static bool read_hash(capnp::Data::Reader in, hash_digest& out) {
         if (in.size() != hash_size) return false;
@@ -393,51 +616,15 @@ private:
         return submit(kind, hash, payload, std::string(), kj::mv(deliver));
     }
 
-    // Admit, hand to the owner strand, and wait for the answer without blocking
-    // the KJ loop. `deliver` runs on this thread and writes the results.
-    // `payload` belongs to the call's parameters and is copied for the owner
-    // only once the call is admitted, so a refused call costs no copy.
     template <typename Deliver>
     kj::Promise<void> submit(op_kind kind, hash_digest const& hash, capnp::Data::Reader payload,
         std::string job_id, Deliver deliver) {
-        auto const& lim = conn_->shared.lim;
-        auto reject = [&](failure const& why) {
-            deliver(reply{why});
-            return kj::READY_NOW;
-        };
-
-        // Answers count against the transport until their clients read them: a
-        // client that asks and never reads would otherwise grow them without
-        // bound. Past the bound, nothing more is answered until they drain.
-        if (conn_->transport.queued_bytes() >= lim.max_queued_bytes) {
-            return reject({status::resource_exhausted,
-                "answers are waiting for their clients to read them; retry later"});
-        }
-        if (conn_->in_flight >= lim.max_in_flight_per_connection || ! conn_->shared.try_admit()) {
-            return reject({status::resource_exhausted,
-                "too many calls in flight; retry later"});
-        }
-
-        auto paf = kj::newPromiseAndCrossThreadFulfiller<reply>();
-        auto const id = conn_->shared.next_id++;
-        ++conn_->in_flight;
-        auto guard = kj::heap<call_guard>(conn_->shared, kj::addRef(*conn_), id);
-
-        if ( ! conn_->shared.post(request_msg{id, kind, hash,
-                data_chunk(payload.begin(), payload.end()), std::move(job_id), kj::mv(paf.fulfiller)})) {
-            // The mailbox holds a request and a cancel per admitted call, but a
-            // cancel for a call answered a moment ago can still be in it: then
-            // this call is refused rather than queued.
-            conn_->shared.release();
-            guard->answered = true;
-            return reject({status::unavailable, "node is busy; retry later"});
-        }
-
-        auto* raw = guard.get();
-        return kj::mv(paf.promise).then([raw, deliver = kj::mv(deliver)](reply answer) mutable {
-            raw->answered = true;
-            deliver(answer);
-        }).attach(kj::mv(guard));
+        request_msg req;
+        req.kind = kind;
+        req.hash = hash;
+        req.payload = data_chunk(payload.begin(), payload.end());
+        req.job_id = std::move(job_id);
+        return submit_call(*conn_, std::move(req), /*is_waiter*/ false, kj::mv(deliver));
     }
 
     kj::Own<conn_state> conn_;

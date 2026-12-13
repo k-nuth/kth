@@ -162,6 +162,7 @@ backend translates the outcome and never decides it:
 | `getblocktemplatelight` | `GetBlockTemplateLight` | `getBlockTemplateLight` |
 | `submitblock` (the BIP22 result is the `reason`, with a `verdict` beside it) | `SubmitBlock` | `submitBlock` |
 | `submitblocklight` | `SubmitBlockLight` | `submitBlockLight` |
+| `getblocktemplate` (long polling) | `WatchMiningWork` | `createNewBlock()` (`MiningTemplate.waitNext`, `submitSolution`) |
 
 _More methods land per phase: mining, mempool
 (`getrawmempool`, `getmempoolentry`, ...), and blockchain/raw-tx (`getblock`,

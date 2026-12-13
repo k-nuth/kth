@@ -5,10 +5,20 @@
 #include <kth/node/capnp_rpc/reader.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <limits>
+#include <stop_token>
 #include <utility>
 
+#include <boost/unordered/unordered_flat_map.hpp>
+
+#include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/deferred.hpp>
+#include <asio/error.hpp>
+#include <asio/experimental/channel_select.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 
 #include <kth/blockchain/interface/block_chain.hpp>
@@ -105,6 +115,23 @@ next_block to_next_block(rpc::block_work const& work) {
         tmpl.sigchecks_limit, work.progress};
 }
 
+std::vector<template_transaction> to_template_transactions(blockchain::block_template const& selection) {
+    auto depends = rpc::template_depends(selection.txs);
+    std::vector<template_transaction> out;
+    out.reserve(selection.txs.size());
+    for (size_t i = 0; i < selection.txs.size(); ++i) {
+        domain::chain::transaction const& tx = *selection.txs[i];
+        template_transaction entry{to_data_chunk(tx, /*wire*/ true), tx.hash(),
+            std::vector<uint64_t>(depends[i].begin(), depends[i].end()), 0, 0};
+        if (i < selection.policy.size()) {
+            entry.fee = selection.policy[i].fee;
+            entry.sigchecks = selection.policy[i].sigchecks;
+        }
+        out.push_back(std::move(entry));
+    }
+    return out;
+}
+
 static_assert(std::is_same_v<std::shared_ptr<domain::message::transaction const>, transaction_const_ptr>,
     "to_transaction_data must take the pointer type fetch_transaction returns");
 
@@ -117,9 +144,30 @@ transaction_data to_transaction_data(
         transaction_data::confirmed_position{height, index}};
 }
 
+struct held_template {
+    rpc::block_work work;
+    hash_list merkle_branch;
+};
+
+struct chain_reader::held_store {
+    uint64_t next_id{1};
+    boost::unordered_flat_map<uint64_t, held_template> templates;
+
+    created_template store(rpc::block_work work) {
+        auto const id = next_id++;
+        auto header = to_next_block(work);
+        auto branch = mining::coinbase_merkle_branch(work.tmpl.selection.txs);
+        templates.emplace(id, held_template{std::move(work), branch});
+        return created_template{id, std::move(header), std::move(branch)};
+    }
+};
+
 chain_reader::chain_reader(blockchain::block_chain& chain, rpc_settings const& settings)
     : chain_(chain)
-    , jobs_(settings.gbt_cache_size, settings.gbt_store_time) {}
+    , jobs_(settings.gbt_cache_size, settings.gbt_store_time)
+    , held_(std::make_unique<held_store>()) {}
+
+chain_reader::~chain_reader() = default;
 
 // The reader runs on the network's pool, so it reads only what the chain makes
 // safe from any thread: the published chain view, the header index and the
@@ -247,21 +295,7 @@ bool active_at(blockchain::block_chain const& chain, size_t height, hash_digest 
     if ( ! work) {
         co_return std::unexpected(from_mining(work.error()));
     }
-    auto const& selection = work->tmpl.selection;
-    auto depends = rpc::template_depends(selection.txs);
-    full_template answer{to_next_block(*work), {}};
-    answer.transactions.reserve(selection.txs.size());
-    for (size_t i = 0; i < selection.txs.size(); ++i) {
-        domain::chain::transaction const& tx = *selection.txs[i];
-        template_transaction out{to_data_chunk(tx, /*wire*/ true), tx.hash(),
-            std::vector<uint64_t>(depends[i].begin(), depends[i].end()), 0, 0};
-        if (i < selection.policy.size()) {
-            out.fee = selection.policy[i].fee;
-            out.sigchecks = selection.policy[i].sigchecks;
-        }
-        answer.transactions.push_back(std::move(out));
-    }
-    co_return answer;
+    co_return full_template{to_next_block(*work), to_template_transactions(work->tmpl.selection)};
 }
 
 ::asio::awaitable<result<light_template>> chain_reader::get_block_template_light() {
@@ -306,6 +340,140 @@ bool active_at(blockchain::block_chain const& chain, size_t height, hash_digest 
         co_return std::unexpected(from_block_submission(outcome.error()));
     }
     co_return submitted_block{block->hash(), to_verdict(outcome->verdict), outcome->reason};
+}
+
+::asio::awaitable<result<created_template>> chain_reader::create_new_block() {
+    auto work = co_await rpc::fetch_block_work(chain_);
+    if ( ! work) {
+        co_return std::unexpected(from_mining(work.error()));
+    }
+    co_return held_->store(std::move(*work));
+}
+
+::asio::awaitable<result<template_transactions>> chain_reader::get_template_transactions(
+    uint64_t template_id) {
+    auto const it = held_->templates.find(template_id);
+    if (it == held_->templates.end()) {
+        co_return std::unexpected(failure{status::not_found, "template not found or released"});
+    }
+    co_return template_transactions{to_template_transactions(it->second.work.tmpl.selection)};
+}
+
+::asio::awaitable<result<wait_next_outcome>> chain_reader::wait_next_template(
+    uint64_t template_id, wait_next_options const& options, mining::work_bell* bell) {
+    auto const it = held_->templates.find(template_id);
+    if (it == held_->templates.end()) {
+        co_return std::unexpected(failure{status::not_found, "template not found or released"});
+    }
+    auto const prev_tip = it->second.work.tmpl.previous_block_hash;
+    auto const prev_gen = it->second.work.tmpl.mempool_generation;
+    auto const prev_fees = it->second.work.tmpl.selection.total_fees;
+
+    using steady_clock = std::chrono::steady_clock;
+    constexpr uint64_t max_wait_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::hours(24) * 365).count());
+    auto const start = steady_clock::now();
+    bool const has_timeout = options.timeout_ms != 0;
+    auto const timeout_deadline = has_timeout
+        ? start + std::chrono::milliseconds(std::min(options.timeout_ms, max_wait_ms))
+        : steady_clock::time_point::max();
+    bool const tip_only = options.fee_threshold == std::numeric_limits<uint64_t>::max();
+    auto const mempool_deadline = tip_only
+        ? steady_clock::time_point::max()
+        : start + std::chrono::milliseconds(std::min(options.min_mempool_wait_ms, max_wait_ms));
+    uint64_t checked_gen = prev_gen;
+
+    auto const executor = co_await ::asio::this_coro::executor;
+    mining::doorbell silent{1};
+
+    for (;;) {
+        // Watch before reading so a change racing the check closes this doorbell.
+        auto const watching = bell != nullptr ? bell->watch() : std::shared_ptr<mining::doorbell>{};
+        auto const view = chain_.chain_view();
+        if ( ! view || view->tip_hash != prev_tip) {
+            auto fresh = co_await rpc::fetch_block_work(chain_);
+            if ( ! fresh) {
+                co_return std::unexpected(from_mining(fresh.error()));
+            }
+            co_return wait_next_outcome{held_->store(std::move(*fresh))};
+        }
+
+        auto const cur_gen = chain_.mempool_ref().generation();
+        auto const now = steady_clock::now();
+        if ( ! tip_only && now >= mempool_deadline && cur_gen != checked_gen) {
+            auto fresh = co_await rpc::fetch_block_work(chain_, checked_gen);
+            if ( ! fresh) {
+                co_return std::unexpected(from_mining(fresh.error()));
+            }
+            auto const tip_after = chain_.chain_view();
+            if ( ! tip_after || tip_after->tip_hash != prev_tip ||
+                fresh->tmpl.previous_block_hash != prev_tip) {
+                co_return wait_next_outcome{held_->store(std::move(*fresh))};
+            }
+            auto const new_fees = fresh->tmpl.selection.total_fees;
+            auto const fee_gain = new_fees > prev_fees ? (new_fees - prev_fees) : uint64_t{0};
+            if (options.fee_threshold == 0 || fee_gain >= options.fee_threshold) {
+                co_return wait_next_outcome{held_->store(std::move(*fresh))};
+            }
+            checked_gen = std::max(cur_gen, fresh->tmpl.mempool_generation);
+            if (has_timeout && steady_clock::now() >= timeout_deadline) {
+                co_return wait_next_outcome{std::nullopt};
+            }
+            continue;
+        }
+
+        if (has_timeout && now >= timeout_deadline) {
+            co_return wait_next_outcome{std::nullopt};
+        }
+
+        auto until = timeout_deadline;
+        if ( ! tip_only && cur_gen != checked_gen && now < mempool_deadline) {
+            until = std::min(until, mempool_deadline);
+        }
+
+        auto completion = co_await ::asio::experimental::make_select(
+            ::asio::experimental::receive(watching ? *watching : silent),
+            ::asio::experimental::after(until)
+        ).async_wait(executor, ::asio::experimental::channel_select_options{},
+            std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+        auto const& [ec, selected] = completion;
+        if (ec == ::asio::error::operation_aborted) {
+            co_return std::unexpected(failure{status::unavailable, "cancelled"});
+        }
+    }
+}
+
+::asio::awaitable<result<submitted_block>> chain_reader::submit_solution(
+    uint64_t template_id, solution_submission const& solution) {
+    auto const it = held_->templates.find(template_id);
+    if (it == held_->templates.end()) {
+        co_return std::unexpected(failure{status::not_found, "template not found or released"});
+    }
+    // Copy before any co_await: releasing this capability concurrently could
+    // erase the entry while the submission awaits admission.
+    auto const previous_block_hash = it->second.work.tmpl.previous_block_hash;
+    auto const bits = it->second.work.tmpl.bits;
+    auto const branch = it->second.merkle_branch;
+    auto const txs = it->second.work.tmpl.selection.txs;
+
+    auto assembled = rpc::assemble_solution(previous_block_hash, bits, branch, txs,
+        solution.version, solution.timestamp, solution.nonce, solution.coinbase);
+    if ( ! assembled) {
+        co_return std::unexpected(failure{status::invalid_argument,
+            assembled.error() == rpc::solution_decode_error::undecodable
+                ? "coinbase is not exactly one serialized transaction"
+                : "coinbase is not a valid coinbase transaction"});
+    }
+    auto const block = std::make_shared<domain::message::block const>(std::move(*assembled));
+    auto const outcome = co_await rpc::submit_mined_block(chain_, block);
+    if ( ! outcome) {
+        co_return std::unexpected(from_block_submission(outcome.error()));
+    }
+    co_return submitted_block{block->hash(), to_verdict(outcome->verdict), outcome->reason};
+}
+
+void chain_reader::release_template(uint64_t template_id) {
+    held_->templates.erase(template_id);
 }
 
 } // namespace kth::node::capnp_rpc

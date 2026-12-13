@@ -18,6 +18,7 @@
 #include <kth/domain/constants.hpp>
 #include <kth/node/capnp_rpc/reader.hpp>
 #include <kth/node/define.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/settings.hpp>
 
 namespace kth::node::capnp_rpc {
@@ -35,6 +36,14 @@ struct limits {
     size_t max_in_flight = 16;
     // The same, per connection, so one client cannot take every slot.
     size_t max_in_flight_per_connection = 4;
+    // Long-waiting MiningTemplate.waitNext calls admitted at once, kept apart
+    // from max_in_flight so parked waiters never starve submitSolution or reads.
+    size_t max_waiters = 16;
+    size_t max_waiters_per_connection = 2;
+    // Live MiningTemplate capabilities held at once, across all connections and
+    // per connection.
+    size_t max_templates = 32;
+    size_t max_templates_per_connection = 8;
     // Largest incoming RPC message: the largest message a peer may send
     // (max_payload_size, and so the largest block one can relay), for
     // submitBlock, plus room for the call around it. The node raises it on
@@ -73,6 +82,9 @@ struct server_options {
     // connection and every capability it handed out are gone. Must not block.
     // For diagnostics and controls.
     std::function<void()> on_connection_released;
+    // Node work-change doorbell for MiningTemplate.waitNext. When null, waits
+    // wake only on their timeout.
+    mining::doorbell* work_changes = nullptr;
 };
 
 // Cap'n Proto RPC over TCP for the chain API. The KJ event loop that

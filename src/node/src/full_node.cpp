@@ -322,6 +322,7 @@ full_node::~full_node() {
         // A submitted block as large as the largest a peer may relay.
         capnp_rpc::server_options options;
         options.limits.max_request_bytes = get_max_payload_size(network_type_) + 16 * 1024;
+        options.work_changes = &work_changes_.subscribe();
         capnp_server_ = std::make_unique<capnp_rpc::server>(rpc_settings_, *capnp_reader_,
             network_.thread_pool().get_executor(), std::move(options));
     } else {

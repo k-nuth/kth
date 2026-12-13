@@ -20,6 +20,7 @@
 #include <kth/node/define.hpp>
 #include <kth/infrastructure/utility/data.hpp>
 #include <kth/node/mining/job_store.hpp>
+#include <kth/node/mining/work_changes.hpp>
 #include <kth/node/rpc/chain_progress.hpp>
 #include <kth/node/settings.hpp>
 
@@ -136,6 +137,35 @@ struct submitted_block {
     std::string reason;                // BIP22's; empty when accepted
 };
 
+// A template held on the node behind a MiningTemplate capability.
+struct created_template {
+    uint64_t id{0};
+    next_block block{};
+    std::vector<hash_digest> merkle_branch;    // internal byte order
+};
+
+struct wait_next_options {
+    uint64_t timeout_ms{0};
+    uint64_t min_mempool_wait_ms{60000};
+    uint64_t fee_threshold{0};
+};
+
+// Result of wait_next_template: a new template, or nullopt for timedOut.
+struct wait_next_outcome {
+    std::optional<created_template> next;
+};
+
+struct template_transactions {
+    std::vector<template_transaction> transactions;
+};
+
+struct solution_submission {
+    uint32_t version{0};
+    uint32_t timestamp{0};
+    uint32_t nonce{0};
+    data_chunk coinbase;
+};
+
 // The element order of what block_chain::fetch_transaction returns on success:
 // (transaction, index within its block, block height). It is the order the C API
 // relies on (kth_chain_sync_transaction); `index` and `height` are both size_t, so
@@ -177,6 +207,22 @@ struct reader {
         std::string const&) {
         co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
     }
+    virtual ::asio::awaitable<result<created_template>> create_new_block() {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
+    virtual ::asio::awaitable<result<template_transactions>> get_template_transactions(uint64_t) {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
+    virtual ::asio::awaitable<result<wait_next_outcome>> wait_next_template(
+        uint64_t, wait_next_options const&, mining::work_bell* = nullptr) {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
+    virtual ::asio::awaitable<result<submitted_block>> submit_solution(
+        uint64_t, solution_submission const&) {
+        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
+    }
+    // Called on the owner strand when the last client capability reference drops.
+    virtual void release_template(uint64_t) {}
 };
 
 // The production reader: the real blockchain APIs. The chain must outlive it.
@@ -184,6 +230,7 @@ struct reader {
 // for as long as `settings` says (rpc.gbt_cache_size, rpc.gbt_store_time).
 struct KND_API chain_reader final : reader {
     explicit chain_reader(blockchain::block_chain& chain, rpc_settings const& settings = {});
+    ~chain_reader() override;
 
     ::asio::awaitable<result<chain_info>> get_chain_info() override;
     ::asio::awaitable<result<block_data>> get_block(hash_digest const& hash) override;
@@ -194,10 +241,20 @@ struct KND_API chain_reader final : reader {
     ::asio::awaitable<result<submitted_block>> submit_block(data_chunk const& wire) override;
     ::asio::awaitable<result<submitted_block>> submit_block_light(data_chunk const& wire,
         std::string const& job_id) override;
+    ::asio::awaitable<result<created_template>> create_new_block() override;
+    ::asio::awaitable<result<template_transactions>> get_template_transactions(uint64_t template_id) override;
+    ::asio::awaitable<result<wait_next_outcome>> wait_next_template(
+        uint64_t template_id, wait_next_options const& options, mining::work_bell* bell = nullptr) override;
+    ::asio::awaitable<result<submitted_block>> submit_solution(
+        uint64_t template_id, solution_submission const& solution) override;
+    void release_template(uint64_t template_id) override;
 
 private:
+    struct held_store;
+
     blockchain::block_chain& chain_;
     mining::job_store jobs_;
+    std::unique_ptr<held_store> held_;
 };
 
 } // namespace kth::node::capnp_rpc

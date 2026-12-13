@@ -12,6 +12,7 @@
 #include <stop_token>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <variant>
 
 #include <asio/any_io_executor.hpp>
@@ -51,24 +52,79 @@ namespace kth::node::capnp_rpc::detail {
 enum class op_kind {
     chain_info, block, transaction, submit_transaction,
     block_template, block_template_light, submit_block, submit_block_light,
+    create_new_block, template_transactions, wait_next_template, submit_solution,
 };
 
-// What the owner strand answers a call with. Plain data.
+struct bridge;
+
+// Owner of one held template entry in the reader. Move-only so ownership crosses
+// from the owner strand to the KJ thread inside a reply and returns cleanly via
+// `schedule_template_release` regardless of whether the capability is kept,
+// dropped early, or abandoned during shutdown.
+struct owner_template_guard {
+    owner_template_guard() = default;
+    owner_template_guard(uint64_t id, bridge* shared) noexcept
+        : id_(id), shared_(shared) {}
+    owner_template_guard(owner_template_guard const&) = delete;
+    owner_template_guard& operator=(owner_template_guard const&) = delete;
+    owner_template_guard(owner_template_guard&& other) noexcept
+        : id_(std::exchange(other.id_, 0))
+        , shared_(std::exchange(other.shared_, nullptr)) {}
+    owner_template_guard& operator=(owner_template_guard&& other) noexcept {
+        if (this != &other) {
+            reset();
+            id_ = std::exchange(other.id_, 0);
+            shared_ = std::exchange(other.shared_, nullptr);
+        }
+        return *this;
+    }
+    ~owner_template_guard() { reset(); }
+
+    uint64_t id() const noexcept { return id_; }
+    void release() noexcept {
+        id_ = 0;
+        shared_ = nullptr;
+    }
+
+private:
+    void reset();
+
+    uint64_t id_{0};
+    bridge* shared_{nullptr};
+};
+
+struct owned_template {
+    created_template tmpl;
+    owner_template_guard guard;
+};
+
+struct owned_wait_next {
+    std::optional<owned_template> next;
+};
+
+// What the owner strand answers a call with. Plain data (plus move-only
+// owner_template_guard for capabilities handed to the KJ thread).
 using reply = std::variant<failure, chain_info, block_data, transaction_data, submitted_transaction,
-    full_template, light_template, submitted_block>;
+    full_template, light_template, submitted_block, owned_template, template_transactions,
+    owned_wait_next>;
 using completion = kj::Own<const kj::CrossThreadPromiseFulfiller<reply>>;
 using stop_signal = kj::Own<const kj::CrossThreadPromiseFulfiller<void>>;
 
 struct request_msg {
-    uint64_t id;
-    op_kind kind;
-    hash_digest hash;
-    // submit_transaction, submit_block and submit_block_light: the bytes the
-    // client sent, copied out of its message once the call is admitted. Empty
-    // for the reads.
+    uint64_t id{0};
+    op_kind kind{op_kind::chain_info};
+    hash_digest hash{};
+    // submit_transaction, submit_block, submit_block_light, submit_solution:
+    // bytes copied out of the client's message once the call is admitted.
     data_chunk payload;
     // submit_block_light: the job the block was built on.
     std::string job_id;
+    // template_transactions, wait_next_template, submit_solution.
+    uint64_t template_id{0};
+    wait_next_options wait_options{};
+    uint32_t version{0};
+    uint32_t timestamp{0};
+    uint32_t nonce{0};
     completion done;
 };
 
@@ -97,15 +153,20 @@ struct credentials {
 struct bridge {
     bridge(::asio::any_io_executor owner, limits const& lim)
         : lim(lim)
-        // Per admitted call at most: one request, one cancel; plus the one-offs.
-        // A cancel for a call answered just before can still be in it: a full
-        // mailbox refuses the next call (busy) rather than queue it.
-        , mailbox(owner, 2 * lim.max_in_flight + 8) {}
+        // Per admitted regular or waiter call at most: one request, one cancel;
+        // plus room for held template turnover and one-offs. A full mailbox
+        // refuses the next call (busy) rather than queue it.
+        , mailbox(owner, 2 * (lim.max_in_flight + lim.max_waiters) + lim.max_templates + 16) {}
 
     limits const lim;
     mailbox_type mailbox;
     // Admitted calls whose owner-side work has not finished: see the seam above.
     std::atomic<size_t> in_flight{0};
+    std::atomic<size_t> waiters_in_flight{0};
+    std::atomic<size_t> templates_held{0};
+    // Template releases posted back to the owner strand not yet executed there.
+    std::atomic<size_t> pending_releases{0};
+    std::function<void(uint64_t)> release_template;
     // Asks the KJ loop (and the owner) to stop. Thread-safe, never blocks,
     // idempotent, and works before the loop exists.
     std::stop_source stop;
@@ -114,10 +175,10 @@ struct bridge {
     // KJ thread only: server_options::on_connection_released.
     std::function<void()> on_connection_released;
 
-    [[nodiscard]] bool try_admit() {
-        auto current = in_flight.load(std::memory_order_relaxed);
-        while (current < lim.max_in_flight) {
-            if (in_flight.compare_exchange_weak(current, current + 1,
+    [[nodiscard]] static bool try_admit_slot(std::atomic<size_t>& counter, size_t max) {
+        auto current = counter.load(std::memory_order_relaxed);
+        while (current < max) {
+            if (counter.compare_exchange_weak(current, current + 1,
                     std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 return true;
             }
@@ -125,8 +186,35 @@ struct bridge {
         return false;
     }
 
+    [[nodiscard]] bool try_admit() {
+        return try_admit_slot(in_flight, lim.max_in_flight);
+    }
+
     void release() {
         in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    [[nodiscard]] bool try_admit_waiter() {
+        return try_admit_slot(waiters_in_flight, lim.max_waiters);
+    }
+
+    void release_waiter() {
+        waiters_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    [[nodiscard]] bool try_admit_template() {
+        return try_admit_slot(templates_held, lim.max_templates);
+    }
+
+    void release_template_slot() {
+        templates_held.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    void schedule_template_release(uint64_t id) {
+        if (id != 0 && release_template) {
+            pending_releases.fetch_add(1, std::memory_order_acq_rel);
+            release_template(id);
+        }
     }
 
     // Never blocks. A full mailbox is not an error here: see callers.
@@ -134,6 +222,14 @@ struct bridge {
         return mailbox.try_send(std::error_code{}, std::move(msg));
     }
 };
+
+inline void owner_template_guard::reset() {
+    auto* target = std::exchange(shared_, nullptr);
+    auto const released_id = std::exchange(id_, 0);
+    if (target != nullptr && released_id != 0) {
+        target->schedule_template_release(released_id);
+    }
+}
 
 // How the KJ thread tells the owner it is finished with every KJ object: run on
 // the owner strand, with the error that ended it (empty on a clean exit).

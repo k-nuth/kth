@@ -7,10 +7,11 @@ The schema is [`src/node/proto/kth/rpc/v1/node.proto`](../src/node/proto/kth/rpc
 the [JSON-RPC server](json-rpc.md): the backend is chosen when the node is built,
 and exactly one is compiled in. A node built with `rpc=grpc` therefore has no
 JSON-RPC, nothing but the methods below: three reads, `SubmitTransaction`, the
-counterpart of `sendrawtransaction`, and the four mining methods, the
+counterpart of `sendrawtransaction`, the four mining methods, the
 counterparts of `getblocktemplate`, `getblocktemplatelight`, `submitblock` and
-`submitblocklight`. It suits indexers, explorers, clients that broadcast their
-own transactions, and miners and pools.
+`submitblocklight`, and `WatchMiningWork` for mining-work updates. It suits
+indexers, explorers, clients that broadcast their own transactions, and miners
+and pools.
 
 ## API (v1)
 
@@ -24,6 +25,7 @@ own transactions, and miners and pools.
 | `GetBlockTemplateLight` | none | `next_block`, `job_id`, `merkle_branch` |
 | `SubmitBlock` | `raw_block` (wire serialization) | `verdict`, `reason`, `hash` of the block |
 | `SubmitBlockLight` | `raw_block` (the solved header and the coinbase), `job_id` | `verdict`, `reason`, `hash` of the block |
+| `WatchMiningWork` | none | stream of `MiningWorkEvent` (`best_block_hash`, `block_height`, `change`: `INITIAL`, `TIP`, or `MEMPOOL`) |
 
 Hashes are **raw 32 bytes in internal (wire) order**, which is the *reverse* of
 the hex that explorers and bitcoind-style RPC display. Blocks and transactions
@@ -43,9 +45,7 @@ truncates.
 | `CANCELLED` | the client cancelled, or the server shut down |
 | `INTERNAL` | unexpected chain failure; the message names the operation |
 
-Not in v1: subscriptions, streaming (a client is not told that the work
-changed, as a long-polled `getblocktemplate` is), queries by height, address or
-script.
+Not in v1: queries by height, address or script.
 
 ### Submitting a transaction
 
@@ -76,9 +76,19 @@ admitted although nobody reads the answer.
 
 ### Mining
 
-The four mining methods answer from the mining work every RPC backend shares
+The four unary mining methods answer from the mining work every RPC backend shares
 (`kth/node/rpc/mining_work.hpp`), so they cannot disagree with their JSON-RPC
-counterparts. `GetBlockTemplate` is `getblocktemplate` in template mode, without
+counterparts.
+
+`WatchMiningWork` is a server-streaming call for miners that want to be notified
+whenever a template becomes stale. It immediately emits an `INITIAL` event with
+the current connected tip hash and height, then watches the node's
+`work_changes` doorbell without polling and emits `TIP` whenever the active tip
+changes (taking precedence if both tip and mempool moved together) or `MEMPOOL`
+whenever the mempool changes at the same tip. Spurious wake-ups with no state
+movement are suppressed. It ends with `UNAVAILABLE` if the chain cannot serve
+work or when the server shuts down, or `RESOURCE_EXHAUSTED` if `max_streams` is
+already reached (leaving `max_in_flight` for unary calls untouched). `GetBlockTemplate` is `getblocktemplate` in template mode, without
 long polling: the template the chain's cache holds for the next block, with
 the default coinbase reserve, and its transactions in the order they go after
 the coinbase. `BlockTemplate` carries what the JSON object does except the
@@ -209,6 +219,7 @@ kth-grpc-smoke-client --user alice --password secret --block <displayed hash hex
 | Limit | Default | Behaviour past it |
 | --- | --- | --- |
 | calls in flight | 16 | next call is refused at once with `RESOURCE_EXHAUSTED` (no queue) |
+| open `WatchMiningWork` streams | 16 | next stream is refused at once with `RESOURCE_EXHAUSTED` (kept apart from `max_in_flight`) |
 | `GetBlock` bodies being read | 2 | next `GetBlock` is refused with `RESOURCE_EXHAUSTED`; other calls go on |
 | request message | 32 MiB + 4 KiB (256 MB + 4 KiB on scalenet) | `RESOURCE_EXHAUSTED` |
 | response message | 64 MiB | `RESOURCE_EXHAUSTED` naming the limit (a larger block is not truncated) |

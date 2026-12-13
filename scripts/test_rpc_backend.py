@@ -624,6 +624,31 @@ class RpcParityTests(unittest.TestCase):
         self.assertEqual(eq_grpc, proto_methods)
         self.assertEqual(eq_capnp, capnp_chain_methods)
 
+        template_iface = self._extract_brace_block(
+            capnp_clean, r"\binterface\s+MiningTemplate\b[^{]*\{"
+        )
+        capnp_template_methods = set(re.findall(
+            r"^\s*([A-Za-z0-9_]+)\s*@\d+\s*\(", template_iface, re.M
+        ))
+        self.assertTrue(capnp_template_methods)
+
+        template_server_body = self._extract_brace_block(
+            kj_service, r"\bclass\s+mining_template_server\b[^{]*\{"
+        )
+        capnp_template_server_methods = set(re.findall(
+            r"kj::Promise<void>\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*override",
+            template_server_body,
+        ))
+        self.assertEqual(capnp_template_server_methods, capnp_template_methods)
+
+        template_doc_rows = self._parse_markdown_table(capnp_doc, "### MiningTemplate")
+        template_doc_methods = {
+            (self._first_backtick(row[0]) or "").split("(", 1)[0]
+            for row in template_doc_rows
+        }
+        self.assertNotIn("", template_doc_methods)
+        self.assertEqual(template_doc_methods, capnp_template_methods)
+
 
 if __name__ == "__main__":
     unittest.main()

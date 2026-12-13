@@ -178,6 +178,13 @@ interface Chain $Cxx.allowCancellation {
   # holds only its coinbase. The node adds the job's transactions after the
   # coinbase and judges the block as submitBlock does. `notFound` when it has
   # no job by that id: it never gave it out, or it expired.
+
+  createNewBlock @8 () -> (result :MiningTemplateResult);
+  # Create a template capability for the next block without serializing its
+  # transactions up front. Callers fetch transactions on demand via
+  # `getTransactions`, wait for a newer template via `waitNext`, and submit a
+  # solved coinbase and header via `submitSolution`. Dropping the capability or
+  # closing the connection releases the template on the node.
 }
 
 struct BlockProgress {
@@ -284,6 +291,67 @@ struct SubmitBlockResult {
     ok @0 :SubmittedBlock;
     error @1 :Error;
   }
+}
+
+struct NewBlock {
+  nextBlock @0 :BlockTemplate;
+  merkleBranch @1 :List(Hash);
+  # The hashes the coinbase's hash is folded with, in order, to reach the
+  # block's merkle root. Empty when the template has no transactions.
+  template @2 :MiningTemplate;
+}
+
+struct MiningTemplateResult {
+  union {
+    ok @0 :NewBlock;
+    error @1 :Error;
+  }
+}
+
+struct WaitNextOptions {
+  timeoutMs @0 :UInt64 = 0;
+  # Maximum time to wait before answering `timedOut`; 0 waits until cancelled
+  # or a change wakes it.
+  minMempoolWaitMs @1 :UInt64 = 60000;
+  # Minimum delay from the wait's start before a mempool change alone wakes the
+  # wait. Tip changes wake immediately regardless of this floor.
+  feeThreshold @2 :UInt64 = 0;
+  # Minimum increase in selected transaction fees (satoshis) over the held
+  # template required to wake on a mempool change. 0 wakes on any mempool
+  # generation change; max UInt64 ignores mempool changes (tip-only).
+}
+
+struct WaitNextResult {
+  union {
+    next @0 :NewBlock;
+    timedOut @1 :Void;
+    error @2 :Error;
+  }
+}
+
+struct TemplateTransactionsResult {
+  union {
+    ok @0 :List(TemplateTransaction);
+    error @1 :Error;
+  }
+}
+
+interface MiningTemplate $Cxx.allowCancellation {
+  # A held next-block template whose transactions stay on the node until
+  # fetched, submitted against, or released.
+
+  getTransactions @0 () -> (result :TemplateTransactionsResult);
+  # What goes after the coinbase, in this order. Enforces `max_payload_bytes`.
+
+  waitNext @1 (options :WaitNextOptions) -> (result :WaitNextResult);
+  # Park until a newer template exists (tip change immediately, or mempool
+  # change past `minMempoolWaitMs` with fee gain >= `feeThreshold`) or
+  # `timeoutMs` elapses (`timedOut`).
+
+  submitSolution @2 (version :UInt32, timestamp :UInt32, nonce :UInt32, coinbase :Data) -> (result :SubmitBlockResult);
+  # Reassemble the block from this template's previous block hash, nBits,
+  # merkle branch, transactions and the solved header fields + coinbase, then
+  # admit and judge it as `submitBlock` does.
 }
 
 struct LoginResult {
