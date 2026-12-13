@@ -82,6 +82,10 @@ struct server_options {
     // connection and every capability it handed out are gone. Must not block.
     // For diagnostics and controls.
     std::function<void()> on_connection_released;
+    // Called on the owner strand each time a waitNext call that ran gives its
+    // waiter slot back (answered, cancelled or ended by shutdown). Must not
+    // block. For diagnostics and controls.
+    std::function<void()> on_waiter_released;
     // Node work-change doorbell for MiningTemplate.waitNext. When null, waits
     // wake only on their timeout.
     mining::doorbell* work_changes = nullptr;

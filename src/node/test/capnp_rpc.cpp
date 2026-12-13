@@ -1747,7 +1747,12 @@ TEST_CASE("capnp rpc waitNext uses its own waiter pool and handles next, timedOu
     std::atomic<int> wait_running{0};
     std::atomic<int> wait_cancelled{0};
     std::atomic<bool> block_wait{true};
+    // A slot comes back on the owner strand after the call's handler has
+    // unwound: the hook says when, and wakes `eventually` like a reader change.
+    std::atomic<int> waiters_released{0};
+    fake_reader* observed = nullptr;
     harness node(limits, [&](fake_reader& reader) {
+        observed = &reader;
         reader.create_template = [] {
             return crpc::created_template{1, sample_next_block(false), {}};
         };
@@ -1776,6 +1781,11 @@ TEST_CASE("capnp rpc waitNext uses its own waiter pool and handles next, timedOu
             next.height = 802u;
             co_return crpc::wait_next_outcome{crpc::created_template{2, next, {filled(0x99)}}};
         };
+    }, "127.0.0.1", /*run*/ true, [&](crpc::server_options& options) {
+        options.on_waiter_released = [&] {
+            ++waiters_released;
+            observed->changed();
+        };
     });
     kj_env env;
     client c(env, node.port());
@@ -1788,60 +1798,40 @@ TEST_CASE("capnp rpc waitNext uses its own waiter pool and handles next, timedOu
         auto parked = req.send();
         REQUIRE(eventually(env, node.reader, [&] { return wait_running == 1; }));
 
-        // Second waitNext hits max_waiters, while regular calls (getChainInfo & submitSolution) proceed.
+        // A second waitNext finds the only waiter slot taken; ordinary calls
+        // have their own slots and go on.
         auto busy_wait = env.wait(tmpl.waitNextRequest().send());
         REQUIRE(busy_wait.getResult().isError());
         CHECK(busy_wait.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
 
         CHECK(env.wait(chain.getChainInfoRequest().send()).getResult().isOk());
         CHECK(env.wait(tmpl.submitSolutionRequest().send()).getResult().isOk());
-    }   // dropped promise cancels owner-strand wait and frees waiter slot
+    }   // the dropped promise cancels the wait at its owner
 
-    REQUIRE(eventually(env, node.reader, [&] { return wait_cancelled == 1 && wait_running == 0; }));
+    REQUIRE(eventually(env, node.reader, [&] {
+        return wait_cancelled == 1 && wait_running == 0 && waiters_released == 1;
+    }));
 
-    // Cancel unwinds fake_reader::wait_next before run_operation's completion
-    // handler runs shared.release_waiter() on the owner strand, so flush the
-    // owner strand via a lightweight read and retry if still draining.
-    (void)env.wait(chain.getChainInfoRequest().send());
+    // The slot came back: the next waits run, and each gives it back.
     block_wait = false;
     {
-        bool timed_out = false;
-        for (int attempt = 0; attempt < 200; ++attempt) {
-            auto req = tmpl.waitNextRequest();
-            req.getOptions().setTimeoutMs(1);
-            auto resp = env.wait(req.send());
-            if (resp.getResult().isError() &&
-                resp.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED) {
-                env.sleep(5ms);
-                continue;
-            }
-            timed_out = resp.getResult().isTimedOut();
-            break;
-        }
-        CHECK(timed_out);
+        auto req = tmpl.waitNextRequest();
+        req.getOptions().setTimeoutMs(1);
+        auto resp = env.wait(req.send());
+        CHECK(resp.getResult().isTimedOut());
     }
+    REQUIRE(eventually(env, node.reader, [&] { return waiters_released == 2; }));
     {
-        bool got_next = false;
-        for (int attempt = 0; attempt < 200; ++attempt) {
-            auto req = tmpl.waitNextRequest();
-            req.getOptions().setTimeoutMs(500);
-            auto resp = env.wait(req.send());
-            if (resp.getResult().isError() &&
-                resp.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED) {
-                env.sleep(5ms);
-                continue;
-            }
-            REQUIRE(resp.getResult().isNext());
-            CHECK(resp.getResult().getNext().getNextBlock().getHeight() == 802u);
-            REQUIRE(resp.getResult().getNext().getMerkleBranch().size() == 1u);
-            got_next = true;
-            break;
-        }
-        REQUIRE(got_next);
+        auto req = tmpl.waitNextRequest();
+        req.getOptions().setTimeoutMs(500);
+        auto resp = env.wait(req.send());
+        REQUIRE(resp.getResult().isNext());
+        CHECK(resp.getResult().getNext().getNextBlock().getHeight() == 802u);
+        CHECK(resp.getResult().getNext().getMerkleBranch().size() == 1u);
     }
+    REQUIRE(eventually(env, node.reader, [&] { return waiters_released == 3; }));
 
-    // Blocking again then calling stop() unwinds the parked waitNext promptly.
-    (void)env.wait(chain.getChainInfoRequest().send());
+    // stop() unwinds a parked waitNext.
     block_wait = true;
     auto parked = tmpl.waitNextRequest().send();
     REQUIRE(eventually(env, node.reader, [&] { return wait_running == 1; }));

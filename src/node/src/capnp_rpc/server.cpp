@@ -361,6 +361,7 @@ void server::impl::finish(uint64_t id, std::exception_ptr error) {
     }
     if (waiter) {
         shared.release_waiter();
+        if (options.on_waiter_released) options.on_waiter_released();
     } else {
         shared.release();
     }
