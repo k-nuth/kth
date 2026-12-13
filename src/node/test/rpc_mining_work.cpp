@@ -15,6 +15,7 @@
 
 #include <kth/domain.hpp>
 #include <kth/infrastructure/error.hpp>
+#include <kth/node/mining/block_submit.hpp>
 #include <kth/node/mining/job_store.hpp>
 #include <kth/node/rpc/mining_work.hpp>
 
@@ -172,4 +173,78 @@ TEST_CASE("template_depends names each earlier parent once, by its 1-based posit
     CHECK(depends[2] == std::vector<size_t>{1, 2});
     CHECK(depends[3].empty());
     CHECK(rpc::template_depends({}).empty());
+}
+
+TEST_CASE("classify_work_change detects unchanged, mempool, and tip with tip winning", "[rpc mining work]") {
+    auto const tip_a = outside_hash();
+    auto tip_b = tip_a;
+    tip_b[1] = 0x99;
+
+    rpc::work_snapshot const base{tip_a, 10, 5};
+    CHECK(rpc::classify_work_change(base, base) == rpc::work_change::none);
+    CHECK(rpc::classify_work_change(base, {tip_a, 10, 6}) == rpc::work_change::mempool);
+    CHECK(rpc::classify_work_change(base, {tip_b, 11, 5}) == rpc::work_change::tip);
+    CHECK(rpc::classify_work_change(base, {tip_b, 11, 9}) == rpc::work_change::tip);
+}
+
+TEST_CASE("assemble_solution validates the coinbase and reconstructs the solved block", "[rpc mining work]") {
+    auto const genesis = domain::chain::block::genesis_regtest();
+    auto const coinbase = genesis.transactions().front();
+    auto const coinbase_wire = to_data_chunk(coinbase, /*wire*/ true);
+    auto const prev = outside_hash();
+    constexpr uint32_t bits = 0x207fffff;
+
+    SECTION("malformed or non-coinbase transactions are rejected") {
+        CHECK(rpc::assemble_solution(prev, bits, {}, {}, 2u, 100u, 1u, byte_span{}).error() ==
+            rpc::solution_decode_error::undecodable);
+        auto truncated = coinbase_wire;
+        truncated.pop_back();
+        CHECK(rpc::assemble_solution(prev, bits, {}, {}, 2u, 100u, 1u, truncated).error() ==
+            rpc::solution_decode_error::undecodable);
+        auto extended = coinbase_wire;
+        extended.push_back(0);
+        CHECK(rpc::assemble_solution(prev, bits, {}, {}, 2u, 100u, 1u, extended).error() ==
+            rpc::solution_decode_error::undecodable);
+
+        auto const non_coinbase = to_data_chunk(spend_of({{outside_hash(), 0}}), /*wire*/ true);
+        CHECK(rpc::assemble_solution(prev, bits, {}, {}, 2u, 100u, 1u, non_coinbase).error() ==
+            rpc::solution_decode_error::not_coinbase);
+    }
+
+    SECTION("coinbase-only block") {
+        auto const block = rpc::assemble_solution(prev, bits, {}, {}, 0x20000000u, 1700000000u, 42u,
+            coinbase_wire);
+        REQUIRE(block.has_value());
+        CHECK(block->header().version() == 0x20000000u);
+        CHECK(block->header().previous_block_hash() == prev);
+        CHECK(block->header().timestamp() == 1700000000u);
+        CHECK(block->header().bits() == bits);
+        CHECK(block->header().nonce() == 42u);
+        CHECK(block->is_valid_merkle_root());
+        REQUIRE(block->transactions().size() == 1u);
+        CHECK(block->transactions()[0].hash() == coinbase.hash());
+    }
+
+    SECTION("multi-transaction block preserves template order and merkle root") {
+        auto const first = std::make_shared<domain::message::transaction const>(spend_of({{outside_hash(), 0}}));
+        auto const second = std::make_shared<domain::message::transaction const>(spend_of({{outside_hash(), 1}}));
+        auto const third = std::make_shared<domain::message::transaction const>(spend_of({{outside_hash(), 2}}));
+        std::vector<transaction_const_ptr> const job_txs{first, second, third};
+        auto const branch = mining::coinbase_merkle_branch(job_txs);
+
+        auto const block = rpc::assemble_solution(prev, bits, branch, job_txs, 0x20000002u, 1700000123u, 99u,
+            coinbase_wire);
+        REQUIRE(block.has_value());
+        CHECK(block->header().version() == 0x20000002u);
+        CHECK(block->header().previous_block_hash() == prev);
+        CHECK(block->header().timestamp() == 1700000123u);
+        CHECK(block->header().bits() == bits);
+        CHECK(block->header().nonce() == 99u);
+        CHECK(block->is_valid_merkle_root());
+        REQUIRE(block->transactions().size() == 4u);
+        CHECK(block->transactions()[0].hash() == coinbase.hash());
+        CHECK(block->transactions()[1].hash() == first->hash());
+        CHECK(block->transactions()[2].hash() == second->hash());
+        CHECK(block->transactions()[3].hash() == third->hash());
+    }
 }

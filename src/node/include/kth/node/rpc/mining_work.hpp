@@ -142,6 +142,40 @@ KND_API std::expected<block_outcome, block_submit_failure> judge_block_submissio
 KND_API ::asio::awaitable<std::expected<block_outcome, block_submit_failure>>
 submit_mined_block(blockchain::block_chain& chain, block_const_ptr block);
 
+// Published chain and mempool state for detecting when mining work moved.
+struct work_snapshot {
+    hash_digest tip;
+    uint64_t height;
+    uint64_t mempool_generation;
+};
+
+enum class work_change {
+    none,
+    tip,
+    mempool,
+};
+
+// Classify what moved between two snapshots; a tip change takes precedence
+// even if the mempool generation also changed. Pure.
+KND_API work_change classify_work_change(
+    work_snapshot const& previous, work_snapshot const& current) noexcept;
+
+// Read the current tip and mempool generation from `chain`.
+KND_API std::expected<work_snapshot, mining_failure>
+read_work_snapshot(blockchain::block_chain const& chain);
+
+enum class solution_decode_error {
+    undecodable,
+    not_coinbase,
+};
+
+// Build a complete block from a template's fixed parameters, a solved header's
+// mutable fields, and the miner's serialized coinbase transaction.
+KND_API std::expected<domain::message::block, solution_decode_error>
+assemble_solution(hash_digest const& previous_block_hash, uint32_t bits,
+    hash_list const& merkle_branch, std::vector<transaction_const_ptr> const& job_txs,
+    uint32_t version, uint32_t timestamp, uint32_t nonce, byte_span coinbase_wire);
+
 } // namespace kth::node::rpc
 
 #endif // KTH_NODE_RPC_MINING_WORK_HPP

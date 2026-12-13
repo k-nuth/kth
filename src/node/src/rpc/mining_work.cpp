@@ -10,9 +10,11 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <fmt/format.h>
 
+#include <kth/blockchain/pools/mempool.hpp>
 #include <kth/infrastructure/error.hpp>
 #include <kth/infrastructure/utility/byte_reader.hpp>
 #include <kth/node/mining/block_submit.hpp>
+#include <kth/node/rpc/tx_submission.hpp>
 
 namespace kth::node::rpc {
 
@@ -251,6 +253,47 @@ std::expected<block_outcome, block_submit_failure> judge_block_submission(
 submit_mined_block(blockchain::block_chain& chain, block_const_ptr block) {
     auto const result = co_await chain.submit_block(block);
     co_return judge_block_submission(result, block->header().version());
+}
+
+work_change classify_work_change(
+        work_snapshot const& previous, work_snapshot const& current) noexcept {
+    if (current.tip != previous.tip) {
+        return work_change::tip;
+    }
+    if (current.mempool_generation != previous.mempool_generation) {
+        return work_change::mempool;
+    }
+    return work_change::none;
+}
+
+std::expected<work_snapshot, mining_failure> read_work_snapshot(
+        blockchain::block_chain const& chain) {
+    if (chain.stopped()) {
+        return std::unexpected(mining_failure{mining_error::unavailable, "node is stopping"});
+    }
+    auto const view = chain.chain_view();
+    if ( ! view) {
+        return std::unexpected(mining_failure{mining_error::unavailable,
+            "the chain has not published a tip yet"});
+    }
+    return work_snapshot{view->tip_hash, uint64_t(view->connected_tip_height),
+        chain.mempool_ref().generation()};
+}
+
+std::expected<domain::message::block, solution_decode_error> assemble_solution(
+        hash_digest const& previous_block_hash, uint32_t bits,
+        hash_list const& merkle_branch, std::vector<transaction_const_ptr> const& job_txs,
+        uint32_t version, uint32_t timestamp, uint32_t nonce, byte_span coinbase_wire) {
+    auto tx = rpc::decode_transaction(coinbase_wire);
+    if ( ! tx) {
+        return std::unexpected(solution_decode_error::undecodable);
+    }
+    if ( ! tx->is_coinbase()) {
+        return std::unexpected(solution_decode_error::not_coinbase);
+    }
+    auto const root = mining::coinbase_merkle_root(tx->hash(), merkle_branch);
+    domain::chain::header const solved(version, previous_block_hash, root, timestamp, bits, nonce);
+    return mining::assemble_block(solved, *tx, job_txs);
 }
 
 } // namespace kth::node::rpc

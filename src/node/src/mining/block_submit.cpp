@@ -7,7 +7,10 @@
 #include <crypto/sha256.h>
 
 #include <algorithm>
+#include <array>
 #include <utility>
+
+#include <kth/infrastructure/math/hash.hpp>
 
 
 namespace kth::node::mining {
@@ -58,6 +61,17 @@ domain::message::block assemble_block(
         txs.push_back(*tx); // slice message::transaction -> chain::transaction
     }
     return domain::message::block(header, std::move(txs));
+}
+
+hash_digest coinbase_merkle_root(hash_digest const& coinbase_hash, hash_list const& branch) {
+    auto root = coinbase_hash;
+    std::array<uint8_t, 2 * hash_size> pair{};
+    for (auto const& sibling : branch) {
+        std::copy(root.begin(), root.end(), pair.begin());
+        std::copy(sibling.begin(), sibling.end(), pair.begin() + hash_size);
+        root = bitcoin_hash(pair);
+    }
+    return root;
 }
 
 } // namespace kth::node::mining

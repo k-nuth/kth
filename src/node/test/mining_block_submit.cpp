@@ -96,3 +96,17 @@ TEST_CASE("coinbase branch preserves odd tails and ordering at deep levels", "[m
         }
     }
 }
+
+TEST_CASE("coinbase_merkle_root folds a coinbase hash and branch to the block merkle root", "[mining block_submit]") {
+    domain::chain::transaction const coinbase{1u, 3u, {}, {}};
+    for (uint32_t const count : {0u, 1u, 2u, 3u, 4u, 7u}) {
+        CAPTURE(count);
+        std::vector<transaction_const_ptr> job;
+        for (uint32_t i = 0; i < count; ++i) {
+            job.push_back(make_tx(200u + i));
+        }
+        auto const branch = coinbase_merkle_branch(job);
+        auto const block = assemble_block(domain::chain::header{}, coinbase, job);
+        REQUIRE(coinbase_merkle_root(coinbase.hash(), branch) == block.generate_merkle_root());
+    }
+}
