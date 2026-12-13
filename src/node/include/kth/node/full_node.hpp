@@ -70,6 +70,9 @@
 #if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
 #include <kth/node/sv2/template_provider.hpp>
 #endif
+#if defined(KTH_WITH_ZMQ) && ! defined(__EMSCRIPTEN__)
+#include <kth/node/zmq/publisher.hpp>
+#endif
 
 #include <asio/awaitable.hpp>
 
@@ -225,6 +228,7 @@ private:
     ::asio::awaitable<void> run_rpc();
 #if ! defined(__EMSCRIPTEN__)
     ::asio::awaitable<void> run_sv2();
+    ::asio::awaitable<void> run_zmq();
     ::asio::awaitable<void> run_sync();
     ::asio::awaitable<void> run_compact_blocks();
     ::asio::awaitable<void> run_compact_filters();
@@ -253,6 +257,7 @@ private:
 #endif
     node::rpc_settings rpc_settings_;  // Own copy; outlives the RPC server.
     node::sv2_settings sv2_settings_;
+    node::zmq_settings zmq_settings_;
 #if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)
     // Set when node.compact_filters is on. The peers' services and the index
     // read it, and both end before the node does.
@@ -284,6 +289,10 @@ private:
 #endif
 #if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
     std::unique_ptr<sv2::template_provider> template_provider_;
+#endif
+#if defined(KTH_WITH_ZMQ) && ! defined(__EMSCRIPTEN__)
+    // Bound in start(), before the network starts; its run() ends within run().
+    std::unique_ptr<zmq::publisher> zmq_publisher_;
 #endif
 };
 

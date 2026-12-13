@@ -169,6 +169,77 @@ TEST_CASE("a node built without Stratum V2 does not start as one that listens fo
 }
 #endif
 
+#if ! defined(KTH_WITH_ZMQ)
+// A build without the feature publishes nothing, so it does not start as if
+// it did.
+TEST_CASE("zmq notifications are off, and refused, in a build without the feature", "[configuration tests][parser][zmq]") {
+    node::parser defaults(domain::config::network::regtest);
+    CHECK(node::zmq_refusal(defaults.configured.zmq).empty());
+
+    SECTION("on the command line") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--zmq.pubrawtx", "tcp://127.0.0.1:28332"};
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse(5, argv, error));
+        CHECK(error.str().find("zmq.pubrawtx needs a build with the option zmq") != std::string::npos);
+    }
+    SECTION("in the configuration file") {
+        config_file file("zmq_refused", "zmq.pubhashblock=tcp://127.0.0.1:28332");
+        node::parser parser(domain::config::network::regtest);
+        std::ostringstream error;
+        CHECK_FALSE(parser.parse_from_file(file.path(), error));
+        CHECK(error.str().find("zmq.pubhashblock needs a build with the option zmq") != std::string::npos);
+    }
+    SECTION("a high water mark alone asks for nothing") {
+        node::parser parser(domain::config::network::regtest);
+        char const* argv[]{"kth", "--network", "regtest", "--zmq.pubhashblockhwm", "10"};
+        std::ostringstream error;
+        CHECK(parser.parse(5, argv, error));
+    }
+}
+
+TEST_CASE("a node built without ZeroMQ does not start as one that publishes", "[configuration tests][node][zmq]") {
+    auto const dir = std::filesystem::temp_directory_path() / ("kth_zmq_node_refused_" + std::to_string(process_id()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // A configuration built by hand, which no parser checked.
+    node::configuration cfg{domain::config::network::regtest};
+    cfg.database.directory = dir;
+    cfg.database.db_max_size = 16ULL << 20;
+    cfg.network.threads = 0;
+    cfg.network.peers_file = dir / "peers.dat";
+    cfg.network.hosts_file = dir / "hosts.dat";
+    cfg.zmq.pubrawblock = "tcp://127.0.0.1:0";
+
+    // As for sv2 above: the log tells a refusal for the setting from a start
+    // that got as far as the database.
+    auto const sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(256);
+    auto const previous = spdlog::default_logger();
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>("captured", sink));
+    code result;
+    {
+        node::full_node node{cfg};
+        ::asio::io_context io;
+        auto started = ::asio::co_spawn(io, node.start(), ::asio::use_future);
+        io.run();
+        result = started.get();
+    }
+    spdlog::set_default_logger(previous);
+    auto const lines = sink->last_formatted();
+    auto const wrote = [&lines](std::string_view text) {
+        return std::ranges::any_of(lines, [text](std::string const& line) {
+            return line.find(text) != std::string::npos;
+        });
+    };
+    CHECK(result == error::operation_failed);
+    CHECK(wrote("zmq.pubrawblock needs a build with the option zmq"));
+    CHECK_FALSE(wrote("Failed to open database"));
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
 TEST_CASE("sv2 listener settings reject invalid ports", "[configuration tests][parser][sv2 template_provider]") {
     for (auto const* port : {"-1", "65536", "invalid"}) {
         node::parser parser(domain::config::network::regtest);

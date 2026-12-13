@@ -120,6 +120,9 @@ class KthRecipe(KnuthConanFileV2):
         # Stratum V2 for pools and miners. Not part of the consensus protocol,
         # so off unless asked for.
         "sv2": [True, False],
+        # ZeroMQ block and transaction notifications for pools and indexers.
+        # Not part of the consensus protocol, so off unless asked for.
+        "zmq": [True, False],
         # Signatures of two schemes at once, secp256k1 and a post-quantum one
         # (CHIP-2026-06). A draft, in no network upgrade, so off unless asked
         # for.
@@ -174,6 +177,7 @@ class KthRecipe(KnuthConanFileV2):
         "socks5": False,
         "bloom_filters": False,
         "sv2": False,
+        "zmq": False,
         "hybrid_signatures": False,
         "embed_utxo_bloom": False,
         "utxoz_reference": False,
@@ -440,6 +444,7 @@ class KthRecipe(KnuthConanFileV2):
         tc.variables["KTH_WITH_SOCKS5"] = option_on_off(self.options.socks5)
         tc.variables["KTH_WITH_BLOOM_FILTERS"] = option_on_off(self.options.bloom_filters)
         tc.variables["KTH_WITH_SV2"] = option_on_off(self.options.sv2)
+        tc.variables["KTH_WITH_ZMQ"] = option_on_off(self.options.zmq)
         tc.variables["KTH_WITH_HYBRID_SIGNATURES"] = option_on_off(self.options.hybrid_signatures)
         tc.variables["KTH_EMBED_UTXO_BLOOM"] = option_on_off(self.options.embed_utxo_bloom)
         tc.variables["KTH_UTXOZ_REFERENCE_MODE"] = option_on_off(self.options.utxoz_reference)
@@ -743,6 +748,8 @@ class KthRecipe(KnuthConanFileV2):
             self.cpp_info.components["node"].defines.append("KTH_WITH_BLOOM_FILTERS")
         if self.options.sv2 and self.settings.os != "Emscripten":
             self.cpp_info.components["node"].defines.append("KTH_WITH_SV2")
+        if self.options.zmq and self.settings.os != "Emscripten":
+            self.cpp_info.components["node"].defines.append("KTH_WITH_ZMQ")
         # Node depends on blockchain and optionally network (if not Emscripten).
         # ftxui is consumed by the node-exe TUI dashboard (executable, not a
         # library component); listing it here keeps Conan 2's strict

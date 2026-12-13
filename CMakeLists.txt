@@ -85,6 +85,7 @@ option(KTH_WITH_NEUTRINO "Build the compact block filters for light wallets (Neu
 option(KTH_WITH_SOCKS5 "Build outbound connections through a SOCKS5 proxy" OFF)
 option(KTH_WITH_BLOOM_FILTERS "Build serving wallets that load a bloom filter (BIP37)" OFF)
 option(KTH_WITH_SV2 "Build Stratum V2 for pools and miners" OFF)
+option(KTH_WITH_ZMQ "Build ZeroMQ block and transaction notifications" OFF)
 option(KTH_WITH_HYBRID_SIGNATURES "Build the signatures of two schemes at once (CHIP-2026-06)" OFF)
 # The regular filter built is the one of Bitcoin Cash, which is not the basic
 # filter of BIP158: another currency would serve filters its wallets cannot use.

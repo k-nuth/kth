@@ -33,6 +33,13 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
 
+#if defined(KTH_WITH_ZMQ) && ! defined(__EMSCRIPTEN__)
+#include <kth/node/zmq/notifications.hpp>
+#if defined(KTH_WITH_RPC)
+#include <kth/node/zmq/rpc.hpp>
+#endif
+#endif
+
 namespace kth::node {
 
 using namespace kth::blockchain;
@@ -66,6 +73,7 @@ full_node::full_node(configuration const& configuration)
     , compact_tips_(chain_)
     , rpc_settings_(configuration.rpc)
     , sv2_settings_(configuration.sv2)
+    , zmq_settings_(configuration.zmq)
 #else
     : node_settings_(configuration.node)
     , chain_settings_(configuration.chain)
@@ -81,6 +89,7 @@ full_node::full_node(configuration const& configuration)
     )
     , rpc_settings_(configuration.rpc)
     , sv2_settings_(configuration.sv2)
+    , zmq_settings_(configuration.zmq)
 #endif
 {
 #if ! defined(__EMSCRIPTEN__)
@@ -147,6 +156,22 @@ full_node::~full_node() {
     // The parser refuses this too; a configuration built by hand gets here.
     if (sv2_settings_.enabled) {
         spdlog::error("[node] sv2.enabled needs a build with the option sv2.");
+        co_return error::operation_failed;
+    }
+#endif
+
+#if defined(KTH_WITH_ZMQ) && ! defined(__EMSCRIPTEN__)
+    // The parser refuses this too; a configuration built by hand gets here.
+    // Planned before the chain opens, the publisher is made once it has.
+    auto zmq_endpoints = zmq::endpoints(zmq_settings_);
+    if ( ! zmq_endpoints) {
+        spdlog::error("[node] {}", zmq_endpoints.error());
+        co_return error::operation_failed;
+    }
+#elif ! defined(__EMSCRIPTEN__)
+    // The parser refuses this too; a configuration built by hand gets here.
+    if (auto const refusal = zmq_refusal(zmq_settings_); ! refusal.empty()) {
+        spdlog::error("[node] {}", refusal);
         co_return error::operation_failed;
     }
 #endif
@@ -282,6 +307,24 @@ full_node::~full_node() {
     }
 #endif
 
+// The ZeroMQ publisher binds before the network starts too: an address it
+// cannot bind is a failed start, as in BCHN.
+#if defined(KTH_WITH_ZMQ) && ! defined(__EMSCRIPTEN__)
+    if ( ! zmq_endpoints->empty()) {
+        zmq_publisher_ = std::make_unique<zmq::publisher>(std::move(*zmq_endpoints),
+            network_.thread_pool().get_executor(), &chain_, &work_changes_.subscribe());
+        if (auto const bound = zmq_publisher_->bind(); ! bound) {
+            spdlog::error("[node] {}", bound.error());
+            zmq_publisher_.reset();
+#if defined(KTH_WITH_GRPC)
+            if (grpc_server_) grpc_server_->stop();
+#endif
+            (void)chain_.stop();
+            co_return error::listen_failed;
+        }
+    }
+#endif
+
 #if ! defined(__EMSCRIPTEN__)
     // Compact blocks peers send (BIP152), rebuilt from the mempool once the
     // node is caught up, and the blocktxn that completes one: both taken
@@ -302,6 +345,10 @@ full_node::~full_node() {
         // the chain is destroyed. Its calls see the stopped chain meanwhile.
         if (grpc_server_) grpc_server_->stop();
 #endif
+#if defined(KTH_WITH_ZMQ)
+        // Bound, never run: closing its listeners is all there is to end.
+        zmq_publisher_.reset();
+#endif
         (void)chain_.stop();
         co_return ec;
     }
@@ -310,8 +357,14 @@ full_node::~full_node() {
 #if defined(KTH_WITH_RPC) && ! defined(__EMSCRIPTEN__)
     if (rpc_settings_.enabled) {
         auto rpc_executor = network_.thread_pool().get_executor();
+        std::function<void(rpc::dispatcher&)> methods;
+#if defined(KTH_WITH_ZMQ)
+        methods = [this](rpc::dispatcher& dispatcher) {
+            zmq::add_rpc_methods(dispatcher, zmq_settings_);
+        };
+#endif
         rpc_server_ = std::make_unique<rpc::server>(rpc_settings_, chain_, rpc_executor, &network_, started_,
-            std::function<void(rpc::dispatcher&)>{}, &work_changes_.subscribe());
+            methods, &work_changes_.subscribe());
     } else {
         spdlog::info("[node] JSON-RPC server disabled (rpc.enabled=false).");
     }
@@ -394,8 +447,11 @@ full_node::~full_node() {
 #if defined(KTH_WITH_SV2)
         if (template_provider_) template_provider_->stop();
 #endif
+#if defined(KTH_WITH_ZMQ)
+        if (zmq_publisher_) zmq_publisher_->stop();
+#endif
     };
-    co_await (core() && run_rpc() && run_sv2() && work_changes_.run(chain_));
+    co_await (core() && run_rpc() && run_sv2() && run_zmq() && work_changes_.run(chain_));
     spdlog::debug("[full_node] All parallel tasks completed");
 #else
     // WASM: only blockchain subscriber (no network)
@@ -418,6 +474,13 @@ full_node::~full_node() {
 ::asio::awaitable<void> full_node::run_sv2() {
 #if defined(KTH_WITH_SV2)
     if (template_provider_) co_await template_provider_->run();
+#endif
+    co_return;
+}
+
+::asio::awaitable<void> full_node::run_zmq() {
+#if defined(KTH_WITH_ZMQ)
+    if (zmq_publisher_) co_await zmq_publisher_->run();
 #endif
     co_return;
 }
@@ -590,6 +653,9 @@ void full_node::stop() {
 #endif
 #if defined(KTH_WITH_SV2) && ! defined(__EMSCRIPTEN__)
     if (template_provider_) template_provider_->stop();
+#endif
+#if defined(KTH_WITH_ZMQ) && ! defined(__EMSCRIPTEN__)
+    if (zmq_publisher_) zmq_publisher_->stop();
 #endif
 #if ! defined(__EMSCRIPTEN__)
     // IMPORTANT: Only stop the network here, NOT the chain!

@@ -46,6 +46,28 @@ struct KND_API sv2_settings {
     uint16_t port = 8442;
 };
 
+/// ZeroMQ notifications, BCHN's -zmqpub<topic> options: each topic is
+/// published on a tcp://host:port address, or not at all while its address is
+/// empty. Topics may share an address. Read only by a build with the option
+/// zmq; a build without it refuses to start with an address set.
+struct KND_API zmq_settings {
+    /// Bitcoin Core's -zmqpub<topic>hwm default, libzmq's ZMQ_SNDHWM default
+    /// (src/zmq/zmqabstractnotifier.h, DEFAULT_ZMQ_SNDHWM, at v28.0). BCHN
+    /// has no such option and keeps that default.
+    static constexpr uint32_t default_hwm = 1000;
+
+    std::string pubhashblock;
+    std::string pubhashtx;
+    std::string pubrawblock;
+    std::string pubrawtx;
+    /// The messages of a topic queued for one subscriber before the next ones
+    /// are dropped for it (Bitcoin Core's -zmqpub<topic>hwm).
+    uint32_t pubhashblockhwm = default_hwm;
+    uint32_t pubhashtxhwm = default_hwm;
+    uint32_t pubrawblockhwm = default_hwm;
+    uint32_t pubrawtxhwm = default_hwm;
+};
+
 /// Common database configuration settings, properties not thread safe.
 struct KND_API settings {
     settings();

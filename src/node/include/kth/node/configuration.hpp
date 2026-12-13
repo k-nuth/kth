@@ -6,6 +6,7 @@
 #define KTH_NODE_CONFIGURATION_HPP
 
 #include <filesystem>
+#include <string>
 #include <string_view>
 
 #include <kth/blockchain.hpp>
@@ -57,6 +58,7 @@ struct KND_API configuration {
     node::settings node;
     node::rpc_settings rpc;
     node::sv2_settings sv2;
+    node::zmq_settings zmq;
     blockchain::settings chain;
     database::settings database;
 #if ! defined(__EMSCRIPTEN__)
@@ -70,6 +72,12 @@ struct KND_API configuration {
 /// the settings carry no date.
 [[nodiscard]]
 KND_API std::string_view peano_date_refusal(configuration const& cfg);
+
+/// Why this build cannot publish the ZeroMQ notifications `settings` ask for:
+/// it was built without the feature, or an address or a high water mark
+/// cannot be served. Empty when it can, and when no topic has an address.
+[[nodiscard]]
+KND_API std::string zmq_refusal(zmq_settings const& settings);
 
 } // namespace kth::node
 
