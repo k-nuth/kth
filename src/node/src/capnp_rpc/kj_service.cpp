@@ -334,9 +334,13 @@ struct template_reservation {
     bool held = false;
 };
 
+// Admit, hand to the owner strand, and wait for the answer without blocking
+// the KJ loop. `deliver` runs on this thread and writes the results.
+// `payload` belongs to the call's parameters and is copied into the request
+// only once the call is admitted, so a refused call costs no copy.
 template <typename Deliver>
 kj::Promise<void> submit_call(conn_state& conn, request_msg request, bool is_waiter,
-    Deliver deliver) {
+    Deliver deliver, capnp::Data::Reader payload = {}) {
     auto const& lim = conn.shared.lim;
     auto reject = [&](failure const& why) {
         deliver(reply{why});
@@ -368,6 +372,7 @@ kj::Promise<void> submit_call(conn_state& conn, request_msg request, bool is_wai
     auto guard = kj::heap<call_guard>(conn.shared, kj::addRef(conn), id, is_waiter);
     request.id = id;
     request.done = kj::mv(paf.fulfiller);
+    request.payload = data_chunk(payload.begin(), payload.end());
 
     if ( ! conn.shared.post(std::move(request))) {
         // The mailbox holds a request and a cancel per admitted call, but a
@@ -436,11 +441,10 @@ protected:
         req.version = params.getVersion();
         req.timestamp = params.getTimestamp();
         req.nonce = params.getNonce();
-        req.payload = data_chunk(coinbase.begin(), coinbase.end());
         return submit_call(*conn_, std::move(req), /*is_waiter*/ false,
             [context](reply&& answer) mutable {
                 fill(context.getResults().initResult(), answer);
-            });
+            }, coinbase);
     }
 
 private:
@@ -622,9 +626,8 @@ private:
         request_msg req;
         req.kind = kind;
         req.hash = hash;
-        req.payload = data_chunk(payload.begin(), payload.end());
         req.job_id = std::move(job_id);
-        return submit_call(*conn_, std::move(req), /*is_waiter*/ false, kj::mv(deliver));
+        return submit_call(*conn_, std::move(req), /*is_waiter*/ false, kj::mv(deliver), payload);
     }
 
     kj::Own<conn_state> conn_;
