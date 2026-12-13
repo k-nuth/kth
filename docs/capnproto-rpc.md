@@ -173,7 +173,9 @@ transaction list on the node instead of serializing it eagerly on creation:
   `minMempoolWaitMs` (default `60000` ms) has elapsed, a mempool change wakes
   `waitNext` when the newly selected template gains at least `feeThreshold`
   satoshis (`0` wakes on any mempool movement; `UInt64` max ignores mempool
-  changes). Dropping all client references to a `MiningTemplate`, cancelling a
+  changes). While a block is being connected no template can be built, so
+  `waitNext` keeps waiting for the ring that ends the connection instead of
+  failing. Dropping all client references to a `MiningTemplate`, cancelling a
   call, or closing the connection releases the node-side template entry via the
   owner strand.
 * `getBlock` serves only validated blocks of the active chain at or below the

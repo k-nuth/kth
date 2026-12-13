@@ -65,8 +65,23 @@ using reader_ptr = std::shared_ptr<chain_reader const>;
     co_return co_await reader->submit_light(std::move(solved), std::move(job_id));
 }
 
-::asio::awaitable<result<rpc::work_snapshot>> read_work_snapshot(reader_ptr reader) {
+::asio::awaitable<std::expected<rpc::work_snapshot, rpc::mining_failure>>
+read_work_snapshot(reader_ptr reader) {
     co_return reader->work_snapshot();
+}
+
+// Whether `bell` rang. False when the wait was aborted: the server is shutting
+// down or the call ended.
+::asio::awaitable<bool> rung(::asio::any_io_executor executor, mining::doorbell& bell) {
+    auto const [ec, selected] = co_await ::asio::experimental::make_select(
+        ::asio::experimental::receive(bell)
+    ).async_wait(executor, ::asio::experimental::channel_select_options{},
+        std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+    co_return ec != ::asio::error::operation_aborted && selected.index == 0;
+}
+
+bool connecting(std::expected<rpc::work_snapshot, rpc::mining_failure> const& snapshot) {
+    return ! snapshot && snapshot.error().kind == rpc::mining_error::transition;
 }
 
 std::string as_bytes(hash_digest const& hash) {
@@ -179,6 +194,7 @@ rpc_status to_status(rpc::tx_submit_failure const& failed) {
 rpc_status to_status(rpc::mining_failure const& failed) {
     switch (failed.kind) {
         case rpc::mining_error::unavailable:
+        case rpc::mining_error::transition:
             return {status_code::unavailable, failed.reason};
         case rpc::mining_error::internal:
             return {status_code::internal, failed.reason};
@@ -273,12 +289,8 @@ chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store
         co_return std::move(*outcome);
     };
     reader.work_changes = work_changes;
-    reader.work_snapshot = [&chain]() -> result<rpc::work_snapshot> {
-        auto snap = rpc::read_work_snapshot(chain);
-        if ( ! snap) {
-            return std::unexpected(to_status(snap.error()));
-        }
-        return *snap;
+    reader.work_snapshot = [&chain] {
+        return rpc::read_work_snapshot(chain);
     };
     return reader;
 }
@@ -462,26 +474,34 @@ handlers make_chain_handlers(chain_reader reader, v1::Network network,
             auto const executor = co_await ::asio::this_coro::executor;
             // Arm before reading so a change racing the initial snapshot is never missed.
             auto watching = bell->watch();
-            auto const initial = co_await on_chain(chain_executor, read_work_snapshot(shared));
+            auto initial = co_await on_chain(chain_executor, read_work_snapshot(shared));
+            // While a block is being connected the tip it moves to is not
+            // published yet: wait for the ring that ends the connection.
+            while (connecting(initial)) {
+                if ( ! co_await rung(executor, *watching)) {
+                    co_return result<void>{};
+                }
+                watching = bell->watch();
+                initial = co_await on_chain(chain_executor, read_work_snapshot(shared));
+            }
             if ( ! initial) {
-                co_return std::unexpected(initial.error());
+                co_return std::unexpected(to_status(initial.error()));
             }
             auto last = *initial;
             if ( ! co_await send(make_work_event(last, v1::MINING_WORK_CHANGE_INITIAL))) {
                 co_return result<void>{};
             }
             for (;;) {
-                auto const [ec, selected] = co_await ::asio::experimental::make_select(
-                    ::asio::experimental::receive(*watching)
-                ).async_wait(executor, ::asio::experimental::channel_select_options{},
-                    std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-                if (ec == ::asio::error::operation_aborted || selected.index != 0) {
+                if ( ! co_await rung(executor, *watching)) {
                     co_return result<void>{};
                 }
                 watching = bell->watch();
                 auto const current = co_await on_chain(chain_executor, read_work_snapshot(shared));
+                if (connecting(current)) {
+                    continue;
+                }
                 if ( ! current) {
-                    co_return std::unexpected(current.error());
+                    co_return std::unexpected(to_status(current.error()));
                 }
                 auto const change = rpc::classify_work_change(last, *current);
                 if (change == rpc::work_change::none) {

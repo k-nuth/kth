@@ -2088,3 +2088,61 @@ TEST_CASE("capnp rpc waitNext wakes on tip and obeys +/-1 satoshi mempool feeThr
     CHECK(sub2_resp.getResult().getOk().getVerdict() == v1::BlockVerdict::ACCEPTED);
     CHECK( ! node.chain.chain().mempool_ref().contains(spend.hash()));
 }
+
+TEST_CASE("capnp rpc waitNext keeps the mempool floor and waits through a block connection on a real chain", "[capnp rpc][capnp mining]") {
+    real_mining_node node("capnp_real_wait_transition", /*seed_blocks*/ 100);
+    kj_env env;
+    client c(env, node.port);
+    auto chain = c.chain();
+
+    auto created = env.wait(chain.createNewBlockRequest().send());
+    REQUIRE(created.getResult().isOk());
+    REQUIRE(created.getResult().getOk().getNextBlock().getHeight() == 101u);
+    auto t0 = created.getResult().getOk().getTemplate();
+
+    // A mempool change after t0 was built.
+    constexpr uint64_t exact_fee = 1500;
+    auto const flags = node.chain.chain().chain_settings().enabled_flags();
+    auto const& matured_cb = node.trunk.front().transactions().front();
+    auto const spend = test::spend_p2pkh(matured_cb, 0, matured_cb.outputs()[0].value() - exact_fee, flags);
+    auto const spend_wire = to_data_chunk(spend, /*wire*/ true);
+    REQUIRE(env.wait(submit_request(chain, spend_wire).send()).getResult().isOk());
+    REQUIRE(node.chain.chain().mempool_ref().contains(spend.hash()));
+
+    // Inside minMempoolWaitMs the change is not offered yet.
+    {
+        auto req = t0.waitNextRequest();
+        req.getOptions().setTimeoutMs(100);
+        req.getOptions().setMinMempoolWaitMs(10000);
+        req.getOptions().setFeeThreshold(0);
+        CHECK(env.wait(req.send()).getResult().isTimedOut());
+    }
+
+    // While a block is being connected no template can be built. The call
+    // waits for the ring that ends the connection instead of failing.
+    REQUIRE(node.chain.chain().begin_transition());
+    auto parked_req = t0.waitNextRequest();
+    parked_req.getOptions().setTimeoutMs(10000);
+    parked_req.getOptions().setMinMempoolWaitMs(0);
+    parked_req.getOptions().setFeeThreshold(0);
+    auto parked = parked_req.send();
+    {
+        auto req = t0.waitNextRequest();
+        req.getOptions().setTimeoutMs(100);
+        req.getOptions().setMinMempoolWaitMs(0);
+        req.getOptions().setFeeThreshold(0);
+        auto resp = env.wait(req.send());
+        CHECK(resp.getResult().isTimedOut());
+    }
+    node.chain.chain().end_transition();
+
+    auto woken = env.wait(kj::mv(parked));
+    REQUIRE(woken.getResult().isNext());
+    auto next = woken.getResult().getNext();
+    CHECK(next.getNextBlock().getHeight() == 101u);
+    CHECK(next.getNextBlock().getCoinbaseValue() == domain::chain::block::subsidy(101u, false) + exact_fee);
+    auto txs = env.wait(next.getTemplate().getTransactionsRequest().send());
+    REQUIRE(txs.getResult().isOk());
+    REQUIRE(txs.getResult().getOk().size() == 1u);
+    CHECK(hash_of(txs.getResult().getOk()[0].getHash()) == spend.hash());
+}

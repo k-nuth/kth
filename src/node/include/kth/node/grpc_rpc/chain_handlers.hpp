@@ -102,7 +102,9 @@ struct chain_reader {
         std::shared_ptr<domain::message::block const>, std::string)> submit_light;
     /// Published tip + mempool state and work-change doorbell for
     /// WatchMiningWork. Without both, WatchMiningWork answers UNIMPLEMENTED.
-    std::function<result<rpc::work_snapshot>()> work_snapshot;
+    /// A mining_error::transition answer (a block is being connected) is not
+    /// sent to the client: the stream waits for the ring that ends it.
+    std::function<std::expected<rpc::work_snapshot, rpc::mining_failure>()> work_snapshot;
     mining::doorbell* work_changes{nullptr};
 };
 

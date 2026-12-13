@@ -187,9 +187,12 @@ struct harness {
         }
         if (with_mining && with_work_stream) {
             reader.work_changes = &work_changes;
-            reader.work_snapshot = [this]() -> result<node::rpc::work_snapshot> {
+            reader.work_snapshot = [this] {
                 chain.note();
-                return work_snap();
+                auto snapshot = work_snap();
+                ++snapshot_reads;
+                snapshot_reads.notify_all();
+                return snapshot;
             };
         }
         service = std::make_unique<transport>(options,
@@ -221,13 +224,22 @@ struct harness {
         };
     std::atomic<uint64_t> mempool_gen{1};
     node::mining::doorbell work_changes{1};
-    std::function<result<node::rpc::work_snapshot>()> work_snap = [this]() -> result<node::rpc::work_snapshot> {
+    using snapshot_result = std::expected<node::rpc::work_snapshot, node::rpc::mining_failure>;
+    std::function<snapshot_result()> work_snap = [this]() -> snapshot_result {
         auto const view = chain.chain_view();
         if ( ! view) {
-            return std::unexpected(rpc_status{status_code::unavailable, "no tip"});
+            return std::unexpected(node::rpc::mining_failure{node::rpc::mining_error::unavailable, "no tip"});
         }
         return node::rpc::work_snapshot{view->tip_hash, view->connected_tip_height, mempool_gen.load()};
     };
+    // Snapshot reads made so far, by every stream: a test waits for a stream
+    // to have read the state before changing it.
+    std::atomic<int> snapshot_reads{0};
+    void await_snapshot_reads(int count) {
+        for (auto seen = snapshot_reads.load(); seen < count; seen = snapshot_reads.load()) {
+            snapshot_reads.wait(seen);
+        }
+    }
     std::vector<std::shared_ptr<domain::message::block const>> submitted;
     std::vector<std::string> jobs_asked;
     ::asio::thread_pool chain_pool;
@@ -831,11 +843,14 @@ TEST_CASE("grpc WatchMiningWork streams initial, mempool and tip updates and sup
     CHECK(ev2.change() == v1::MINING_WORK_CHANGE_INITIAL);
     CHECK(ev2.block_height() == 790u);
 
-    // Spurious ring with identical tip and mempool generation emits nothing;
-    // bumping the mempool next makes MEMPOOL the next event observed.
+    // A ring that moved nothing emits nothing: both streams read the same tip
+    // and generation again before the mempool moves, so the next event either
+    // reads is the MEMPOOL one.
+    h.await_snapshot_reads(2);
     REQUIRE(h.work_changes.try_send(std::monostate{}));
+    h.await_snapshot_reads(4);
     h.mempool_gen.store(2);
-    (void)h.work_changes.try_send(std::monostate{});
+    REQUIRE(h.work_changes.try_send(std::monostate{}));
 
     REQUIRE(r1->Read(&ev1));
     CHECK(ev1.change() == v1::MINING_WORK_CHANGE_MEMPOOL);
@@ -873,12 +888,85 @@ TEST_CASE("grpc WatchMiningWork streams initial, mempool and tip updates and sup
     (void)r2->Finish();
 }
 
+TEST_CASE("grpc WatchMiningWork sends nothing while a block is being connected", "[grpc chain][grpc mining]") {
+    auto const tip1 = domain::chain::block::genesis_mainnet().hash();
+    auto const tip2 = domain::chain::block::genesis_regtest().hash();
+    std::atomic<bool> connecting{false};
+    std::atomic<bool> connected{false};
+    auto const script = [&](harness& h) {
+        h.chain.published = [&] {
+            return std::make_shared<fake_chain::view const>(
+                connected.load() ? fake_chain::view{tip2, 791} : fake_chain::view{tip1, 790});
+        };
+        h.work_snap = [&h, &connecting]() -> harness::snapshot_result {
+            if (connecting.load()) {
+                return std::unexpected(node::rpc::mining_failure{
+                    node::rpc::mining_error::transition, "a block is being connected"});
+            }
+            auto const view = h.chain.chain_view();
+            return node::rpc::work_snapshot{view->tip_hash, view->connected_tip_height, h.mempool_gen.load()};
+        };
+    };
+
+    SECTION("a change read during the connection is not sent; the tip after it is") {
+        harness h;
+        script(h);
+        grpc::ClientContext ctx;
+        auto stream = client(h.port).watch_mining_work(ctx);
+        v1::MiningWorkEvent event;
+        REQUIRE(stream->Read(&event));
+        CHECK(event.change() == v1::MINING_WORK_CHANGE_INITIAL);
+
+        // The connection has removed its transactions from the mempool and
+        // not published its tip yet.
+        connecting = true;
+        h.mempool_gen.store(2);
+        REQUIRE(h.work_changes.try_send(std::monostate{}));
+        h.await_snapshot_reads(2);
+
+        // It ends: the tip is published and the transition's ring follows.
+        connected = true;
+        connecting = false;
+        REQUIRE(h.work_changes.try_send(std::monostate{}));
+        REQUIRE(stream->Read(&event));
+        CHECK(event.change() == v1::MINING_WORK_CHANGE_TIP);
+        CHECK(event.block_height() == 791u);
+        CHECK(event.best_block_hash() == as_bytes(tip2));
+
+        ctx.TryCancel();
+        while (stream->Read(&event)) {}
+        (void)stream->Finish();
+    }
+
+    SECTION("a stream opened during the connection starts once it ends") {
+        connecting = true;
+        harness h;
+        script(h);
+        grpc::ClientContext ctx;
+        auto stream = client(h.port).watch_mining_work(ctx);
+        h.await_snapshot_reads(1);
+
+        connected = true;
+        connecting = false;
+        REQUIRE(h.work_changes.try_send(std::monostate{}));
+        v1::MiningWorkEvent event;
+        REQUIRE(stream->Read(&event));
+        CHECK(event.change() == v1::MINING_WORK_CHANGE_INITIAL);
+        CHECK(event.block_height() == 791u);
+        CHECK(event.best_block_hash() == as_bytes(tip2));
+
+        ctx.TryCancel();
+        while (stream->Read(&event)) {}
+        (void)stream->Finish();
+    }
+}
+
 TEST_CASE("grpc WatchMiningWork reports UNAVAILABLE when chain snapshot fails and UNIMPLEMENTED when absent", "[grpc chain][grpc mining]") {
     {
         harness h;
         h.work_snap = [] {
-            return result<node::rpc::work_snapshot>(
-                std::unexpected(rpc_status{status_code::unavailable, "chain not ready"}));
+            return harness::snapshot_result(std::unexpected(node::rpc::mining_failure{
+                node::rpc::mining_error::unavailable, "chain not ready"}));
         };
         grpc::ClientContext ctx;
         auto reader = client(h.port).watch_mining_work(ctx);

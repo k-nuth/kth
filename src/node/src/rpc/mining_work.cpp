@@ -21,8 +21,11 @@ namespace kth::node::rpc {
 namespace {
 
 mining_failure from_code(code const& ec) {
+    if (ec == error::transition_in_progress) {
+        return {mining_error::transition, ec.message()};
+    }
     auto const not_yet = ec == error::service_stopped || ec == error::node_behind ||
-        ec == error::node_stale || ec == error::transition_in_progress;
+        ec == error::node_stale;
     return {not_yet ? mining_error::unavailable : mining_error::internal, ec.message()};
 }
 
@@ -276,8 +279,16 @@ std::expected<work_snapshot, mining_failure> read_work_snapshot(
         return std::unexpected(mining_failure{mining_error::unavailable,
             "the chain has not published a tip yet"});
     }
-    return work_snapshot{view->tip_hash, uint64_t(view->connected_tip_height),
+    work_snapshot const snapshot{view->tip_hash, uint64_t(view->connected_tip_height),
         chain.mempool_ref().generation()};
+    // Asked after the reads: a connection that began before them may have
+    // changed the mempool already and not yet published its tip, and the ring
+    // that ends it follows.
+    if (chain.transition_in_progress()) {
+        return std::unexpected(mining_failure{mining_error::transition,
+            "a block is being connected"});
+    }
+    return snapshot;
 }
 
 std::expected<domain::message::block, solution_decode_error> assemble_solution(

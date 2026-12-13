@@ -73,6 +73,7 @@ failure from_submission(rpc::tx_submit_failure const& failed) {
 failure from_mining(rpc::mining_failure const& failed) {
     switch (failed.kind) {
         case rpc::mining_error::unavailable:
+        case rpc::mining_error::transition:
             return {status::unavailable, failed.reason};
         case rpc::mining_error::internal:
             return {status::internal, failed.reason};
@@ -389,37 +390,49 @@ bool active_at(blockchain::block_chain const& chain, size_t height, hash_digest 
     for (;;) {
         // Watch before reading so a change racing the check closes this doorbell.
         auto const watching = bell != nullptr ? bell->watch() : std::shared_ptr<mining::doorbell>{};
+        // Set when a template could not be built because a block is being
+        // connected: the ring that ends the connection follows, so wait for it.
+        bool connecting = false;
         auto const view = chain_.chain_view();
         if ( ! view || view->tip_hash != prev_tip) {
             auto fresh = co_await rpc::fetch_block_work(chain_);
-            if ( ! fresh) {
+            if (fresh) {
+                co_return wait_next_outcome{held_->store(std::move(*fresh))};
+            }
+            if (fresh.error().kind != rpc::mining_error::transition) {
                 co_return std::unexpected(from_mining(fresh.error()));
             }
-            co_return wait_next_outcome{held_->store(std::move(*fresh))};
+            connecting = true;
         }
 
         auto const cur_gen = chain_.mempool_ref().generation();
         auto const now = steady_clock::now();
-        if ( ! tip_only && now >= mempool_deadline && cur_gen != checked_gen) {
+        if ( ! connecting && ! tip_only && now >= mempool_deadline && cur_gen != checked_gen) {
             auto fresh = co_await rpc::fetch_block_work(chain_, checked_gen);
-            if ( ! fresh) {
+            if (fresh) {
+                auto const tip_after = chain_.chain_view();
+                if ( ! tip_after || tip_after->tip_hash != prev_tip ||
+                    fresh->tmpl.previous_block_hash != prev_tip) {
+                    co_return wait_next_outcome{held_->store(std::move(*fresh))};
+                }
+                auto const new_fees = fresh->tmpl.selection.total_fees;
+                auto const fee_gain = new_fees > prev_fees ? (new_fees - prev_fees) : uint64_t{0};
+                if (options.fee_threshold == 0 || fee_gain >= options.fee_threshold) {
+                    co_return wait_next_outcome{held_->store(std::move(*fresh))};
+                }
+                // The generation these fees were read at. A cached selection
+                // can be older than cur_gen, and the changes after it are
+                // still to be checked.
+                checked_gen = fresh->tmpl.mempool_generation;
+                if (has_timeout && steady_clock::now() >= timeout_deadline) {
+                    co_return wait_next_outcome{std::nullopt};
+                }
+                continue;
+            }
+            if (fresh.error().kind != rpc::mining_error::transition) {
                 co_return std::unexpected(from_mining(fresh.error()));
             }
-            auto const tip_after = chain_.chain_view();
-            if ( ! tip_after || tip_after->tip_hash != prev_tip ||
-                fresh->tmpl.previous_block_hash != prev_tip) {
-                co_return wait_next_outcome{held_->store(std::move(*fresh))};
-            }
-            auto const new_fees = fresh->tmpl.selection.total_fees;
-            auto const fee_gain = new_fees > prev_fees ? (new_fees - prev_fees) : uint64_t{0};
-            if (options.fee_threshold == 0 || fee_gain >= options.fee_threshold) {
-                co_return wait_next_outcome{held_->store(std::move(*fresh))};
-            }
-            checked_gen = std::max(cur_gen, fresh->tmpl.mempool_generation);
-            if (has_timeout && steady_clock::now() >= timeout_deadline) {
-                co_return wait_next_outcome{std::nullopt};
-            }
-            continue;
+            connecting = true;
         }
 
         if (has_timeout && now >= timeout_deadline) {

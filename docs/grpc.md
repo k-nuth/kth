@@ -86,9 +86,14 @@ the current connected tip hash and height, then watches the node's
 `work_changes` doorbell without polling and emits `TIP` whenever the active tip
 changes (taking precedence if both tip and mempool moved together) or `MEMPOOL`
 whenever the mempool changes at the same tip. Spurious wake-ups with no state
-movement are suppressed. It ends with `UNAVAILABLE` if the chain cannot serve
-work or when the server shuts down, or `RESOURCE_EXHAUSTED` if `max_streams` is
-already reached (leaving `max_in_flight` for unary calls untouched). `GetBlockTemplate` is `getblocktemplate` in template mode, without
+movement are suppressed. While a block is being connected the stream sends
+nothing: the mempool can change for a tip not published yet, so it waits for
+the ring that ends the connection and then sends `TIP`. It ends with
+`UNAVAILABLE` if the chain cannot serve work or when the server shuts down, or
+`RESOURCE_EXHAUSTED` if `max_streams` is already reached (leaving
+`max_in_flight` for unary calls untouched).
+
+`GetBlockTemplate` is `getblocktemplate` in template mode, without
 long polling: the template the chain's cache holds for the next block, with
 the default coinbase reserve, and its transactions in the order they go after
 the coinbase. `BlockTemplate` carries what the JSON object does except the

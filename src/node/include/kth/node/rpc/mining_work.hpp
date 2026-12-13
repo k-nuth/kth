@@ -34,7 +34,8 @@ namespace kth::node::rpc {
 
 // Why a template call has no template for the client.
 enum class mining_error {
-    unavailable,  // the node is stopping, or cannot give work yet (behind, stale, in a transition): ask again
+    unavailable,  // the node is stopping, or cannot give work yet (behind, stale): ask again
+    transition,   // a block is being connected; the ring that ends it follows: ask again then
     internal,     // the node failed in a way that is not the client's fault
 };
 
@@ -160,7 +161,9 @@ enum class work_change {
 KND_API work_change classify_work_change(
     work_snapshot const& previous, work_snapshot const& current) noexcept;
 
-// Read the current tip and mempool generation from `chain`.
+// Read the current tip and mempool generation from `chain`. While a block is
+// being connected the answer is mining_error::transition: the mempool may have
+// changed for a tip not published yet.
 KND_API std::expected<work_snapshot, mining_failure>
 read_work_snapshot(blockchain::block_chain const& chain);
 
