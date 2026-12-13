@@ -12,8 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include <boost/unordered/unordered_flat_map.hpp>
-
 #include <kth/domain/chain/compact.hpp>
 #include <kth/domain/config/network.hpp>
 #include <kth/infrastructure/formats/base_16.hpp>
@@ -21,6 +19,7 @@
 
 #include <kth/node/mining/block_submit.hpp>
 #include <kth/node/rpc/json.hpp>
+#include <kth/node/rpc/mining_work.hpp>
 #include <kth/node/rpc/query.hpp>
 
 namespace kth::node::rpc {
@@ -101,11 +100,7 @@ std::string render_block_template(blockchain::mining_template const& tmpl,
     }
 
     auto const& txs = tmpl.selection.txs;
-    boost::unordered_flat_map<hash_digest, size_t> position;
-    position.reserve(txs.size());
-    // One generation mark per possible parent, reused for every transaction.
-    // No per-input scan or per-transaction clearing of the whole table.
-    std::vector<size_t> last_dependency(txs.size(), txs.size());
+    auto const depends = template_depends(txs);
 
     writer w;
     w.begin_object();
@@ -121,18 +116,10 @@ std::string render_block_template(blockchain::mining_template const& tmpl,
         w.field("txid", encode_hash(txid));
         w.field("hash", encode_hash(txid));
         // Parents that come earlier in the template, as BIP22 numbers them.
-        std::vector<uint64_t> depends;
-        for (auto const& input : tx.inputs()) {
-            auto const it = position.find(input.previous_output().hash());
-            if (it != position.end() && last_dependency[it->second - 1] != i) {
-                last_dependency[it->second - 1] = i;
-                depends.push_back(it->second);
-            }
-        }
-        if ( ! depends.empty()) {
+        if ( ! depends[i].empty()) {
             w.key("depends").begin_array();
-            for (auto const index : depends) {
-                w.value(index);
+            for (auto const index : depends[i]) {
+                w.value(uint64_t(index));
             }
             w.end_array();
         }
@@ -142,7 +129,6 @@ std::string render_block_template(blockchain::mining_template const& tmpl,
             w.field("sigops", uint64_t(policy.sigchecks));
         }
         w.end_object();
-        position.emplace(txid, i + 1);
     }
     w.end_array();
     w.key("coinbaseaux").begin_object().field("flags", "").end_object();

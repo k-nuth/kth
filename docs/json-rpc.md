@@ -17,12 +17,13 @@ the listener remains **off at runtime by default**.
 | --- | --- | --- | --- |
 | JSON-RPC | `-o '&:rpc=jsonrpc'` | `-DKTH_RPC_BACKEND=jsonrpc` | Implemented; default |
 | None | `-o '&:rpc=none'` | `-DKTH_RPC_BACKEND=none` | No RPC listener or llhttp dependency |
-| gRPC + Protobuf | `-o '&:rpc=grpc'` | `-DKTH_RPC_BACKEND=grpc` | Implemented; typed API (chain reads and transaction submission), see [grpc.md](grpc.md) |
-| Cap'n Proto RPC | `-o '&:rpc=capnproto'` | `-DKTH_RPC_BACKEND=capnproto` | Implemented; typed API (chain reads and transaction submission), see [capnproto-rpc.md](capnproto-rpc.md) |
+| gRPC + Protobuf | `-o '&:rpc=grpc'` | `-DKTH_RPC_BACKEND=grpc` | Implemented; typed API (chain reads, transaction submission and mining), see [grpc.md](grpc.md) |
+| Cap'n Proto RPC | `-o '&:rpc=capnproto'` | `-DKTH_RPC_BACKEND=capnproto` | Implemented; typed API (chain reads, transaction submission and mining), see [capnproto-rpc.md](capnproto-rpc.md) |
 
 One backend per binary: selecting another one leaves JSON-RPC out, with every
-method only it offers (mining, `help`, ...). Submitting a transaction is the
-one write the other two offer as well.
+method only it offers (`help`, `getmininginfo`, ...). Submitting a transaction
+and the template and submission calls of mining are offered by the other two as
+well; the [typed counterparts](#typed-counterparts) say which call is which.
 
 The former Conan values `rpc=True` and `rpc=False` must be migrated to
 `rpc=jsonrpc` and `rpc=none`. A CMake configuration without the Conan toolchain
@@ -142,6 +143,26 @@ counterpart.
 
 Each async chain reader is exposed in both a blocking (`kth_chain_sync_*`) and a
 callback (`kth_chain_async_*`) flavor.
+
+### Typed counterparts
+
+The reads, writes and mining calls the gRPC and Cap'n Proto backends offer go
+through the same chain decisions as the JSON-RPC method they answer for, so a
+backend translates the outcome and never decides it:
+`kth/node/rpc/tx_submission.hpp` for transaction submission and
+`kth/node/rpc/mining_work.hpp` for mining.
+
+| JSON-RPC method | gRPC (`NodeService`) | Cap'n Proto (`Chain`) |
+|---|---|---|
+| `getblockchaininfo` (heights and best block hash) | `GetChainInfo` | `getChainInfo` |
+| `getblock` (verbosity `0`, active chain only) | `GetBlock` | `getBlock` |
+| `getrawtransaction` (raw wire bytes, mempool only) | `GetTransaction` | `getTransaction` |
+| `sendrawtransaction` | `SubmitTransaction` | `submitTransaction` |
+| `getblocktemplate` (template mode, without long polling) | `GetBlockTemplate` | `getBlockTemplate` |
+| `getblocktemplatelight` | `GetBlockTemplateLight` | `getBlockTemplateLight` |
+| `submitblock` (the BIP22 result is the `reason`, with a `verdict` beside it) | `SubmitBlock` | `submitBlock` |
+| `submitblocklight` | `SubmitBlockLight` | `submitBlockLight` |
+| `getblocktemplate` (long polling) | `WatchMiningWork` | `createNewBlock()` (`MiningTemplate.waitNext`, `submitSolution`) |
 
 _More methods land per phase: mining, mempool
 (`getrawmempool`, `getmempoolentry`, ...), and blockchain/raw-tx (`getblock`,

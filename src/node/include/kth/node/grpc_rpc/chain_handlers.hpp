@@ -28,6 +28,9 @@
 #include <kth/infrastructure/hash_define.hpp>
 #include <kth/node/define.hpp>
 #include <kth/node/grpc_rpc/transport.hpp>
+#include <kth/node/mining/job_store.hpp>
+#include <kth/node/mining/work_changes.hpp>
+#include <kth/node/rpc/mining_work.hpp>
 #include <kth/node/rpc/tx_submission.hpp>
 
 // The typed API (node.proto) on top of the blockchain's own query methods.
@@ -40,7 +43,10 @@
 // read from any thread: the published chain view, the header index and the
 // fetch_* queries. SubmitTransaction decodes its bytes on the transport's thread
 // and hops the same way to enter the chain where every transaction from outside
-// the node does: block_chain::submit_transaction. The number of hops in flight
+// the node does: block_chain::submit_transaction. The mining methods hop the
+// same way to the mining work every RPC backend shares (rpc/mining_work.hpp):
+// SubmitBlock decodes its block on the transport's thread first, and
+// SubmitBlockLight its header and coinbase. The number of hops in flight
 // is bounded by the transport's max_in_flight, block bodies by max_block_reads,
 // and every hop is owned by the handler awaiting it, which the transport joins
 // before the chain is closed.
@@ -84,6 +90,22 @@ struct chain_reader {
     /// a real chain has one (make_chain_reader(block_chain&)): without it the
     /// API does not offer SubmitTransaction.
     std::function<::asio::awaitable<result<hash_digest>>(transaction_ptr)> submit;
+    /// Mining, through the mining work every RPC backend shares. Only the
+    /// reader of a real chain has them (make_chain_reader(block_chain&,
+    /// mining::job_store&)): without them the API does not offer the mining
+    /// methods. `light_template` keeps the template's transactions for
+    /// `submit_light`, which answers NOT_FOUND for a job it does not have.
+    std::function<::asio::awaitable<result<rpc::block_work>>()> block_template;
+    std::function<::asio::awaitable<result<rpc::light_block_work>>()> light_template;
+    std::function<::asio::awaitable<result<rpc::block_outcome>>(block_const_ptr)> submit_block;
+    std::function<::asio::awaitable<result<rpc::block_outcome>>(
+        std::shared_ptr<domain::message::block const>, std::string)> submit_light;
+    /// Published tip + mempool state and work-change doorbell for
+    /// WatchMiningWork. Without both, WatchMiningWork answers UNIMPLEMENTED.
+    /// A mining_error::transition answer (a block is being connected) is not
+    /// sent to the client: the stream waits for the ring that ends it.
+    std::function<std::expected<rpc::work_snapshot, rpc::mining_failure>()> work_snapshot;
+    mining::doorbell* work_changes{nullptr};
 };
 
 /// The node's network as the API enum.
@@ -97,6 +119,18 @@ KND_API rpc_status to_status(database::result_code code, std::string_view what);
 
 /// A submission the mempool does not hold -> API status.
 KND_API rpc_status to_status(rpc::tx_submit_failure const& failed);
+
+/// No template for a miner -> API status.
+KND_API rpc_status to_status(rpc::mining_failure const& failed);
+
+/// No verdict on a submitted block -> API status.
+KND_API rpc_status to_status(rpc::block_submit_failure const& failed);
+
+/// A verdict on a block as the API enum.
+KND_API ::kth::rpc::v1::BlockVerdict to_proto(rpc::block_verdict verdict);
+
+/// A classified mining-work movement as the API enum.
+KND_API ::kth::rpc::v1::MiningWorkChange to_proto(rpc::work_change change);
 
 /// Exactly 32 bytes become a hash, in the order given (no reversal).
 KND_API result<hash_digest> to_hash(std::string const& bytes, std::string_view field);
@@ -192,9 +226,14 @@ chain_reader make_chain_reader(Chain& chain) {
     return reader;
 }
 
-/// The production reader over a real chain: the reads above, and `submit`
-/// through the submission every RPC backend shares (rpc/tx_submission.hpp).
-KND_API chain_reader make_chain_reader(blockchain::block_chain& chain);
+/// The production reader over a real chain: the reads above, `submit` through
+/// the submission every RPC backend shares (rpc/tx_submission.hpp), and the
+/// mining through the mining work they share (rpc/mining_work.hpp), with light
+/// jobs kept in `jobs`. When `work_changes` is supplied, WatchMiningWork wakes
+/// from it instead of polling. The chain, `jobs` and `work_changes` must
+/// outlive the reader and handlers.
+KND_API chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store& jobs,
+    mining::doorbell* work_changes = nullptr);
 
 /// Block bodies read at once by default: each can be tens of megabytes, read
 /// on the chain's pool, which validation shares.
@@ -203,7 +242,8 @@ inline constexpr size_t default_max_block_reads = 2;
 /// Build the typed handlers. `chain_executor` is where `reader` must run.
 /// More than `max_block_reads` GetBlock calls at once are refused with
 /// RESOURCE_EXHAUSTED. A reader without `submit` yields no SubmitTransaction
-/// handler, and the transport answers that method UNIMPLEMENTED.
+/// handler, and the transport answers that method UNIMPLEMENTED; one without
+/// the mining functions yields no mining handlers, answered the same way.
 KND_API handlers make_chain_handlers(chain_reader reader, ::kth::rpc::v1::Network network,
     ::asio::any_io_executor chain_executor, size_t max_block_reads = default_max_block_reads);
 

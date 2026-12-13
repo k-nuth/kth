@@ -87,6 +87,44 @@ public:
         return call<v1::SubmitTransactionResponse>(&v1::NodeService::Stub::SubmitTransaction, request);
     }
 
+    reply<v1::GetBlockTemplateResponse> block_template() const {
+        return call<v1::GetBlockTemplateResponse>(&v1::NodeService::Stub::GetBlockTemplate,
+            v1::GetBlockTemplateRequest{});
+    }
+
+    reply<v1::GetBlockTemplateLightResponse> block_template_light() const {
+        return call<v1::GetBlockTemplateLightResponse>(&v1::NodeService::Stub::GetBlockTemplateLight,
+            v1::GetBlockTemplateLightRequest{});
+    }
+
+    reply<v1::SubmitBlockResponse> submit_block(std::string const& raw_block) const {
+        v1::SubmitBlockRequest request;
+        request.set_raw_block(raw_block);
+        return call<v1::SubmitBlockResponse>(&v1::NodeService::Stub::SubmitBlock, request);
+    }
+
+    reply<v1::SubmitBlockResponse> submit_block_light(std::string const& raw_block,
+        std::string const& job_id) const {
+        v1::SubmitBlockLightRequest request;
+        request.set_raw_block(raw_block);
+        request.set_job_id(job_id);
+        return call<v1::SubmitBlockResponse>(&v1::NodeService::Stub::SubmitBlockLight, request);
+    }
+
+    std::unique_ptr<grpc::ClientReader<v1::MiningWorkEvent>> watch_mining_work(
+        grpc::ClientContext& context,
+        std::function<void(grpc::ClientContext&)> const& configure = {}) const
+    {
+        context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(20));
+        if ( ! authorization_.empty()) {
+            context.AddMetadata("authorization", authorization_);
+        }
+        if (configure) {
+            configure(context);
+        }
+        return stub_->WatchMiningWork(&context, v1::WatchMiningWorkRequest{});
+    }
+
     v1::NodeService::Stub& stub() const { return *stub_; }
 
 private:

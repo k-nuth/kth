@@ -3,7 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 // Node API, served when the node is built with rpc=grpc: queries of the chain
-// and the mempool, and the submission of a transaction to the mempool.
+// and the mempool, the submission of a transaction to the mempool, and mining:
+// templates for the next block and the submission of a solved one.
 //
 // HASH BYTE ORDER. Every `bytes ... hash` field on this API is exactly 32 bytes
 // in the node's internal (wire) order: the bytes SHA-256d produces, which is also
@@ -23,9 +24,9 @@
 //   INVALID_ARGUMENT    malformed request (for instance a hash that is not 32
 //                       bytes, or bytes that are not one transaction).
 //   NOT_FOUND           the node does not have the object.
-//   RESOURCE_EXHAUSTED  the server is at its in-flight limit (retry later), the
-//                       request is larger than the server's request limit, or the
-//                       result is larger than its response limit.
+//   RESOURCE_EXHAUSTED  the server is at its in-flight or stream limit (retry
+//                       later), the request is larger than the server's request
+//                       limit, or the result is larger than its response limit.
 //   UNAUTHENTICATED     missing or wrong `authorization` metadata.
 //   UNAVAILABLE         the node is shutting down or its chain is not serving.
 //   ABORTED             the chain tip moved while the answer was assembled; retry.
@@ -45,6 +46,22 @@
 //                        policy; the message says which rule.
 // UNAVAILABLE, CANCELLED and RESOURCE_EXHAUSTED say nothing about the
 // transaction: it can be sent again.
+//
+// The mining methods answer the node's verdict on a submitted block with OK,
+// in SubmitBlockResponse, as BIP22 answers it with a result. Their statuses
+// are:
+//   INVALID_ARGUMENT     the bytes are not a block the node can judge.
+//   NOT_FOUND            SubmitBlockLight only: the node has no job by that
+//                        id, because it never gave it out or it expired.
+//   UNAVAILABLE          the node is stopping or, for a template, cannot give
+//                        work yet: it is behind its headers, its tip is stale,
+//                        or a reorganization is under way. Ask again.
+//   INTERNAL             the node failed to build the template or to judge
+//                        the block; the message says how.
+//
+// WatchMiningWork streams an INITIAL snapshot once subscribed, then TIP or
+// MEMPOOL events whenever mining work moves, until the client cancels or the
+// node shuts down (UNAVAILABLE) or refuses the chain state (UNAVAILABLE).
 //
 // Compatibility: fields are only ever added; numbers are never reused. The
 // package is versioned in its name (v1).
@@ -71,6 +88,30 @@ service NodeService {
   // when it already did, so sending it again is safe. Cancelling the call does
   // not undo an admission already under way.
   rpc SubmitTransaction(SubmitTransactionRequest) returns (SubmitTransactionResponse);
+
+  // The next block's template with its transactions in full, as
+  // getblocktemplate gives it, for a miner that builds and submits whole
+  // blocks.
+  rpc GetBlockTemplate(GetBlockTemplateRequest) returns (GetBlockTemplateResponse);
+
+  // The same template without its transactions, as getblocktemplatelight
+  // gives it: the node keeps them under job_id for SubmitBlockLight, and the
+  // merkle branch lets the miner compute the merkle root for its own coinbase.
+  rpc GetBlockTemplateLight(GetBlockTemplateLightRequest) returns (GetBlockTemplateLightResponse);
+
+  // Validate a block and connect it, as submitblock does. Answers OK with the
+  // node's verdict once the block is judged, also when it is refused.
+  rpc SubmitBlock(SubmitBlockRequest) returns (SubmitBlockResponse);
+
+  // A block built on a GetBlockTemplateLight job, as submitblocklight takes
+  // it: the solved header and the coinbase. The node adds the job's
+  // transactions after the coinbase and judges the block as SubmitBlock does.
+  rpc SubmitBlockLight(SubmitBlockLightRequest) returns (SubmitBlockResponse);
+
+  // Stream changes that outdate a miner's current work: sends INITIAL once
+  // when subscribed, then TIP whenever the active chain tip changes and MEMPOOL
+  // whenever the mempool changes at the same tip.
+  rpc WatchMiningWork(WatchMiningWorkRequest) returns (stream MiningWorkEvent);
 }
 
 enum Network {
@@ -138,9 +179,147 @@ message SubmitTransactionResponse {
   bytes hash = 1;
 }
 
+message GetBlockTemplateRequest {}
+
+message GetBlockTemplateLightRequest {}
+
+// What the next block must be. The fields of getblocktemplate that never
+// change (capabilities, mutable, noncerange, coinbaseaux) are left out.
+message BlockTemplate {
+  uint32 version = 1;
+
+  // The block it builds on: 32 bytes, internal byte order.
+  bytes previous_block_hash = 2;
+
+  uint64 height = 3;
+
+  // The required work as compact nBits, and expanded to the 256-bit target:
+  // 32 bytes, internal byte order, as a block's hash compares against it.
+  uint32 bits = 4;
+  bytes target = 5;
+
+  // The earliest timestamp the block may have (median time past + 1), and the
+  // one the node suggests.
+  uint32 min_time = 6;
+  uint32 current_time = 7;
+
+  // The subsidy plus the fees of the template's transactions, in satoshis.
+  uint64 coinbase_value = 8;
+
+  // Consensus limits of the whole block, coinbase included.
+  uint64 size_limit = 9;
+  uint64 sigchecks_limit = 10;
+
+  // The block's progress under CHIP-2025-03 (getblocktemplate's ticks and
+  // target_time). Absent from a node built without it.
+  BlockProgress progress = 11;
+}
+
+message BlockProgress {
+  uint64 ticks = 1;
+  uint64 target_time = 2;
+}
+
+message TemplateTransaction {
+  // The transaction in consensus wire serialization.
+  bytes raw_transaction = 1;
+
+  // Its hash: 32 bytes, internal byte order.
+  bytes hash = 2;
+
+  // The 1-based positions in this template of the earlier transactions it
+  // spends from (BIP22 depends).
+  repeated uint64 depends = 3;
+
+  // Its fee in satoshis and its SigChecks, captured with the selection.
+  uint64 fee = 4;
+  uint64 sigchecks = 5;
+}
+
+message GetBlockTemplateResponse {
+  BlockTemplate next_block = 1;
+
+  // What goes after the coinbase, in this order.
+  repeated TemplateTransaction transactions = 2;
+}
+
+message GetBlockTemplateLightResponse {
+  BlockTemplate next_block = 1;
+
+  // Names the template's transactions, which the node keeps for
+  // SubmitBlockLight: the most recent rpc.gbt_cache_size jobs, each for
+  // rpc.gbt_store_time seconds.
+  string job_id = 2;
+
+  // The hashes the coinbase's hash is folded with, in order, to reach the
+  // block's merkle root: 32 bytes each, internal byte order. Empty when the
+  // template has no transactions.
+  repeated bytes merkle_branch = 3;
+}
+
+message SubmitBlockRequest {
+  // Exactly one block in consensus wire serialization, with nothing after it,
+  // its coinbase first. Not hexadecimal.
+  bytes raw_block = 1;
+}
+
+message SubmitBlockLightRequest {
+  // The solved header and the coinbase, in consensus wire serialization as a
+  // block that holds only its coinbase. Not hexadecimal.
+  bytes raw_block = 1;
+
+  // The job_id of the GetBlockTemplateLight answer it was built on.
+  string job_id = 2;
+}
+
+enum BlockVerdict {
+  BLOCK_VERDICT_UNSPECIFIED = 0;
+
+  // Valid, and new to the node.
+  BLOCK_VERDICT_ACCEPTED = 1;
+
+  // The node already had it, valid, invalid or not judged.
+  BLOCK_VERDICT_DUPLICATE = 2;
+  BLOCK_VERDICT_DUPLICATE_INVALID = 3;
+  BLOCK_VERDICT_DUPLICATE_INCONCLUSIVE = 4;
+
+  // Kept without a verdict: it does not extend the most-work chain.
+  BLOCK_VERDICT_INCONCLUSIVE = 5;
+
+  // Refused; the reason says why.
+  BLOCK_VERDICT_REJECTED = 6;
+}
+
+message SubmitBlockResponse {
+  BlockVerdict verdict = 1;
+
+  // What submitblock answers, BIP22's reason: "duplicate", "inconclusive",
+  // "high-hash", "bad-txnmrklroot", "rejected", ... Empty when accepted.
+  string reason = 2;
+
+  // Hash of the block judged: 32 bytes, internal byte order.
+  bytes hash = 3;
+}
+
 message Confirmation {
   uint64 block_height = 1;
 
   // Position of the transaction inside that block (coinbase is 0).
   uint64 index_in_block = 2;
+}
+
+message WatchMiningWorkRequest {}
+
+enum MiningWorkChange {
+  MINING_WORK_CHANGE_UNSPECIFIED = 0;
+  MINING_WORK_CHANGE_INITIAL = 1;
+  MINING_WORK_CHANGE_TIP = 2;
+  MINING_WORK_CHANGE_MEMPOOL = 3;
+}
+
+message MiningWorkEvent {
+  // Best validated tip block hash: 32 bytes, internal byte order.
+  bytes best_block_hash = 1;
+  uint64 block_height = 2;
+  MiningWorkChange change = 3;
 }

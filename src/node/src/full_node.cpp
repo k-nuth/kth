@@ -265,7 +265,8 @@ full_node::~full_node() {
 // The gRPC server binds first: if it cannot, nothing else has started yet.
 #if defined(KTH_WITH_GRPC) && ! defined(__EMSCRIPTEN__)
     if (rpc_settings_.enabled) {
-        grpc_server_ = std::make_unique<grpc_rpc::server>(rpc_settings_, chain_, network_type_);
+        grpc_server_ = std::make_unique<grpc_rpc::server>(
+            rpc_settings_, chain_, network_type_, ".cookie", &work_changes_.subscribe());
         auto const port = grpc_server_->start();
         if ( ! port) {
             // Asked for and unavailable is a failed start, not a node quietly
@@ -317,9 +318,13 @@ full_node::~full_node() {
     }
 #elif defined(KTH_WITH_CAPNPROTO_RPC) && ! defined(__EMSCRIPTEN__)
     if (rpc_settings_.enabled) {
-        capnp_reader_ = std::make_unique<capnp_rpc::chain_reader>(chain_);
+        capnp_reader_ = std::make_unique<capnp_rpc::chain_reader>(chain_, rpc_settings_);
+        // A submitted block as large as the largest a peer may relay.
+        capnp_rpc::server_options options;
+        options.limits.max_request_bytes = get_max_payload_size(network_type_) + 16 * 1024;
+        options.work_changes = &work_changes_.subscribe();
         capnp_server_ = std::make_unique<capnp_rpc::server>(rpc_settings_, *capnp_reader_,
-            network_.thread_pool().get_executor());
+            network_.thread_pool().get_executor(), std::move(options));
     } else {
         spdlog::info("[node] Cap'n Proto RPC server disabled (rpc.enabled=false).");
     }
