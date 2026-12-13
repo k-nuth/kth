@@ -225,7 +225,10 @@ get_block_template_light(method_context& ctx, request const& /*req*/) {
 // BIP22 long polling: hold a getblocktemplate whose longpollid names `watched`
 // until the template it names is out of date. A new tip ends the hold at once;
 // a mempool change ends it once ctx.longpoll_wait has passed since the
-// request. It also ends when the request's connection is gone.
+// request. It also ends when the request's connection is gone. While a block
+// is being connected neither ends it: the mempool changes before the new tip
+// is published, and no template can be built until the connection ends, which
+// rings again.
 //
 // Nothing polls. The server wakes the request when the tip or the mempool
 // changes, and the tip and the mempool generation are read again from the
@@ -235,6 +238,16 @@ get_block_template_light(method_context& ctx, request const& /*req*/) {
     for (;;) {
         // Before the read below, so a change after that read ends the wait.
         auto const watching = watch_work(ctx);
+        // The ring that ends a connection is the next change to read. Without
+        // a server nothing rings, and the wait alone ends the hold.
+        if (watching && ctx.chain.transition_in_progress()) {
+            auto const woke = co_await wait_for_work(ctx, watching,
+                std::chrono::steady_clock::time_point::max());
+            if (woke == wake::connection_closed) {
+                co_return;
+            }
+            continue;
+        }
         auto const view = ctx.chain.chain_view();
         if ( ! view || view->tip_hash != watched.tip) {
             co_return;
