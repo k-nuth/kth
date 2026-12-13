@@ -129,16 +129,26 @@ mining_session::result mining_session::negotiate(byte_span payload) {
     auto const request = parse<request_extensions>(payload);
     if ( ! request) return close();
     auto const& requested = request->requested_extensions;
-    if (std::find(requested.begin(), requested.end(), worker_hashrate_tracking_extension)
-            == requested.end()) {
+    // Success lists the requested extensions this server supports, each once,
+    // in the order asked.
+    std::vector<uint16_t> supported;
+    for (auto const id : requested) {
+        bool const known = id == worker_hashrate_tracking_extension
+            || id == merge_mining_disclosure_extension;
+        if (known && std::find(supported.begin(), supported.end(), id) == supported.end()) {
+            supported.push_back(id);
+        }
+    }
+    if (supported.empty()) {
         // Extension 0x0001, section 4: Error when none of the requested
         // extensions is supported. This server requires none.
         return {frame(request_extensions_error{request->request_id, requested, {}}),
             false, false, {}, {}};
     }
-    worker_identities_ = true;
-    return {frame(request_extensions_success{request->request_id,
-        {worker_hashrate_tracking_extension}}), false, false, {}, {}};
+    worker_identities_ = std::find(supported.begin(), supported.end(),
+        worker_hashrate_tracking_extension) != supported.end();
+    return {frame(request_extensions_success{request->request_id, std::move(supported)}),
+        false, false, {}, {}};
 }
 
 mining_session::result mining_session::finish_open(mining::open_request const& request) {

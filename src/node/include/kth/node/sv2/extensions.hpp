@@ -28,6 +28,14 @@ namespace kth::node::sv2 {
 inline constexpr uint16_t extensions_negotiation_type = 0x0001;
 inline constexpr uint16_t worker_hashrate_tracking_extension = 0x0002;
 
+// Merge-mining disclosure (0x4D4D), a Bitcoin Cash extension outside the SV2
+// registry: after a job whose coinbase output 0 commits a CashTokens
+// merge-mining root, the server sends the leaves of that root (JobLeaves),
+// and after a share that wins a token, the proof of the win (WinProof). Format:
+// docs/merge-mining.md in CyberAshven/pickaxe-miner. This server builds no
+// such root, so it grants the extension and sends nothing under it.
+inline constexpr uint16_t merge_mining_disclosure_extension = 0x4D4D;
+
 // The extension's one field: the worker's user_identity, UTF-8 and at most
 // 32 bytes, never padded.
 inline constexpr uint8_t user_identity_field = 0x01;

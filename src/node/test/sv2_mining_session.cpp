@@ -734,6 +734,64 @@ TEST_CASE("sv2 mining grants worker tracking only to a RequestExtensions right a
     require_closed(process(malformed, extensions_negotiation_type, request_extensions::message_type, {0x01}));
 }
 
+TEST_CASE("sv2 mining grants merge-mining disclosure and sends nothing under it", "[sv2 mining]") {
+    // 0x4D4D discloses a CashTokens merge-mining root committed in coinbase
+    // output 0. This server commits none, so the grant adds no message.
+    auto const negotiate = [](mining_session& session, uint16_t request_id,
+            std::vector<uint16_t> const& requested) {
+        return single<request_extensions_success>(process(session,
+            request_extensions{request_id, requested})).supported_extensions;
+    };
+    // A share on a new extended channel whose user_identity is one byte over
+    // the 32-byte maximum: refused only where 0x0002 was granted.
+    auto const long_name_share = [](mining_session& session) {
+        auto const frames = packets(process(session, extended(1)).response);
+        // The channel, its job and SetNewPrevHash, and nothing else.
+        REQUIRE(frames.size() == 3);
+        auto const opened = parse<open_extended_mining_channel_success>(frames[0]);
+        auto const job = parse<new_extended_mining_job>(frames[1]);
+        auto const prev = parse<mining_set_new_prev_hash>(frames[2]);
+        submit_shares_extended const share{opened.channel_id, 1, job.job_id, 1,
+            prev.ntime_start, job.version, data_chunk(opened.extranonce_size, 0)};
+        auto bytes = to_data_chunk(share);
+        auto const name = to_data_chunk(tlv_field{worker_hashrate_tracking_extension,
+            user_identity_field, data_chunk(33, 'w')});
+        bytes.insert(bytes.end(), name.begin(), name.end());
+        return process(session, extension<submit_shares_extended>(),
+            submit_shares_extended::message_type, bytes);
+    };
+
+    auto disclosure = ready();
+    REQUIRE(negotiate(disclosure, 3, {merge_mining_disclosure_extension})
+        == std::vector<uint16_t>{merge_mining_disclosure_extension});
+    // A later RequestExtensions is discarded and does not enable 0x0002.
+    require_silent(process(disclosure, request_extensions{6, {worker_hashrate_tracking_extension}}));
+    // Worker names stay off: the field is ignored and the share taken.
+    REQUIRE(single<submit_shares_success>(long_name_share(disclosure)).last_sequence_number == 1);
+
+    // Both, in the order asked and each once; an unsupported id is left out.
+    auto both = ready();
+    REQUIRE(negotiate(both, 4, {merge_mining_disclosure_extension, 0x0003,
+            worker_hashrate_tracking_extension, merge_mining_disclosure_extension})
+        == std::vector<uint16_t>{merge_mining_disclosure_extension, worker_hashrate_tracking_extension});
+    REQUIRE(single<submit_shares_error>(long_name_share(both)).error_code == error_user_identity_too_long);
+
+    auto reverse = ready();
+    REQUIRE(negotiate(reverse, 7, {worker_hashrate_tracking_extension, merge_mining_disclosure_extension})
+        == std::vector<uint16_t>{worker_hashrate_tracking_extension, merge_mining_disclosure_extension});
+    REQUIRE(single<submit_shares_error>(long_name_share(reverse)).error_code == error_user_identity_too_long);
+
+    // The ids on either side of 0x4D4D are not granted.
+    for (uint16_t const near : {uint16_t{0x4D4C}, uint16_t{0x4D4E}}) {
+        CAPTURE(near);
+        auto refusing = ready();
+        auto const refused = single<request_extensions_error>(process(refusing, request_extensions{5, {near}}));
+        REQUIRE(refused.request_id == 5);
+        REQUIRE(refused.unsupported_extensions == std::vector<uint16_t>{near});
+        REQUIRE(refused.required_extensions.empty());
+    }
+}
+
 TEST_CASE("sv2 mining reads the worker TLV once granted and ignores other fields", "[sv2 mining]") {
     auto session = ready();
     (void)single<request_extensions_success>(process(session,

@@ -309,9 +309,18 @@ Distribution; without `sv2.noise` its frames are plaintext too.
 - Extensions Negotiation (extension 0x0001) is answered only as the first
   message after `SetupConnection.Success`; a later `RequestExtensions` is
   discarded like other extension messages. A request that includes
-  Worker-Specific Hashrate Tracking (0x0002) gets `RequestExtensions.Success`
-  listing only 0x0002. Any other request gets `RequestExtensions.Error` naming
+  Worker-Specific Hashrate Tracking (0x0002) or merge-mining disclosure
+  (0x4D4D) gets `RequestExtensions.Success` listing those of the two it asked
+  for, in its order. Any other request gets `RequestExtensions.Error` naming
   the requested extensions as unsupported and requiring none.
+- Merge-mining disclosure (0x4D4D) is a Bitcoin Cash extension, outside the
+  SV2 registry, that P2Pool on Bitcoin Cash requires on every connection with
+  mining channels. After a job whose coinbase output 0 commits a CashTokens
+  merge-mining root, a server sends the leaves of that root, and after a share
+  that wins a token, the proof of the win
+  ([format](https://github.com/CyberAshven/pickaxe-miner/blob/master/docs/merge-mining.md)).
+  This server commits no such root, so a granted connection gets no message
+  beyond those of the Mining Protocol.
 - `SubmitSharesExtended` may end with TLV fields (specification section
   3.4.3). Without the 0x0002 grant they are ignored, as section 1.3 of that
   extension requires. Once granted, the `user_identity` field (extension
