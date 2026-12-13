@@ -65,6 +65,22 @@ struct template_provider_session {
     [[nodiscard]]
     result set_template(blockchain::mining_template value);
 
+    // Publish the template with the coinbase alone for a new tip, as
+    // set_template does, as work that the full template must still follow:
+    // until it does, has_work_for() says no, so the next wake-up asks again.
+    // Sends nothing to a client that already mines that tip's coinbase-only
+    // template.
+    [[nodiscard]]
+    result set_coinbase_only_template(blockchain::mining_template value);
+
+    // Publish a later selection for the tip this client already works on, as
+    // a NewTemplate that is not a future one: it relates to the SetNewPrevHash
+    // already sent (sv2-spec 07), so none follows, and it keeps that message's
+    // nBits. A selection for any other tip, or a client with no current work,
+    // goes the way of set_template.
+    [[nodiscard]]
+    result update_template(blockchain::mining_template value);
+
     // Retire old work, but remember which issued ids belonged to an old tip.
     // The replaced tip's templates still take solutions until the next tip.
     // `height` is the tip's: work is kept only for a tip one block above the
@@ -76,7 +92,14 @@ struct template_provider_session {
     // constraints did, until the next template is set.
     [[nodiscard]]
     bool has_work_for(hash_digest const& tip) const {
-        return work_current_ && previous_ == tip;
+        return holds_work_for(tip) && ! awaiting_full_;
+    }
+
+    // Whether this client mines the coinbase-only template of `tip` and the
+    // full template has not followed yet.
+    [[nodiscard]]
+    bool awaits_full_template_for(hash_digest const& tip) const {
+        return holds_work_for(tip) && awaiting_full_;
     }
 
     // The latest CoinbaseOutputConstraints from this client, if any. Templates
@@ -90,6 +113,14 @@ private:
     enum class state { awaiting_setup, ready, closed };
 
     result close();
+    // Frame `value` as a NewTemplate, with its SetNewPrevHash when `activate`.
+    result publish(blockchain::mining_template value, bool activate);
+
+    // Any work for `tip` and these constraints, full or coinbase-only.
+    [[nodiscard]]
+    bool holds_work_for(hash_digest const& tip) const {
+        return work_current_ && previous_ == tip;
+    }
 
     struct entry {
         uint64_t id;
@@ -111,6 +142,11 @@ private:
     std::optional<hash_digest> previous_;
     size_t tip_height_ = 0;
     bool work_current_ = false;
+    // The nBits of the last SetNewPrevHash sent, which the client mines every
+    // template of that tip with.
+    uint32_t active_bits_ = 0;
+    // The current work is the coinbase-only template; the full one is owed.
+    bool awaiting_full_ = false;
     std::deque<entry> templates_;
     // The templates of the tip just replaced, at most max_templates.
     std::deque<entry> replaced_;
