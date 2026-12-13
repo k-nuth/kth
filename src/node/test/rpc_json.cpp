@@ -218,3 +218,16 @@ TEST_CASE("params_int reads signed integers and falls back when absent", "[rpc j
     REQUIRE_FALSE(params_int(R"(["x"])", 0, 7).has_value());
     REQUIRE_FALSE(params_int("[true]", 0, 7).has_value());
 }
+
+TEST_CASE("params_empty takes omitted params and an empty array only", "[rpc json]") {
+    REQUIRE(params_empty(""));
+    REQUIRE(params_empty("[]"));
+    REQUIRE(params_empty("[ ]"));
+    REQUIRE_FALSE(params_empty("[0]"));
+    REQUIRE_FALSE(params_empty("[null]"));
+    REQUIRE_FALSE(params_empty("[[]]"));
+    REQUIRE_FALSE(params_empty("{}"));
+    REQUIRE_FALSE(params_empty("null"));
+    REQUIRE_FALSE(params_empty("1"));
+    REQUIRE_FALSE(params_empty(R"("x")"));
+}

@@ -1506,24 +1506,9 @@ get_tx_out(method_context& ctx, request const& req) {
 // services, relay_transactions) + kth_blockchain_settings.byte_fee_satoshis.
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 get_network_info(method_context& ctx, request const& req) {
-    // Omitted parameters and an empty array are the only accepted forms.
-    if ( ! req.params.empty()) {
-        auto const invalid_params = [] {
-            return kth::fail(make_error(error_code::invalid_params,
-                "getnetworkinfo takes no arguments"));
-        };
-        simdjson::ondemand::parser parser;
-        simdjson::padded_string padded(req.params);
-        simdjson::ondemand::document document;
-        simdjson::ondemand::array args;
-        if (parser.iterate(padded).get(document) != simdjson::SUCCESS ||
-            document.get_array().get(args) != simdjson::SUCCESS) {
-            co_return invalid_params();
-        }
-        for (auto element : args) {
-            (void)element;
-            co_return invalid_params();
-        }
+    if ( ! params_empty(req.params)) {
+        co_return kth::fail(make_error(error_code::invalid_params,
+            "getnetworkinfo takes no arguments"));
     }
     if (ctx.network == nullptr) {
         co_return kth::fail(make_error(error_code::internal_error,
@@ -1551,24 +1536,9 @@ get_network_info(method_context& ctx, request const& req) {
 // C-API counterpart: none (it describes this server's process).
 ::asio::awaitable<std::expected<std::string, rpc_error>>
 uptime(method_context& ctx, request const& req) {
-    // Omitted parameters and an empty array are the only accepted forms.
-    if ( ! req.params.empty()) {
-        auto const invalid_params = [] {
-            return kth::fail(make_error(error_code::invalid_params,
-                "uptime takes no arguments"));
-        };
-        simdjson::ondemand::parser parser;
-        simdjson::padded_string padded(req.params);
-        simdjson::ondemand::document document;
-        simdjson::ondemand::array args;
-        if (parser.iterate(padded).get(document) != simdjson::SUCCESS ||
-            document.get_array().get(args) != simdjson::SUCCESS) {
-            co_return invalid_params();
-        }
-        for (auto element : args) {
-            (void)element;
-            co_return invalid_params();
-        }
+    if ( ! params_empty(req.params)) {
+        co_return kth::fail(make_error(error_code::invalid_params,
+            "uptime takes no arguments"));
     }
     auto const elapsed = std::chrono::steady_clock::now() - ctx.started;
     auto const seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
