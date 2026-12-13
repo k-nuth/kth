@@ -65,6 +65,12 @@ node::configuration make_config(std::filesystem::path const& base) {
     return cfg;
 }
 
+void make_startable_database(node::configuration const& cfg) {
+    node::executor initialiser(cfg, false);
+    REQUIRE(initialiser.do_initchain("zmq full node"));
+}
+
+#if defined(KTH_WITH_RPC)
 uint16_t free_port() {
     ::asio::io_context context;
     tcp::acceptor probe(context, {::asio::ip::make_address("127.0.0.1"), 0});
@@ -73,12 +79,6 @@ uint16_t free_port() {
     return port;
 }
 
-void make_startable_database(node::configuration const& cfg) {
-    node::executor initialiser(cfg, false);
-    REQUIRE(initialiser.do_initchain("zmq full node"));
-}
-
-#if defined(KTH_WITH_RPC)
 // One JSON-RPC call over HTTP, answered on a connection the server closes.
 std::string rpc_call(uint16_t port, std::string_view body) {
     ::asio::io_context io;

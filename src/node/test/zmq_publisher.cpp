@@ -172,7 +172,9 @@ TEST_CASE("zmq publisher closes a peer that does not send READY of a subscriber"
     }
     SECTION("another command in place of READY") {
         auto client = begin();
-        fixture.write(*client, command("SUBSCRIBE", {}));
+        // Valid subscriber metadata under another command name: only the
+        // command check rejects it.
+        fixture.write(*client, command("SUBSCRIBE", property("Socket-Type", text("SUB"))));
         fixture.require_closed(*client);
     }
     SECTION("READY without Socket-Type") {
@@ -426,6 +428,31 @@ TEST_CASE("zmq publisher serves 64 connections on an address at once", "[zmq pub
     REQUIRE_FALSE(greeted->error);
     CHECK(greeted->bytes[10] == 3);
     CHECK(fixture.wait_until([&] { return fixture.publisher->connected() == 64; }));
+}
+
+TEST_CASE("zmq publisher stops cleanly after more connections than its capacity have come and gone", "[zmq publisher]") {
+    publisher_fixture fixture(all_topics());
+    fixture.start();
+    auto const port = fixture.port();
+
+    for (size_t i = 0; i < node::zmq::publisher::capacity + 10; ++i) {
+        auto client = fixture.connect(port);
+        auto const greeted = fixture.read(*client, 64);
+        REQUIRE_FALSE(greeted->error);
+        std::error_code ignored;
+        client->close(ignored);
+        REQUIRE(fixture.wait_until([&] { return fixture.publisher->connected() == 0; }));
+    }
+    fixture.stop();
+}
+
+TEST_CASE("zmq publisher closes a subscriber that sends ERROR after the handshake", "[zmq publisher]") {
+    publisher_fixture fixture(all_topics());
+    fixture.start();
+    auto client = fixture.handshake(fixture.port());
+    fixture.write(*client, command("ERROR", join({{3}, text("bye")})));
+    fixture.require_closed(*client);
+    CHECK(fixture.wait_until([&] { return fixture.publisher->connected() == 0; }));
 }
 
 TEST_CASE("zmq publisher reports an address it cannot bind", "[zmq publisher]") {

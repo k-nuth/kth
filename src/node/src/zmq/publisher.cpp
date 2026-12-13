@@ -322,15 +322,16 @@ void publisher::close_owned() {
     using namespace ::asio::experimental;
     using namespace ::asio::experimental::awaitable_operators;
 
-    // One completion for each accept loop and each connection it admits.
-    channel<void(std::error_code, std::exception_ptr)> ended(owner_,
-        listeners_.size() * (capacity + 1));
+    // Signalled once every spawned accept loop and connection has ended after
+    // stopped_ is set.
+    channel<void(std::error_code)> drained(owner_, 1);
     size_t pending = 0;
     std::exception_ptr failure;
-    auto reap = [&]() -> ::asio::awaitable<void> {
-        auto error = co_await ended.async_receive(::asio::use_awaitable);
-        --pending;
+    auto finish_child = [&](std::exception_ptr error) {
         if (error && ! failure) failure = error;
+        if (--pending == 0 && stopped_) {
+            (void)drained.try_send(std::error_code{});
+        }
     };
 
     auto admit = [&](listener& on, tcp::socket socket) {
@@ -349,7 +350,7 @@ void publisher::close_owned() {
                     spdlog::info("[zmq] A subscriber on {} left; {} messages were dropped for it",
                         peer->on.where.address, peer->queue.dropped());
                 }
-                (void)ended.try_send(std::error_code{}, error);
+                finish_child(error);
             });
         } catch (...) {
             --pending;
@@ -405,7 +406,7 @@ void publisher::close_owned() {
             ::asio::co_spawn(owner_, accept_on(*on), [&](std::exception_ptr error) {
                 // A listener that broke stops the publisher, which reports it.
                 if (error) stop();
-                (void)ended.try_send(std::error_code{}, error);
+                finish_child(error);
             });
         } catch (...) {
             --pending;
@@ -426,7 +427,9 @@ void publisher::close_owned() {
     }
     close_owned();
     co_await ::asio::this_coro::reset_cancellation_state(::asio::disable_cancellation());
-    while (pending != 0) co_await reap();
+    if (pending != 0) {
+        (void)co_await drained.async_receive(::asio::as_tuple(::asio::use_awaitable));
+    }
     spdlog::info("[zmq] Publisher stopped; all connections joined");
     if (failure) std::rethrow_exception(failure);
 }

@@ -281,3 +281,35 @@ TEST_CASE("zmq nothing is published for a block while the node is behind, and th
     require_hash(zmq.receive(*client), "hashblock", later[0].hash(), 1);
     require_raw(zmq.receive(*client), "rawblock", serialized(later[0]), 1);
 }
+
+TEST_CASE("zmq unsubscribed raw topics still advance their sequence numbers", "[zmq chain events]") {
+    chain_events fixture;
+    auto const trunk = fixture.seed(5);
+    fixture.start(all_topics());
+    auto& zmq = *fixture.zmq;
+    auto client = zmq.subscribe(zmq.port(), "hashblock", topic::hashblock);
+
+    // Block 6 has no subscribers to rawblock or rawtx; both still move from
+    // 0 to 1, as in BCHN.
+    auto const sixth = test::mine_block(trunk.back().hash(), 6,
+        trunk.back().header().timestamp() + test::block_spacing, 0, {}, 0);
+    fixture.add({sixth}, 6);
+    fixture.connect({sixth}, 6);
+    require_hash(zmq.receive(*client), "hashblock", sixth.hash(), 0);
+    CHECK(zmq.publisher->subscribers(topic::rawblock) == 0);
+    CHECK(zmq.publisher->subscribers(topic::rawtx) == 0);
+
+    zmq.write(*client, subscription("raw"));
+    REQUIRE(zmq.wait_until([&] {
+        return zmq.publisher->subscribers(topic::rawblock) == 1
+            && zmq.publisher->subscribers(topic::rawtx) == 1;
+    }));
+
+    auto const seventh = test::mine_block(sixth.hash(), 7,
+        sixth.header().timestamp() + test::block_spacing, 0, {}, 0);
+    fixture.add({seventh}, 7);
+    fixture.connect({seventh}, 7);
+    require_raw(zmq.receive(*client), "rawtx", serialized(seventh.transactions().front()), 1);
+    require_hash(zmq.receive(*client), "hashblock", seventh.hash(), 1);
+    require_raw(zmq.receive(*client), "rawblock", serialized(seventh), 1);
+}
