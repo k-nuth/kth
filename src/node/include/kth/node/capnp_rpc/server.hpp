@@ -35,11 +35,13 @@ struct limits {
     size_t max_in_flight = 16;
     // The same, per connection, so one client cannot take every slot.
     size_t max_in_flight_per_connection = 4;
-    // Largest incoming RPC message: the largest transaction consensus allows,
-    // for submitTransaction, plus room for the call around it. Cap'n Proto
-    // fixes this per connection before anyone logs in, so it is also what each
-    // connection not logged in yet can make the node buffer.
-    size_t max_request_bytes = max_tx_size + 16 * 1024;
+    // Largest incoming RPC message: the largest message a peer may send
+    // (max_payload_size, and so the largest block one can relay), for
+    // submitBlock, plus room for the call around it. The node raises it on
+    // networks whose peers may send larger blocks (get_max_payload_size).
+    // Cap'n Proto fixes this per connection before anyone logs in, so it is
+    // also what each connection not logged in yet can make the node buffer.
+    size_t max_request_bytes = max_payload_size + 16 * 1024;
     // Largest block/transaction payload. Larger results are answered
     // resourceExhausted. Clients must accept messages at least this large
     // (capnp::ReaderOptions::traversalLimitInWords); the default stays below

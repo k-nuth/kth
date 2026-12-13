@@ -250,6 +250,18 @@ void server::impl::begin_shutdown() {
                 case op_kind::submit_transaction:
                     answer = to_reply(co_await handlers.submit_transaction(request.payload));
                     break;
+                case op_kind::block_template:
+                    answer = to_reply(co_await handlers.get_block_template());
+                    break;
+                case op_kind::block_template_light:
+                    answer = to_reply(co_await handlers.get_block_template_light());
+                    break;
+                case op_kind::submit_block:
+                    answer = to_reply(co_await handlers.submit_block(request.payload));
+                    break;
+                case op_kind::submit_block_light:
+                    answer = to_reply(co_await handlers.submit_block_light(request.payload, request.job_id));
+                    break;
             }
         } catch (std::exception const& error) {
             // Asio operations report cancellation with their own codes
@@ -271,6 +283,12 @@ void server::impl::begin_shutdown() {
         using type = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<type, block_data> || std::is_same_v<type, transaction_data>) {
             return value.wire.size();
+        } else if constexpr (std::is_same_v<type, full_template>) {
+            size_t total = 0;
+            for (auto const& tx : value.transactions) {
+                total += tx.wire.size();
+            }
+            return total;
         } else {
             return 0;
         }

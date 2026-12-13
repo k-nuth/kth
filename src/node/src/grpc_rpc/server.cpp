@@ -49,12 +49,14 @@ std::string errno_message(char const* what) {
     return std::string(what) + ": " + std::strerror(errno);
 }
 
-transport_options to_options(rpc_settings const& settings) {
+transport_options to_options(rpc_settings const& settings, domain::config::network network) {
     transport_options options;
     options.bind = settings.bind;
     options.port = settings.port;
     options.user = settings.user;
     options.password = settings.password;
+    // A submitted block as large as the largest a peer may relay.
+    options.max_request_bytes = get_max_payload_size(network) + 4096;
     return options;
 }
 
@@ -163,8 +165,9 @@ server::server(rpc_settings const& settings, blockchain::block_chain& chain,
     domain::config::network network, std::filesystem::path cookie_path)
     : settings_(settings)
     , cookie_path_(std::move(cookie_path))
-    , transport_(to_options(settings),
-        make_chain_handlers(make_chain_reader(chain), to_proto(network), chain.executor()))
+    , jobs_(settings.gbt_cache_size, settings.gbt_store_time)
+    , transport_(to_options(settings, network),
+        make_chain_handlers(make_chain_reader(chain, jobs_), to_proto(network), chain.executor()))
 {}
 
 std::expected<uint16_t, std::string> server::start() {

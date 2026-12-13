@@ -7,8 +7,9 @@
 using Cxx = import "/capnp/c++.capnp";
 $Cxx.namespace("kth::rpc::v1");
 
-# Chain API, version 1: reads of the chain and the mempool, and the submission
-# of a transaction to the mempool.
+# Chain API, version 1: reads of the chain and the mempool, the submission of
+# a transaction to the mempool, and mining: templates for the next block and
+# the submission of a solved one.
 #
 # This is Cap'n Proto RPC: clients obtain the bootstrap `Gateway`, call `login`
 # with the node's rpc.user/rpc.password (or the generated cookie), and use the
@@ -152,6 +153,137 @@ interface Chain $Cxx.allowCancellation {
   # the transaction; unavailable (the node is stopping, or the call was
   # cancelled) and resourceExhausted say nothing about it, and it can be sent
   # again. Dropping the call does not undo an admission already under way.
+
+  getBlockTemplate @4 () -> (result :FullTemplateResult);
+  # The next block's template with its transactions in full, as
+  # getblocktemplate gives it, for a miner that builds and submits whole
+  # blocks. `unavailable` while the node cannot give work yet: it is behind its
+  # headers, its tip is stale, or a reorganization is under way.
+
+  getBlockTemplateLight @5 () -> (result :LightTemplateResult);
+  # The same template without its transactions, as getblocktemplatelight
+  # gives it: the node keeps them under `jobId` for submitBlockLight.
+
+  submitBlock @6 (wire :Data) -> (result :SubmitBlockResult);
+  # Validates a block and connects it, as submitblock does. `wire` is exactly
+  # one block in its peer-to-peer wire serialization, its coinbase first;
+  # anything else is invalidArgument. Answers `ok` with the node's verdict once
+  # the block is judged, also when it is refused, as BIP22 answers it with a
+  # result. `unavailable` (the node is stopping) and `internal` (it could not
+  # judge the block) say nothing about the block.
+
+  submitBlockLight @7 (wire :Data, jobId :Text) -> (result :SubmitBlockResult);
+  # A block built on a getBlockTemplateLight job, as submitblocklight takes it:
+  # `wire` is the solved header and the coinbase, serialized as a block that
+  # holds only its coinbase. The node adds the job's transactions after the
+  # coinbase and judges the block as submitBlock does. `notFound` when it has
+  # no job by that id: it never gave it out, or it expired.
+}
+
+struct BlockProgress {
+  ticks @0 :UInt64;
+  targetTime @1 :UInt64;
+}
+
+struct BlockTemplate {
+  # What the next block must be. The fields of getblocktemplate that never
+  # change (capabilities, mutable, noncerange, coinbaseaux) are left out.
+  version @0 :UInt32;
+  previousBlockHash @1 :Hash;
+  # The block it builds on.
+  height @2 :UInt64;
+  bits @3 :UInt32;
+  # The required work as compact nBits.
+  target @4 :Data;
+  # The same work expanded to the 256-bit target: 32 bytes in internal byte
+  # order, as a block's hash compares against it.
+  minTime @5 :UInt32;
+  # The earliest timestamp the block may have (median time past + 1).
+  currentTime @6 :UInt32;
+  # The timestamp the node suggests.
+  coinbaseValue @7 :UInt64;
+  # The subsidy plus the fees of the template's transactions, in satoshis.
+  sizeLimit @8 :UInt64;
+  sigchecksLimit @9 :UInt64;
+  # Consensus limits of the whole block, coinbase included.
+  progress :union {
+    # The block's progress under CHIP-2025-03 (getblocktemplate's ticks and
+    # target_time), or none from a node built without it.
+    none @10 :Void;
+    known @11 :BlockProgress;
+  }
+}
+
+struct TemplateTransaction {
+  wire @0 :Data;
+  # The transaction in its peer-to-peer wire serialization.
+  hash @1 :Hash;
+  depends @2 :List(UInt64);
+  # The 1-based positions in this template of the earlier transactions it
+  # spends from (BIP22 depends).
+  fee @3 :UInt64;
+  sigchecks @4 :UInt64;
+  # Its fee in satoshis and its SigChecks, captured with the selection.
+}
+
+struct FullTemplate {
+  nextBlock @0 :BlockTemplate;
+  transactions @1 :List(TemplateTransaction);
+  # What goes after the coinbase, in this order.
+}
+
+struct LightTemplate {
+  nextBlock @0 :BlockTemplate;
+  jobId @1 :Text;
+  # Names the template's transactions, which the node keeps for
+  # submitBlockLight: the most recent rpc.gbt_cache_size jobs, each for
+  # rpc.gbt_store_time seconds.
+  merkleBranch @2 :List(Hash);
+  # The hashes the coinbase's hash is folded with, in order, to reach the
+  # block's merkle root. Empty when the template has no transactions.
+}
+
+enum BlockVerdict {
+  accepted @0;
+  # Valid, and new to the node.
+  duplicate @1;
+  duplicateInvalid @2;
+  duplicateInconclusive @3;
+  # The node already had it, valid, invalid or not judged.
+  inconclusive @4;
+  # Kept without a verdict: it does not extend the most-work chain.
+  rejected @5;
+  # Refused; `reason` says why.
+}
+
+struct SubmittedBlock {
+  hash @0 :Hash;
+  # Hash of the block judged.
+  verdict @1 :BlockVerdict;
+  reason @2 :Text;
+  # What submitblock answers, BIP22's reason: "duplicate", "inconclusive",
+  # "high-hash", "bad-txnmrklroot", "rejected", ... Empty when accepted.
+}
+
+struct FullTemplateResult {
+  union {
+    ok @0 :FullTemplate;
+    error @1 :Error;
+  }
+}
+
+struct LightTemplateResult {
+  union {
+    ok @0 :LightTemplate;
+    error @1 :Error;
+  }
+}
+
+struct SubmitBlockResult {
+  union {
+    ok @0 :SubmittedBlock;
+    error @1 :Error;
+  }
 }
 
 struct LoginResult {

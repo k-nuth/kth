@@ -26,6 +26,13 @@
 #include <kth/node/rpc/dispatch.hpp>
 #include <kth/node/rpc/json.hpp>
 #endif
+#if defined(KTH_WITH_GRPC)
+#include <kth/node/grpc_rpc/chain_handlers.hpp>
+#include "grpc_test_support.hpp"
+#endif
+#if defined(KTH_WITH_CAPNPROTO_RPC)
+#include <kth/node/capnp_rpc/reader.hpp>
+#endif
 
 #include "../../blockchain/test/regtest_miner.hpp"
 
@@ -604,6 +611,242 @@ TEST_CASE("submitblock RPC publishes acceptance and returns standard duplicates"
     CHECK(request(invalid, "") == node::rpc::build_success("9", R"("bad-cb-amount")"));
     CHECK(run.connected_tip() == block.hash());
     CHECK(request(invalid, "") == node::rpc::build_success("9", R"("duplicate-invalid")"));
+    REQUIRE(run.stop());
+}
+
+#endif
+
+// ---- mining over gRPC and Cap'n Proto ------------------------------------------
+//
+// The same blocks as the submitblock case above, with the same answers, through
+// the other two backends; and templates the running node gives out, mined and
+// submitted whole and light.
+
+#if defined(KTH_WITH_GRPC) || defined(KTH_WITH_CAPNPROTO_RPC)
+
+namespace {
+
+// A block on `prev` with a template's header fields and the given
+// transactions, ground at the template's difficulty (regtest's, here).
+domain::chain::block solve_template(uint32_t version, hash_digest const& prev, uint32_t timestamp,
+                                    uint32_t bits, domain::chain::transaction::list txs) {
+    domain::chain::block candidate(
+        domain::chain::header{version, prev, null_hash, timestamp, bits, 0}, std::move(txs));
+    auto const merkle = candidate.generate_merkle_root();
+    for (uint64_t nonce = 0; nonce <= std::numeric_limits<uint32_t>::max(); ++nonce) {
+        domain::chain::header header{version, prev, merkle, timestamp, bits, uint32_t(nonce)};
+        if (header.is_valid_proof_of_work(domain::chain::hash(header), /*retarget*/ false)) {
+            return domain::chain::block(std::move(header),
+                domain::chain::transaction::list(candidate.transactions()));
+        }
+    }
+    throw std::runtime_error("no nonce satisfied the template's target");
+}
+
+hash_digest hash_of(std::string const& bytes) {
+    hash_digest hash{};
+    REQUIRE(bytes.size() == hash.size());
+    std::copy(bytes.begin(), bytes.end(), hash.begin());
+    return hash;
+}
+
+} // namespace
+
+#endif
+
+#if defined(KTH_WITH_GRPC)
+
+namespace {
+
+namespace v1 = ::kth::rpc::v1;
+
+std::string wire_of(domain::chain::block const& block) {
+    auto const wire = to_data_chunk(block);
+    return std::string(reinterpret_cast<char const*>(wire.data()), wire.size());
+}
+
+// The node's gRPC API over its running chain, as the node builds it.
+struct grpc_service {
+    explicit grpc_service(running_node& run)
+        : service(options(), node::grpc_rpc::make_chain_handlers(
+              node::grpc_rpc::make_chain_reader(run.chain(), jobs), v1::NETWORK_REGTEST,
+              run.chain().executor())) {
+        auto const started = service.start();
+        REQUIRE(started.has_value());
+        port = *started;
+    }
+
+    ~grpc_service() { stop(); }
+
+    void stop() {
+        service.stop();
+        service.join();
+    }
+
+    static node::grpc_rpc::transport_options options() {
+        node::grpc_rpc::transport_options out;
+        out.port = 0;
+        out.user = "user";
+        out.password = "secret";
+        out.shutdown_grace = std::chrono::milliseconds(200);
+        return out;
+    }
+
+    node::mining::job_store jobs{4, 3600};
+    node::grpc_rpc::transport service;
+    uint16_t port{0};
+};
+
+} // namespace
+
+TEST_CASE("SubmitBlock over gRPC answers what submitblock does", "[local admission][grpc mining]") {
+    running_node run("grpc_submitblock");
+    grpc_service api(run);
+    node::test::client c(api.port);
+    auto const check = [&](domain::chain::block const& block, v1::BlockVerdict verdict, std::string const& reason) {
+        auto const reply = c.submit_block(wire_of(block));
+        REQUIRE(reply.status.ok());
+        CHECK(reply.response.verdict() == verdict);
+        CHECK(reply.response.reason() == reason);
+        CHECK(hash_of(reply.response.hash()) == block.hash());
+    };
+
+    auto const block = valid_block(run.connected_tip(), 1);
+    check(block, v1::BLOCK_VERDICT_ACCEPTED, "");
+    REQUIRE(run.connected_tip() == block.hash());
+    check(block, v1::BLOCK_VERDICT_DUPLICATE, "duplicate");
+    auto const invalid = mine_block(block.hash(), 2, timestamp_at(2), 17, {}, 1);
+    check(invalid, v1::BLOCK_VERDICT_REJECTED, "bad-cb-amount");
+    CHECK(run.connected_tip() == block.hash());
+    check(invalid, v1::BLOCK_VERDICT_DUPLICATE_INVALID, "duplicate-invalid");
+    api.stop();
+    REQUIRE(run.stop());
+}
+
+TEST_CASE("templates a running node gives over gRPC are mined and submitted, whole and light", "[local admission][grpc mining]") {
+    running_node run("grpc_templates");
+    // A tip near the present, so the node gives work.
+    (void)connect_chain(run, 1);
+    grpc_service api(run);
+    node::test::client c(api.port);
+
+    auto const full = c.block_template();
+    REQUIRE(full.status.ok());
+    auto const& next = full.response.next_block();
+    REQUIRE(hash_of(next.previous_block_hash()) == run.connected_tip());
+    CHECK(next.height() == 2u);
+    // An empty mempool: nothing to put after the coinbase.
+    REQUIRE(full.response.transactions_size() == 0);
+    auto const whole = solve_template(next.version(), run.connected_tip(), next.current_time(), next.bits(),
+        {coinbase_tx(2, 0, next.coinbase_value())});
+    auto const submitted = c.submit_block(wire_of(whole));
+    REQUIRE(submitted.status.ok());
+    CHECK(submitted.response.verdict() == v1::BLOCK_VERDICT_ACCEPTED);
+    REQUIRE(run.connected_tip() == whole.hash());
+
+    auto const light = c.block_template_light();
+    REQUIRE(light.status.ok());
+    auto const& on_whole = light.response.next_block();
+    REQUIRE(hash_of(on_whole.previous_block_hash()) == whole.hash());
+    CHECK(on_whole.height() == 3u);
+    // No transactions, so the coinbase's hash is the merkle root.
+    REQUIRE(light.response.merkle_branch_size() == 0);
+    auto const solved = solve_template(on_whole.version(), whole.hash(), on_whole.current_time(), on_whole.bits(),
+        {coinbase_tx(3, 0, on_whole.coinbase_value())});
+    CHECK(c.submit_block_light(wire_of(solved), light.response.job_id() + "0").status.error_code()
+        == grpc::StatusCode::NOT_FOUND);
+    CHECK(run.connected_tip() == whole.hash());
+    auto const answer = c.submit_block_light(wire_of(solved), light.response.job_id());
+    REQUIRE(answer.status.ok());
+    CHECK(answer.response.verdict() == v1::BLOCK_VERDICT_ACCEPTED);
+    CHECK(hash_of(answer.response.hash()) == solved.hash());
+    CHECK(run.connected_tip() == solved.hash());
+    api.stop();
+    REQUIRE(run.stop());
+}
+
+#endif
+
+#if defined(KTH_WITH_CAPNPROTO_RPC)
+
+namespace {
+
+// What a Cap'n Proto reader answered, driven on a context of the test's own.
+template <typename Result>
+Result answer_of(::asio::awaitable<Result> work) {
+    ::asio::io_context own;
+    auto result = ::asio::co_spawn(own, std::move(work), ::asio::use_future);
+    own.run_for(answer_limit);
+    REQUIRE(result.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+    return result.get();
+}
+
+} // namespace
+
+TEST_CASE("submitBlock through the Cap'n Proto reader answers what submitblock does", "[local admission][capnp mining]") {
+    running_node run("capnp_submitblock");
+    node::capnp_rpc::chain_reader reader(run.chain());
+    auto const check = [&](domain::chain::block const& block, node::capnp_rpc::block_verdict verdict,
+            std::string const& reason) {
+        auto const wire = to_data_chunk(block);
+        auto const answered = answer_of(reader.submit_block(wire));
+        REQUIRE(answered.has_value());
+        CHECK(answered->verdict == verdict);
+        CHECK(answered->reason == reason);
+        CHECK(answered->hash == block.hash());
+    };
+
+    auto const block = valid_block(run.connected_tip(), 1);
+    check(block, node::capnp_rpc::block_verdict::accepted, "");
+    REQUIRE(run.connected_tip() == block.hash());
+    check(block, node::capnp_rpc::block_verdict::duplicate, "duplicate");
+    auto const invalid = mine_block(block.hash(), 2, timestamp_at(2), 17, {}, 1);
+    check(invalid, node::capnp_rpc::block_verdict::rejected, "bad-cb-amount");
+    CHECK(run.connected_tip() == block.hash());
+    check(invalid, node::capnp_rpc::block_verdict::duplicate_invalid, "duplicate-invalid");
+
+    // Bytes that are not a block never reach the chain.
+    auto const junk = answer_of(reader.submit_block(data_chunk{1, 2, 3}));
+    REQUIRE_FALSE(junk.has_value());
+    CHECK(junk.error().code == node::capnp_rpc::status::invalid_argument);
+    REQUIRE(run.stop());
+}
+
+TEST_CASE("templates a running node gives through the Cap'n Proto reader are mined and submitted, whole and light", "[local admission][capnp mining]") {
+    running_node run("capnp_templates");
+    // A tip near the present, so the node gives work.
+    (void)connect_chain(run, 1);
+    node::capnp_rpc::chain_reader reader(run.chain());
+
+    auto const full = answer_of(reader.get_block_template());
+    REQUIRE(full.has_value());
+    REQUIRE(full->block.previous_block_hash == run.connected_tip());
+    CHECK(full->block.height == 2u);
+    REQUIRE(full->transactions.empty());
+    auto const whole = solve_template(full->block.version, run.connected_tip(), full->block.current_time,
+        full->block.bits, {coinbase_tx(2, 0, full->block.coinbase_value)});
+    auto const submitted = answer_of(reader.submit_block(to_data_chunk(whole)));
+    REQUIRE(submitted.has_value());
+    CHECK(submitted->verdict == node::capnp_rpc::block_verdict::accepted);
+    REQUIRE(run.connected_tip() == whole.hash());
+
+    auto const light = answer_of(reader.get_block_template_light());
+    REQUIRE(light.has_value());
+    REQUIRE(light->block.previous_block_hash == whole.hash());
+    CHECK(light->block.height == 3u);
+    REQUIRE(light->merkle_branch.empty());
+    auto const solved = solve_template(light->block.version, whole.hash(), light->block.current_time,
+        light->block.bits, {coinbase_tx(3, 0, light->block.coinbase_value)});
+    auto const wire = to_data_chunk(solved);
+    auto const unknown = answer_of(reader.submit_block_light(wire, light->job_id + "0"));
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error().code == node::capnp_rpc::status::not_found);
+    CHECK(run.connected_tip() == whole.hash());
+    auto const answered = answer_of(reader.submit_block_light(wire, light->job_id));
+    REQUIRE(answered.has_value());
+    CHECK(answered->verdict == node::capnp_rpc::block_verdict::accepted);
+    CHECK(answered->hash == solved.hash());
+    CHECK(run.connected_tip() == solved.hash());
     REQUIRE(run.stop());
 }
 
