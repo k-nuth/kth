@@ -246,6 +246,7 @@ set(kth_headers
   include/kth/blockchain/pools/branch.hpp
   include/kth/blockchain/pools/block_pool.hpp
   include/kth/blockchain/pools/header_organizer.hpp
+  include/kth/blockchain/pools/transaction_admission.hpp
   include/kth/blockchain/pools/transaction_organizer.hpp
   include/kth/blockchain/finalization.hpp
   include/kth/blockchain/parking.hpp
