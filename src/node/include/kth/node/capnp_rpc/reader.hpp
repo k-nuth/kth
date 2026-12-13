@@ -199,22 +199,15 @@ struct reader {
     virtual ::asio::awaitable<result<submitted_block>> submit_block(data_chunk const& wire) = 0;
     virtual ::asio::awaitable<result<submitted_block>> submit_block_light(data_chunk const& wire,
         std::string const& job_id) = 0;
-    virtual ::asio::awaitable<result<created_template>> create_new_block() {
-        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
-    }
-    virtual ::asio::awaitable<result<template_transactions>> get_template_transactions(uint64_t) {
-        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
-    }
+    virtual ::asio::awaitable<result<created_template>> create_new_block() = 0;
+    virtual ::asio::awaitable<result<template_transactions>> get_template_transactions(
+        uint64_t template_id) = 0;
     virtual ::asio::awaitable<result<wait_next_outcome>> wait_next_template(
-        uint64_t, wait_next_options const&, mining::work_bell* = nullptr) {
-        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
-    }
+        uint64_t template_id, wait_next_options const& options, mining::work_bell* bell = nullptr) = 0;
     virtual ::asio::awaitable<result<submitted_block>> submit_solution(
-        uint64_t, solution_submission const&) {
-        co_return std::unexpected(failure{status::unavailable, "mining is not offered by this reader"});
-    }
+        uint64_t template_id, solution_submission const& solution) = 0;
     // Called on the owner strand when the last client capability reference drops.
-    virtual void release_template(uint64_t) {}
+    virtual void release_template(uint64_t template_id) = 0;
 };
 
 // The production reader: the real blockchain APIs. The chain must outlive it.
