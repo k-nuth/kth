@@ -140,6 +140,97 @@ void fill(v1::SubmitTransactionResult::Builder out, reply const& answer) {
     }
 }
 
+v1::BlockVerdict to_wire(block_verdict verdict) {
+    switch (verdict) {
+        case block_verdict::accepted:               return v1::BlockVerdict::ACCEPTED;
+        case block_verdict::duplicate:              return v1::BlockVerdict::DUPLICATE;
+        case block_verdict::duplicate_invalid:      return v1::BlockVerdict::DUPLICATE_INVALID;
+        case block_verdict::duplicate_inconclusive: return v1::BlockVerdict::DUPLICATE_INCONCLUSIVE;
+        case block_verdict::inconclusive:           return v1::BlockVerdict::INCONCLUSIVE;
+        case block_verdict::rejected:               return v1::BlockVerdict::REJECTED;
+    }
+    return v1::BlockVerdict::REJECTED;
+}
+
+void set_data(capnp::Data::Builder out, data_chunk const& bytes) {
+    if ( ! bytes.empty()) {
+        std::memcpy(out.begin(), bytes.data(), bytes.size());
+    }
+}
+
+void set_next_block(v1::BlockTemplate::Builder out, next_block const& block) {
+    out.setVersion(block.version);
+    set_hash(out.initPreviousBlockHash(hash_size), block.previous_block_hash);
+    out.setHeight(block.height);
+    out.setBits(block.bits);
+    set_hash(out.initTarget(hash_size), block.target);
+    out.setMinTime(block.min_time);
+    out.setCurrentTime(block.current_time);
+    out.setCoinbaseValue(block.coinbase_value);
+    out.setSizeLimit(block.size_limit);
+    out.setSigchecksLimit(block.sigchecks_limit);
+    if (block.progress) {
+        auto progress = out.getProgress().initKnown();
+        progress.setTicks(block.progress->ticks);
+        progress.setTargetTime(block.progress->target_time);
+    } else {
+        out.getProgress().setNone();
+    }
+}
+
+void fill(v1::FullTemplateResult::Builder out, reply const& answer) {
+    if (auto const* full = std::get_if<full_template>(&answer)) {
+        auto ok = out.initOk();
+        set_next_block(ok.initNextBlock(), full->block);
+        auto txs = ok.initTransactions(unsigned(full->transactions.size()));
+        for (size_t i = 0; i < full->transactions.size(); ++i) {
+            auto const& tx = full->transactions[i];
+            auto entry = txs[unsigned(i)];
+            set_data(entry.initWire(tx.wire.size()), tx.wire);
+            set_hash(entry.initHash(hash_size), tx.hash);
+            auto depends = entry.initDepends(unsigned(tx.depends.size()));
+            for (size_t j = 0; j < tx.depends.size(); ++j) {
+                depends.set(unsigned(j), tx.depends[j]);
+            }
+            entry.setFee(tx.fee);
+            entry.setSigchecks(tx.sigchecks);
+        }
+    } else if (auto const* error = std::get_if<failure>(&answer)) {
+        set_error(out.initError(), *error);
+    } else {
+        set_error(out.initError(), unexpected_reply());
+    }
+}
+
+void fill(v1::LightTemplateResult::Builder out, reply const& answer) {
+    if (auto const* light = std::get_if<light_template>(&answer)) {
+        auto ok = out.initOk();
+        set_next_block(ok.initNextBlock(), light->block);
+        ok.setJobId(light->job_id.c_str());
+        auto branch = ok.initMerkleBranch(unsigned(light->merkle_branch.size()));
+        for (size_t i = 0; i < light->merkle_branch.size(); ++i) {
+            set_hash(branch.init(unsigned(i), hash_size), light->merkle_branch[i]);
+        }
+    } else if (auto const* error = std::get_if<failure>(&answer)) {
+        set_error(out.initError(), *error);
+    } else {
+        set_error(out.initError(), unexpected_reply());
+    }
+}
+
+void fill(v1::SubmitBlockResult::Builder out, reply const& answer) {
+    if (auto const* block = std::get_if<submitted_block>(&answer)) {
+        auto ok = out.initOk();
+        set_hash(ok.initHash(hash_size), block->hash);
+        ok.setVerdict(to_wire(block->verdict));
+        ok.setReason(block->reason.c_str());
+    } else if (auto const* error = std::get_if<failure>(&answer)) {
+        set_error(out.initError(), *error);
+    } else {
+        set_error(out.initError(), unexpected_reply());
+    }
+}
+
 struct connection;
 
 // What the transport knows of all its connections. KJ thread only.
@@ -247,6 +338,38 @@ protected:
             });
     }
 
+    kj::Promise<void> getBlockTemplate(GetBlockTemplateContext context) override {
+        return submit(op_kind::block_template, hash_digest{},
+            [context](reply const& answer) mutable {
+                fill(context.getResults().initResult(), answer);
+            });
+    }
+
+    kj::Promise<void> getBlockTemplateLight(GetBlockTemplateLightContext context) override {
+        return submit(op_kind::block_template_light, hash_digest{},
+            [context](reply const& answer) mutable {
+                fill(context.getResults().initResult(), answer);
+            });
+    }
+
+    kj::Promise<void> submitBlock(SubmitBlockContext context) override {
+        // Decoded on the owner strand, as a transaction is.
+        return submit(op_kind::submit_block, hash_digest{}, context.getParams().getWire(),
+            [context](reply const& answer) mutable {
+                fill(context.getResults().initResult(), answer);
+            });
+    }
+
+    kj::Promise<void> submitBlockLight(SubmitBlockLightContext context) override {
+        auto const params = context.getParams();
+        auto const job_id = params.getJobId();
+        return submit(op_kind::submit_block_light, hash_digest{}, params.getWire(),
+            std::string(job_id.begin(), job_id.end()),
+            [context](reply const& answer) mutable {
+                fill(context.getResults().initResult(), answer);
+            });
+    }
+
 private:
     static bool read_hash(capnp::Data::Reader in, hash_digest& out) {
         if (in.size() != hash_size) return false;
@@ -264,13 +387,19 @@ private:
         return submit(kind, hash, capnp::Data::Reader(), kj::mv(deliver));
     }
 
+    template <typename Deliver>
+    kj::Promise<void> submit(op_kind kind, hash_digest const& hash, capnp::Data::Reader payload,
+        Deliver deliver) {
+        return submit(kind, hash, payload, std::string(), kj::mv(deliver));
+    }
+
     // Admit, hand to the owner strand, and wait for the answer without blocking
     // the KJ loop. `deliver` runs on this thread and writes the results.
     // `payload` belongs to the call's parameters and is copied for the owner
     // only once the call is admitted, so a refused call costs no copy.
     template <typename Deliver>
     kj::Promise<void> submit(op_kind kind, hash_digest const& hash, capnp::Data::Reader payload,
-        Deliver deliver) {
+        std::string job_id, Deliver deliver) {
         auto const& lim = conn_->shared.lim;
         auto reject = [&](failure const& why) {
             deliver(reply{why});
@@ -295,7 +424,7 @@ private:
         auto guard = kj::heap<call_guard>(conn_->shared, kj::addRef(*conn_), id);
 
         if ( ! conn_->shared.post(request_msg{id, kind, hash,
-                data_chunk(payload.begin(), payload.end()), kj::mv(paf.fulfiller)})) {
+                data_chunk(payload.begin(), payload.end()), std::move(job_id), kj::mv(paf.fulfiller)})) {
             // The mailbox holds a request and a cancel per admitted call, but a
             // cancel for a call answered a moment ago can still be in it: then
             // this call is refused rather than queued.

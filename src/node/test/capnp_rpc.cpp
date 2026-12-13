@@ -79,6 +79,16 @@ struct fake_reader final : crpc::reader {
     std::function<crpc::result<crpc::submitted_transaction>(data_chunk const&)> submit = [](data_chunk const&) {
         return crpc::submitted_transaction{filled(0x77)};
     };
+    std::function<crpc::result<crpc::full_template>()> full = [] {
+        return crpc::full_template{};
+    };
+    std::function<crpc::result<crpc::light_template>()> light = [] {
+        return crpc::light_template{};
+    };
+    std::function<crpc::result<crpc::submitted_block>(data_chunk const&, std::string const&)> block_submit =
+        [](data_chunk const&, std::string const&) {
+            return crpc::submitted_block{filled(0x55), crpc::block_verdict::accepted, ""};
+        };
 
     // While true each call parks on the gate until released or cancelled.
     std::atomic<bool> hold{false};
@@ -152,6 +162,24 @@ struct fake_reader final : crpc::reader {
     ::asio::awaitable<crpc::result<crpc::submitted_transaction>> submit_transaction(data_chunk const& wire) override {
         co_await enter();
         co_return submit(wire);
+    }
+    ::asio::awaitable<crpc::result<crpc::full_template>> get_block_template() override {
+        co_await enter();
+        co_return full();
+    }
+    ::asio::awaitable<crpc::result<crpc::light_template>> get_block_template_light() override {
+        co_await enter();
+        co_return light();
+    }
+    // A full submission is told apart from a light one by its empty job.
+    ::asio::awaitable<crpc::result<crpc::submitted_block>> submit_block(data_chunk const& wire) override {
+        co_await enter();
+        co_return block_submit(wire, "");
+    }
+    ::asio::awaitable<crpc::result<crpc::submitted_block>> submit_block_light(data_chunk const& wire,
+            std::string const& job_id) override {
+        co_await enter();
+        co_return block_submit(wire, job_id);
     }
 };
 
@@ -1222,3 +1250,227 @@ TEST_CASE("capnp rpc does not listen when the cookie cannot be written", "[capnp
     CHECK( ! std::filesystem::exists(dir.path / "missing-directory"));
 }
 #endif
+
+// ---- mining ------------------------------------------------------------------
+
+namespace {
+
+crpc::next_block sample_next_block(bool with_progress) {
+    crpc::next_block block{0x20000000, filled(0x21), 801, 0x1d00ffff, filled(0x22), 1000, 1500,
+        625000600, 32000000, 226950, std::nullopt};
+    if (with_progress) {
+        block.progress = node::rpc::chain_progress{4807, 600, 600};
+    }
+    return block;
+}
+
+std::vector<uint8_t> vector_of(capnp::Data::Reader data) {
+    return std::vector<uint8_t>(data.begin(), data.end());
+}
+
+} // namespace
+
+TEST_CASE("capnp rpc returns typed block templates", "[capnp rpc][capnp mining]") {
+    harness node({}, [](fake_reader& reader) {
+        reader.full = [] {
+            crpc::full_template answer{sample_next_block(true), {}};
+            answer.transactions.push_back({data_chunk{1, 2, 3}, filled(0x31), {}, 100, 1});
+            answer.transactions.push_back({data_chunk{4, 5}, filled(0x32), {1}, 200, 2});
+            return answer;
+        };
+        reader.light = [] {
+            return crpc::light_template{sample_next_block(false), "job-7", {filled(0x41), filled(0x42)}};
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+    {
+        auto response = env.wait(chain.getBlockTemplateRequest().send());
+        auto result = response.getResult();
+        REQUIRE(result.isOk());
+        auto next = result.getOk().getNextBlock();
+        CHECK(next.getVersion() == 0x20000000u);
+        CHECK(vector_of(next.getPreviousBlockHash()) == std::vector<uint8_t>(32, 0x21));
+        CHECK(next.getHeight() == 801u);
+        CHECK(next.getBits() == 0x1d00ffffu);
+        CHECK(vector_of(next.getTarget()) == std::vector<uint8_t>(32, 0x22));
+        CHECK(next.getMinTime() == 1000u);
+        CHECK(next.getCurrentTime() == 1500u);
+        CHECK(next.getCoinbaseValue() == 625000600u);
+        CHECK(next.getSizeLimit() == 32000000u);
+        CHECK(next.getSigchecksLimit() == 226950u);
+        REQUIRE(next.getProgress().isKnown());
+        CHECK(next.getProgress().getKnown().getTicks() == 4807u);
+        CHECK(next.getProgress().getKnown().getTargetTime() == 600u);
+        auto txs = result.getOk().getTransactions();
+        REQUIRE(txs.size() == 2u);
+        CHECK(vector_of(txs[0].getWire()) == std::vector<uint8_t>{1, 2, 3});
+        CHECK(vector_of(txs[0].getHash()) == std::vector<uint8_t>(32, 0x31));
+        CHECK(txs[0].getDepends().size() == 0u);
+        CHECK(txs[0].getFee() == 100u);
+        CHECK(txs[0].getSigchecks() == 1u);
+        REQUIRE(txs[1].getDepends().size() == 1u);
+        CHECK(txs[1].getDepends()[0] == 1u);
+        CHECK(txs[1].getFee() == 200u);
+    }
+    {
+        auto response = env.wait(chain.getBlockTemplateLightRequest().send());
+        auto result = response.getResult();
+        REQUIRE(result.isOk());
+        CHECK(result.getOk().getNextBlock().getProgress().isNone());
+        CHECK(result.getOk().getNextBlock().getHeight() == 801u);
+        CHECK(std::string(result.getOk().getJobId().cStr()) == "job-7");
+        auto branch = result.getOk().getMerkleBranch();
+        REQUIRE(branch.size() == 2u);
+        CHECK(vector_of(branch[0]) == std::vector<uint8_t>(32, 0x41));
+        CHECK(vector_of(branch[1]) == std::vector<uint8_t>(32, 0x42));
+    }
+}
+
+TEST_CASE("capnp rpc submitBlock and submitBlockLight pass the bytes and the job and answer the verdict", "[capnp rpc][capnp mining]") {
+    std::vector<std::pair<data_chunk, std::string>> seen;
+    std::mutex seen_mutex;
+    std::atomic<crpc::block_verdict> next_verdict{crpc::block_verdict::accepted};
+    harness node({}, [&](fake_reader& reader) {
+        reader.block_submit = [&](data_chunk const& wire, std::string const& job) {
+            std::lock_guard const lock(seen_mutex);
+            seen.emplace_back(wire, job);
+            auto const verdict = next_verdict.load();
+            return crpc::submitted_block{filled(0x55), verdict, "reason-" + std::to_string(int(verdict))};
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+    data_chunk const wire{0xb1, 0x0c, 0x4b};
+
+    std::vector<std::pair<crpc::block_verdict, v1::BlockVerdict>> const verdicts{
+        {crpc::block_verdict::accepted, v1::BlockVerdict::ACCEPTED},
+        {crpc::block_verdict::duplicate, v1::BlockVerdict::DUPLICATE},
+        {crpc::block_verdict::duplicate_invalid, v1::BlockVerdict::DUPLICATE_INVALID},
+        {crpc::block_verdict::duplicate_inconclusive, v1::BlockVerdict::DUPLICATE_INCONCLUSIVE},
+        {crpc::block_verdict::inconclusive, v1::BlockVerdict::INCONCLUSIVE},
+        {crpc::block_verdict::rejected, v1::BlockVerdict::REJECTED},
+    };
+    for (auto const& [verdict, expected] : verdicts) {
+        CAPTURE(int(verdict));
+        next_verdict = verdict;
+        auto request = chain.submitBlockRequest();
+        request.setWire(kj::arrayPtr(wire.data(), wire.size()));
+        auto response = env.wait(request.send());
+        auto result = response.getResult();
+        REQUIRE(result.isOk());
+        CHECK(result.getOk().getVerdict() == expected);
+        CHECK(std::string(result.getOk().getReason().cStr()) == "reason-" + std::to_string(int(verdict)));
+        CHECK(vector_of(result.getOk().getHash()) == std::vector<uint8_t>(32, 0x55));
+    }
+
+    next_verdict = crpc::block_verdict::rejected;
+    auto request = chain.submitBlockLightRequest();
+    request.setWire(kj::arrayPtr(wire.data(), wire.size()));
+    request.setJobId("job-9");
+    auto response = env.wait(request.send());
+    REQUIRE(response.getResult().isOk());
+    CHECK(response.getResult().getOk().getVerdict() == v1::BlockVerdict::REJECTED);
+
+    std::lock_guard const lock(seen_mutex);
+    REQUIRE(seen.size() == verdicts.size() + 1);
+    for (size_t i = 0; i < verdicts.size(); ++i) {
+        CHECK(seen[i].first == wire);
+        CHECK(seen[i].second.empty());
+    }
+    CHECK(seen.back().first == wire);
+    CHECK(seen.back().second == "job-9");
+}
+
+TEST_CASE("capnp rpc takes a block of the largest size a peer may relay", "[capnp rpc][capnp mining]") {
+    std::atomic<size_t> received{0};
+    harness node({}, [&](fake_reader& reader) {
+        reader.block_submit = [&](data_chunk const& wire, std::string const&) {
+            received = wire.size();
+            return crpc::submitted_block{filled(0x55), crpc::block_verdict::rejected, "rejected"};
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+
+    // The largest message a peer may send fits the default request limit.
+    data_chunk const largest(max_payload_size, 0x6a);
+    auto request = chain.submitBlockRequest();
+    request.setWire(kj::arrayPtr(largest.data(), largest.size()));
+    auto response = env.wait(request.send());
+    CHECK(response.getResult().isOk());
+    CHECK(received == max_payload_size);
+    CHECK(node.stop_and_join());
+}
+
+TEST_CASE("capnp rpc mining errors keep their meaning", "[capnp rpc][capnp mining]") {
+    harness node({}, [](fake_reader& reader) {
+        reader.full = []() -> crpc::result<crpc::full_template> {
+            return std::unexpected(crpc::failure{crpc::status::unavailable, "behind"});
+        };
+        reader.light = []() -> crpc::result<crpc::light_template> {
+            return std::unexpected(crpc::failure{crpc::status::internal, "broken"});
+        };
+        reader.block_submit = [](data_chunk const&, std::string const& job) -> crpc::result<crpc::submitted_block> {
+            if (job.empty()) {
+                return std::unexpected(crpc::failure{crpc::status::invalid_argument, "not a block"});
+            }
+            return std::unexpected(crpc::failure{crpc::status::not_found, "job_id not found or expired"});
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+    {
+        auto response = env.wait(chain.getBlockTemplateRequest().send());
+        REQUIRE(response.getResult().isError());
+        CHECK(response.getResult().getError().getCode() == v1::ErrorCode::UNAVAILABLE);
+    }
+    {
+        auto response = env.wait(chain.getBlockTemplateLightRequest().send());
+        REQUIRE(response.getResult().isError());
+        CHECK(response.getResult().getError().getCode() == v1::ErrorCode::INTERNAL);
+    }
+    {
+        auto response = env.wait(chain.submitBlockRequest().send());
+        REQUIRE(response.getResult().isError());
+        CHECK(response.getResult().getError().getCode() == v1::ErrorCode::INVALID_ARGUMENT);
+    }
+    {
+        auto request = chain.submitBlockLightRequest();
+        request.setJobId("gone");
+        auto response = env.wait(request.send());
+        REQUIRE(response.getResult().isError());
+        CHECK(response.getResult().getError().getCode() == v1::ErrorCode::NOT_FOUND);
+        CHECK(std::string(response.getResult().getError().getMessage().cStr()) == "job_id not found or expired");
+    }
+}
+
+TEST_CASE("capnp rpc full template larger than the payload limit is refused", "[capnp rpc][capnp mining]") {
+    // Two transactions of five bytes each: ten bytes of payload.
+    auto const template_of = [] {
+        crpc::full_template answer{sample_next_block(false), {}};
+        answer.transactions.push_back({data_chunk(5, 1), filled(0x31), {}, 0, 0});
+        answer.transactions.push_back({data_chunk(5, 2), filled(0x32), {}, 0, 0});
+        return answer;
+    };
+    for (size_t const limit : {size_t(10), size_t(9)}) {
+        CAPTURE(limit);
+        crpc::limits limits;
+        limits.max_payload_bytes = limit;
+        harness node(limits, [&](fake_reader& reader) { reader.full = template_of; });
+        kj_env env;
+        client c(env, node.port());
+        auto chain = c.chain();
+        auto response = env.wait(chain.getBlockTemplateRequest().send());
+        if (limit == 10) {
+            CHECK(response.getResult().isOk());
+        } else {
+            REQUIRE(response.getResult().isError());
+            CHECK(response.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
+        }
+    }
+}

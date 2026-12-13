@@ -48,10 +48,14 @@
 
 namespace kth::node::capnp_rpc::detail {
 
-enum class op_kind { chain_info, block, transaction, submit_transaction };
+enum class op_kind {
+    chain_info, block, transaction, submit_transaction,
+    block_template, block_template_light, submit_block, submit_block_light,
+};
 
 // What the owner strand answers a call with. Plain data.
-using reply = std::variant<failure, chain_info, block_data, transaction_data, submitted_transaction>;
+using reply = std::variant<failure, chain_info, block_data, transaction_data, submitted_transaction,
+    full_template, light_template, submitted_block>;
 using completion = kj::Own<const kj::CrossThreadPromiseFulfiller<reply>>;
 using stop_signal = kj::Own<const kj::CrossThreadPromiseFulfiller<void>>;
 
@@ -59,9 +63,12 @@ struct request_msg {
     uint64_t id;
     op_kind kind;
     hash_digest hash;
-    // submit_transaction: the bytes the client sent, copied out of its message
-    // once the call is admitted. Empty for the reads.
+    // submit_transaction, submit_block and submit_block_light: the bytes the
+    // client sent, copied out of its message once the call is admitted. Empty
+    // for the reads.
     data_chunk payload;
+    // submit_block_light: the job the block was built on.
+    std::string job_id;
     completion done;
 };
 

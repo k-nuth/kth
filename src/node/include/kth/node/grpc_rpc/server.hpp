@@ -15,6 +15,7 @@
 #include <kth/domain/config/network.hpp>
 #include <kth/node/define.hpp>
 #include <kth/node/grpc_rpc/transport.hpp>
+#include <kth/node/mining/job_store.hpp>
 #include <kth/node/settings.hpp>
 
 namespace kth::blockchain {
@@ -59,6 +60,9 @@ public:
 private:
     rpc_settings settings_;
     std::filesystem::path cookie_path_;
+    // The transactions of the GetBlockTemplateLight jobs handed out, for
+    // SubmitBlockLight. Before transport_, which reads it until it is joined.
+    mining::job_store jobs_;
     transport transport_;
 };
 

@@ -72,7 +72,8 @@ TEST_CASE("grpc GetBlock serves real connected blocks and refuses everything els
     options.user = "user";
     options.password = "secret";
     options.shutdown_grace = std::chrono::milliseconds(200);
-    transport service(options, make_chain_handlers(make_chain_reader(chain),
+    node::mining::job_store jobs(1, 60);
+    transport service(options, make_chain_handlers(make_chain_reader(chain, jobs),
         v1::NETWORK_REGTEST, chain.executor()));
     auto const port = service.start();
     REQUIRE(port.has_value());
@@ -140,7 +141,8 @@ TEST_CASE("grpc SubmitTransaction admits to the real mempool and says why a tran
     options.user = "user";
     options.password = "secret";
     options.shutdown_grace = std::chrono::milliseconds(200);
-    transport service(options, make_chain_handlers(make_chain_reader(chain),
+    node::mining::job_store jobs(1, 60);
+    transport service(options, make_chain_handlers(make_chain_reader(chain, jobs),
         v1::NETWORK_REGTEST, chain.executor()));
     auto const port = service.start();
     REQUIRE(port.has_value());

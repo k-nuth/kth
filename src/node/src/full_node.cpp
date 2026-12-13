@@ -317,9 +317,12 @@ full_node::~full_node() {
     }
 #elif defined(KTH_WITH_CAPNPROTO_RPC) && ! defined(__EMSCRIPTEN__)
     if (rpc_settings_.enabled) {
-        capnp_reader_ = std::make_unique<capnp_rpc::chain_reader>(chain_);
+        capnp_reader_ = std::make_unique<capnp_rpc::chain_reader>(chain_, rpc_settings_);
+        // A submitted block as large as the largest a peer may relay.
+        capnp_rpc::server_options options;
+        options.limits.max_request_bytes = get_max_payload_size(network_type_) + 16 * 1024;
         capnp_server_ = std::make_unique<capnp_rpc::server>(rpc_settings_, *capnp_reader_,
-            network_.thread_pool().get_executor());
+            network_.thread_pool().get_executor(), std::move(options));
     } else {
         spdlog::info("[node] Cap'n Proto RPC server disabled (rpc.enabled=false).");
     }

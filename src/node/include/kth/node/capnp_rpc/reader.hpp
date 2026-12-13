@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include <asio/awaitable.hpp>
 
@@ -18,6 +19,9 @@
 #include <kth/infrastructure/hash_define.hpp>
 #include <kth/node/define.hpp>
 #include <kth/infrastructure/utility/data.hpp>
+#include <kth/node/mining/job_store.hpp>
+#include <kth/node/rpc/chain_progress.hpp>
+#include <kth/node/settings.hpp>
 
 namespace kth::blockchain {
 class block_chain;
@@ -27,7 +31,7 @@ class block_chain;
 // kth/rpc/v1/chain.capnp). These are plain values: nothing here mentions Cap'n
 // Proto or KJ, and every function runs on the RPC owner's asio strand. A
 // reader is the only thing the transport calls to touch chain state: the three
-// reads, and the submission of a transaction to the mempool.
+// reads, the submission of a transaction to the mempool, and mining.
 
 namespace kth::node::capnp_rpc {
 
@@ -43,6 +47,16 @@ enum class status {
     missing_inputs,
     already_in_chain,
     mempool_conflict,
+    rejected,
+};
+
+// Mirrors kth.rpc.v1.BlockVerdict.
+enum class block_verdict {
+    accepted,
+    duplicate,
+    duplicate_invalid,
+    duplicate_inconclusive,
+    inconclusive,
     rejected,
 };
 
@@ -80,6 +94,48 @@ struct submitted_transaction {
     hash_digest hash;              // internal byte order
 };
 
+// What the next block must be (kth.rpc.v1.BlockTemplate).
+struct next_block {
+    uint32_t version;
+    hash_digest previous_block_hash;   // internal byte order
+    uint64_t height;
+    uint32_t bits;
+    hash_digest target;                // internal byte order
+    uint32_t min_time;
+    uint32_t current_time;
+    uint64_t coinbase_value;
+    uint64_t size_limit;
+    uint64_t sigchecks_limit;
+    // The block's progress under CHIP-2025-03. None in a build without it.
+    std::optional<rpc::chain_progress> progress;
+};
+
+struct template_transaction {
+    data_chunk wire;                   // peer-to-peer transaction serialization
+    hash_digest hash;                  // internal byte order
+    std::vector<uint64_t> depends;     // 1-based, earlier in the template
+    uint64_t fee;
+    uint64_t sigchecks;
+};
+
+struct full_template {
+    next_block block;
+    std::vector<template_transaction> transactions;
+};
+
+struct light_template {
+    next_block block;
+    std::string job_id;
+    std::vector<hash_digest> merkle_branch;    // internal byte order
+};
+
+// A block the node judged.
+struct submitted_block {
+    hash_digest hash;                  // internal byte order
+    block_verdict verdict;
+    std::string reason;                // BIP22's; empty when accepted
+};
+
 // The element order of what block_chain::fetch_transaction returns on success:
 // (transaction, index within its block, block height). It is the order the C API
 // relies on (kth_chain_sync_transaction); `index` and `height` are both size_t, so
@@ -102,19 +158,38 @@ struct reader {
     // cannot be interrupted once it has begun: a call cancelled after that may
     // still leave the transaction in the mempool.
     virtual ::asio::awaitable<result<submitted_transaction>> submit_transaction(data_chunk const& wire) = 0;
+    // Mining. A template that cannot be given is unavailable (the node is
+    // stopping, behind or stale, or in a transition) or internal. `wire` is
+    // what the client sent: a block (submit_block), or the solved header and
+    // coinbase (submit_block_light), invalid_argument when it is not. A job
+    // the reader does not have is not_found. Admission cannot be interrupted
+    // once it has begun, as for a transaction.
+    virtual ::asio::awaitable<result<full_template>> get_block_template() = 0;
+    virtual ::asio::awaitable<result<light_template>> get_block_template_light() = 0;
+    virtual ::asio::awaitable<result<submitted_block>> submit_block(data_chunk const& wire) = 0;
+    virtual ::asio::awaitable<result<submitted_block>> submit_block_light(data_chunk const& wire,
+        std::string const& job_id) = 0;
 };
 
 // The production reader: the real blockchain APIs. The chain must outlive it.
+// It keeps the transactions of the light templates it gives out, as many and
+// for as long as `settings` says (rpc.gbt_cache_size, rpc.gbt_store_time).
 struct KND_API chain_reader final : reader {
-    explicit chain_reader(blockchain::block_chain& chain);
+    explicit chain_reader(blockchain::block_chain& chain, rpc_settings const& settings = {});
 
     ::asio::awaitable<result<chain_info>> get_chain_info() override;
     ::asio::awaitable<result<block_data>> get_block(hash_digest const& hash) override;
     ::asio::awaitable<result<transaction_data>> get_transaction(hash_digest const& hash) override;
     ::asio::awaitable<result<submitted_transaction>> submit_transaction(data_chunk const& wire) override;
+    ::asio::awaitable<result<full_template>> get_block_template() override;
+    ::asio::awaitable<result<light_template>> get_block_template_light() override;
+    ::asio::awaitable<result<submitted_block>> submit_block(data_chunk const& wire) override;
+    ::asio::awaitable<result<submitted_block>> submit_block_light(data_chunk const& wire,
+        std::string const& job_id) override;
 
 private:
     blockchain::block_chain& chain_;
+    mining::job_store jobs_;
 };
 
 } // namespace kth::node::capnp_rpc

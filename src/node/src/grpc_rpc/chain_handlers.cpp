@@ -10,6 +10,8 @@
 #include <fmt/format.h>
 
 #include <kth/blockchain/interface/block_chain.hpp>
+#include <kth/domain/chain/compact.hpp>
+#include <kth/node/mining/block_submit.hpp>
 #include <kth/infrastructure/utility/byte_writer.hpp>
 #include <kth/infrastructure/utility/data.hpp>
 
@@ -38,6 +40,61 @@ using reader_ptr = std::shared_ptr<chain_reader const>;
 
 ::asio::awaitable<result<hash_digest>> submit_to_mempool(reader_ptr reader, transaction_ptr tx) {
     co_return co_await reader->submit(std::move(tx));
+}
+
+::asio::awaitable<result<rpc::block_work>> read_block_template(reader_ptr reader) {
+    co_return co_await reader->block_template();
+}
+
+::asio::awaitable<result<rpc::light_block_work>> read_light_template(reader_ptr reader) {
+    co_return co_await reader->light_template();
+}
+
+::asio::awaitable<result<rpc::block_outcome>> submit_to_chain(reader_ptr reader, block_const_ptr block) {
+    co_return co_await reader->submit_block(std::move(block));
+}
+
+::asio::awaitable<result<rpc::block_outcome>> submit_light_to_chain(reader_ptr reader,
+        std::shared_ptr<domain::message::block const> solved, std::string job_id) {
+    co_return co_await reader->submit_light(std::move(solved), std::move(job_id));
+}
+
+std::string as_bytes(hash_digest const& hash) {
+    return std::string(reinterpret_cast<char const*>(hash.data()), hash.size());
+}
+
+byte_span as_span(std::string const& bytes) {
+    return byte_span(reinterpret_cast<uint8_t const*>(bytes.data()), bytes.size());
+}
+
+// The template's header fields, limits and progress, in the API's terms.
+void fill(v1::BlockTemplate& out, rpc::block_work const& work) {
+    auto const& tmpl = work.tmpl;
+    out.set_version(tmpl.version);
+    out.set_previous_block_hash(as_bytes(tmpl.previous_block_hash));
+    out.set_height(tmpl.height);
+    out.set_bits(tmpl.bits);
+    // from_compact only fails on an overflowing encoding, which a
+    // chain-produced nBits never is; the target is then left empty.
+    if (auto const target = domain::chain::compact::from_compact(tmpl.bits)) {
+        out.set_target(as_bytes(to_hash_digest(target->big())));
+    }
+    out.set_min_time(tmpl.min_time);
+    out.set_current_time(tmpl.current_time);
+    out.set_coinbase_value(tmpl.coinbase_value);
+    out.set_size_limit(tmpl.size_limit);
+    out.set_sigchecks_limit(tmpl.sigchecks_limit);
+    if (work.progress) {
+        auto* progress = out.mutable_progress();
+        progress->set_ticks(work.progress->ticks);
+        progress->set_target_time(work.progress->target_time);
+    }
+}
+
+void fill(v1::SubmitBlockResponse& out, rpc::block_outcome const& outcome, hash_digest const& hash) {
+    out.set_verdict(to_proto(outcome.verdict));
+    out.set_reason(outcome.reason);
+    out.set_hash(as_bytes(hash));
 }
 
 template <typename Awaitable>
@@ -101,6 +158,38 @@ rpc_status to_status(rpc::tx_submit_failure const& failed) {
     return {status_code::internal, failed.reason};
 }
 
+rpc_status to_status(rpc::mining_failure const& failed) {
+    switch (failed.kind) {
+        case rpc::mining_error::unavailable:
+            return {status_code::unavailable, failed.reason};
+        case rpc::mining_error::internal:
+            return {status_code::internal, failed.reason};
+    }
+    return {status_code::internal, failed.reason};
+}
+
+rpc_status to_status(rpc::block_submit_failure const& failed) {
+    switch (failed.kind) {
+        case rpc::block_submit_error::stopping:
+            return {status_code::unavailable, failed.reason};
+        case rpc::block_submit_error::unanswered:
+            return {status_code::internal, failed.reason};
+    }
+    return {status_code::internal, failed.reason};
+}
+
+v1::BlockVerdict to_proto(rpc::block_verdict verdict) {
+    switch (verdict) {
+        case rpc::block_verdict::accepted: return v1::BLOCK_VERDICT_ACCEPTED;
+        case rpc::block_verdict::duplicate: return v1::BLOCK_VERDICT_DUPLICATE;
+        case rpc::block_verdict::duplicate_invalid: return v1::BLOCK_VERDICT_DUPLICATE_INVALID;
+        case rpc::block_verdict::duplicate_inconclusive: return v1::BLOCK_VERDICT_DUPLICATE_INCONCLUSIVE;
+        case rpc::block_verdict::inconclusive: return v1::BLOCK_VERDICT_INCONCLUSIVE;
+        case rpc::block_verdict::rejected: return v1::BLOCK_VERDICT_REJECTED;
+    }
+    return v1::BLOCK_VERDICT_UNSPECIFIED;
+}
+
 result<hash_digest> to_hash(std::string const& bytes, std::string_view field) {
     hash_digest hash;
     if (bytes.size() != hash.size()) {
@@ -111,7 +200,7 @@ result<hash_digest> to_hash(std::string const& bytes, std::string_view field) {
     return hash;
 }
 
-chain_reader make_chain_reader(blockchain::block_chain& chain) {
+chain_reader make_chain_reader(blockchain::block_chain& chain, mining::job_store& jobs) {
     auto reader = make_chain_reader<blockchain::block_chain>(chain);
     reader.submit = [&chain](transaction_ptr tx) -> ::asio::awaitable<result<hash_digest>> {
         auto const submitted = co_await rpc::submit_transaction(chain, tx);
@@ -119,6 +208,41 @@ chain_reader make_chain_reader(blockchain::block_chain& chain) {
             co_return std::unexpected(to_status(submitted.error()));
         }
         co_return tx->hash();
+    };
+    reader.block_template = [&chain]() -> ::asio::awaitable<result<rpc::block_work>> {
+        auto work = co_await rpc::fetch_block_work(chain);
+        if ( ! work) {
+            co_return std::unexpected(to_status(work.error()));
+        }
+        co_return std::move(*work);
+    };
+    reader.light_template = [&chain, &jobs]() -> ::asio::awaitable<result<rpc::light_block_work>> {
+        auto light = co_await rpc::fetch_light_block_work(chain, jobs);
+        if ( ! light) {
+            co_return std::unexpected(to_status(light.error()));
+        }
+        co_return std::move(*light);
+    };
+    reader.submit_block = [&chain](block_const_ptr block) -> ::asio::awaitable<result<rpc::block_outcome>> {
+        auto outcome = co_await rpc::submit_mined_block(chain, std::move(block));
+        if ( ! outcome) {
+            co_return std::unexpected(to_status(outcome.error()));
+        }
+        co_return std::move(*outcome);
+    };
+    reader.submit_light = [&chain, &jobs](std::shared_ptr<domain::message::block const> solved,
+            std::string job_id) -> ::asio::awaitable<result<rpc::block_outcome>> {
+        auto assembled = rpc::assemble_light_block(*solved, jobs, job_id);
+        if ( ! assembled) {
+            co_return std::unexpected(rpc_status{status_code::not_found,
+                "job_id not found or expired"});
+        }
+        auto outcome = co_await rpc::submit_mined_block(chain,
+            std::make_shared<domain::message::block const>(std::move(*assembled)));
+        if ( ! outcome) {
+            co_return std::unexpected(to_status(outcome.error()));
+        }
+        co_return std::move(*outcome);
     };
     return reader;
 }
@@ -198,6 +322,95 @@ handlers make_chain_handlers(chain_reader reader, v1::Network network,
         }
         co_return response;
     };
+
+    // The mining methods, offered only by a reader that has all four.
+    if (shared->block_template && shared->light_template && shared->submit_block && shared->submit_light) {
+        out.get_block_template = [shared, chain_executor](v1::GetBlockTemplateRequest const&)
+                -> ::asio::awaitable<result<v1::GetBlockTemplateResponse>> {
+            auto const work = co_await on_chain(chain_executor, read_block_template(shared));
+            if ( ! work) {
+                co_return std::unexpected(work.error());
+            }
+            // Serialized here, on the transport thread, so a full template does not
+            // occupy the chain executor.
+            v1::GetBlockTemplateResponse response;
+            fill(*response.mutable_next_block(), *work);
+            auto const& selection = work->tmpl.selection;
+            auto const depends = rpc::template_depends(selection.txs);
+            response.mutable_transactions()->Reserve(int(selection.txs.size()));
+            for (size_t i = 0; i < selection.txs.size(); ++i) {
+                domain::chain::transaction const& tx = *selection.txs[i];
+                auto* out_tx = response.add_transactions();
+                auto const wire = to_data_chunk(tx, /*wire*/ true);
+                out_tx->set_raw_transaction(std::string(reinterpret_cast<char const*>(wire.data()), wire.size()));
+                out_tx->set_hash(as_bytes(tx.hash()));
+                for (auto const index : depends[i]) {
+                    out_tx->add_depends(index);
+                }
+                if (i < selection.policy.size()) {
+                    out_tx->set_fee(selection.policy[i].fee);
+                    out_tx->set_sigchecks(selection.policy[i].sigchecks);
+                }
+            }
+            co_return response;
+        };
+
+        out.get_block_template_light = [shared, chain_executor](v1::GetBlockTemplateLightRequest const&)
+                -> ::asio::awaitable<result<v1::GetBlockTemplateLightResponse>> {
+            auto const light = co_await on_chain(chain_executor, read_light_template(shared));
+            if ( ! light) {
+                co_return std::unexpected(light.error());
+            }
+            v1::GetBlockTemplateLightResponse response;
+            fill(*response.mutable_next_block(), light->work);
+            response.set_job_id(light->job_id);
+            for (auto const& hash : mining::coinbase_merkle_branch(light->work.tmpl.selection.txs)) {
+                response.add_merkle_branch(as_bytes(hash));
+            }
+            co_return response;
+        };
+
+        out.submit_block = [shared, chain_executor](v1::SubmitBlockRequest const& request)
+                -> ::asio::awaitable<result<v1::SubmitBlockResponse>> {
+            // Decoded here, on the transport thread: bytes that are not a block
+            // need no chain.
+            auto decoded = rpc::decode_block(as_span(request.raw_block()));
+            if ( ! decoded) {
+                co_return std::unexpected(rpc_status{status_code::invalid_argument,
+                    decoded.error() == rpc::block_decode_error::undecodable
+                        ? "raw_block is not exactly one serialized block"
+                        : "raw_block does not start with a coinbase"});
+            }
+            auto const block = std::make_shared<domain::message::block const>(std::move(*decoded));
+            auto const outcome = co_await on_chain(chain_executor, submit_to_chain(shared, block));
+            if ( ! outcome) {
+                co_return std::unexpected(outcome.error());
+            }
+            v1::SubmitBlockResponse response;
+            fill(response, *outcome, block->hash());
+            co_return response;
+        };
+
+        out.submit_block_light = [shared, chain_executor](v1::SubmitBlockLightRequest const& request)
+                -> ::asio::awaitable<result<v1::SubmitBlockResponse>> {
+            auto solved = rpc::decode_light_block(as_span(request.raw_block()));
+            if ( ! solved) {
+                co_return std::unexpected(rpc_status{status_code::invalid_argument,
+                    "raw_block is not a serialized block with a coinbase"});
+            }
+            // The job's transactions do not change the header, so the block's hash
+            // is the solved header's.
+            auto const hash = solved->hash();
+            auto const outcome = co_await on_chain(chain_executor, submit_light_to_chain(shared,
+                std::make_shared<domain::message::block const>(std::move(*solved)), request.job_id()));
+            if ( ! outcome) {
+                co_return std::unexpected(outcome.error());
+            }
+            v1::SubmitBlockResponse response;
+            fill(response, *outcome, hash);
+            co_return response;
+        };
+    }
 
     if ( ! shared->submit) {
         return out;
