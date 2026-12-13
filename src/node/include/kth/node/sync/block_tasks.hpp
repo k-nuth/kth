@@ -288,7 +288,12 @@ using download_worker_launcher = std::function<void(
     // built (see utxo_build_remainder_channel). Up to the latest of them a
     // batch is whatever is stored, however short and however far behind the
     // chain is. Null: a short batch is built only once the chain is current.
-    utxo_build_remainder_channel* remainder = nullptr
+    utxo_build_remainder_channel* remainder = nullptr,
+    // Told of a batch of one block that passed full validation, before it is
+    // applied, so the coordinator can relay it ahead of its connect; the chain
+    // notes it too (block_chain::note_validated_ahead). Sent with try_send,
+    // never waited on. Null: only the chain is told.
+    block_validated_ahead_channel* validated = nullptr
 );
 
 } // namespace kth::node::sync

@@ -98,6 +98,41 @@ TEST_CASE("block_request_allowed admits only stored blocks on the connected chai
     CHECK_FALSE(block_request_allowed(c.index(), unknown_hash(), c.trunk[0].hash()));
 }
 
+TEST_CASE("block_request_allowed admits the block validated ahead while its parent is the tip", "[chain_data]") {
+    served_chain c;
+    auto& chain = c.fixture.chain();
+    // Height 5, on the tip at 4: a header, then a stored body.
+    auto const& ahead = c.trunk[4];
+    CHECK_FALSE(block_request_allowed(c.index(), c.tip(), ahead.hash(), ahead.hash()));
+    REQUIRE(run_on_own_context(chain.store_block(test::to_light(ahead), 5)) == error::success);
+    CHECK(block_request_allowed(c.index(), c.tip(), ahead.hash(), ahead.hash()));
+
+    // Not the block noted, or none noted: refused, as any block above the tip.
+    CHECK_FALSE(block_request_allowed(c.index(), c.tip(), ahead.hash(), c.trunk[5].hash()));
+    CHECK_FALSE(block_request_allowed(c.index(), c.tip(), ahead.hash(), std::nullopt));
+    CHECK_FALSE(block_request_allowed(c.index(), c.tip(), ahead.hash()));
+
+    // Noted and stored, and its parent is not the tip: one block further up,
+    // a block on another branch, and a tip below the block's parent.
+    REQUIRE(run_on_own_context(chain.store_block(test::to_light(c.trunk[5]), 6)) == error::success);
+    CHECK_FALSE(block_request_allowed(c.index(), c.tip(), c.trunk[5].hash(), c.trunk[5].hash()));
+    CHECK_FALSE(block_request_allowed(c.index(), c.tip(), c.side.hash(), c.side.hash()));
+    CHECK_FALSE(block_request_allowed(c.index(), c.trunk[2].hash(), ahead.hash(), ahead.hash()));
+    // From the tip that is its parent, each of them is.
+    CHECK(block_request_allowed(c.index(), ahead.hash(), c.trunk[5].hash(), c.trunk[5].hash()));
+    CHECK(block_request_allowed(c.index(), c.trunk[1].hash(), c.side.hash(), c.side.hash()));
+    CHECK_FALSE(block_request_allowed(c.index(), unknown_hash(), ahead.hash(), ahead.hash()));
+    CHECK_FALSE(block_request_allowed(c.index(), c.tip(), unknown_hash(), unknown_hash()));
+
+    // The connected chain is served whatever is noted.
+    CHECK(block_request_allowed(c.index(), c.tip(), domain::chain::block::genesis_regtest().hash(), ahead.hash()));
+    for (size_t h = 1; h <= 4; ++h) {
+        CAPTURE(h);
+        CHECK(block_request_allowed(c.index(), c.tip(), c.trunk[h - 1].hash(), ahead.hash()));
+        CHECK(block_request_allowed(c.index(), c.tip(), c.trunk[h - 1].hash(), std::nullopt));
+    }
+}
+
 TEST_CASE("getheaders is answered with the connected chain after the locator", "[chain_data]") {
     served_chain c;
     loopback_peer peer;
@@ -329,6 +364,121 @@ TEST_CASE("getblocktxn is answered from a connected block, and a block not serve
     CHECK(reader.remaining_size() == 0);
     CHECK(reply->block_hash() == c.trunk[1].hash());
     CHECK(reply->transactions() == domain::chain::transaction::list{c.trunk[1].transactions().front()});
+}
+
+TEST_CASE("the block validated ahead of its connect is served by getdata and getblocktxn",
+          "[chain_data][compact_blocks]") {
+    served_chain c;
+    auto& chain = c.fixture.chain();
+    auto const& ahead = c.trunk[4];
+    REQUIRE(run_on_own_context(chain.store_block(test::to_light(ahead), 5)) == error::success);
+
+    loopback_peer peer;
+    using type_id = domain::message::inventory_vector::type_id;
+    auto const get_data = domain::message::get_data::create({
+        {type_id::compact_block, ahead.hash()},
+        {type_id::block, ahead.hash()}});
+    REQUIRE(get_data);
+    auto const get_transactions = domain::message::get_block_transactions::create(ahead.hash(), {0});
+    REQUIRE(get_transactions);
+    auto const ask = [&] {
+        CHECK(serve(peer, node::handlers::chain_data::handle_get_data(chain, *peer.session, *get_data)) ==
+            node::message_result::handled);
+        CHECK(serve(peer, node::handlers::chain_data::handle_get_block_transactions(
+            chain, *peer.session, *get_transactions)) == node::message_result::handled);
+        return peer.received();
+    };
+
+    // Stored and not noted: as any block above the tip, a notfound for both
+    // entries and no blocktxn.
+    auto const before = ask();
+    REQUIRE(before.size() == 1u);
+    CHECK(before[0].command == domain::message::not_found::command);
+
+    chain.note_validated_ahead(ahead.hash());
+    auto const sent = ask();
+    REQUIRE(sent.size() == 3u);
+    auto const version = peer.session->negotiated_version();
+    REQUIRE(sent[0].command == domain::message::compact_block::command);
+    byte_reader compact_reader(sent[0].payload);
+    auto const compact = domain::message::compact_block::from_data(compact_reader, version);
+    REQUIRE(compact);
+    CHECK(domain::chain::hash(compact->header()) == ahead.hash());
+    REQUIRE(compact->transactions().size() == 1u);
+    CHECK(compact->transactions().front().transaction() == ahead.transactions().front());
+
+    REQUIRE(sent[1].command == domain::message::block::command);
+    byte_reader block_reader(sent[1].payload);
+    auto const block = domain::message::block::from_data(block_reader, version);
+    REQUIRE(block);
+    CHECK(block->hash() == ahead.hash());
+
+    REQUIRE(sent[2].command == domain::message::block_transactions::command);
+    byte_reader reply_reader(sent[2].payload);
+    auto const reply = domain::message::block_transactions::from_data(reply_reader, version);
+    REQUIRE(reply);
+    CHECK(reply->block_hash() == ahead.hash());
+    CHECK(reply->transactions() == domain::chain::transaction::list{ahead.transactions().front()});
+
+    // Another block noted since: refused again.
+    chain.note_validated_ahead(c.trunk[5].hash());
+    auto const after = ask();
+    REQUIRE(after.size() == 1u);
+    CHECK(after[0].command == domain::message::not_found::command);
+}
+
+TEST_CASE("the announcement full_node installs sends a block on the tip only as a cmpctblock to a high-bandwidth peer",
+          "[chain_data][tip_announcement][compact_blocks]") {
+    served_chain c;
+    auto& chain = c.fixture.chain();
+    auto const& ahead = c.trunk[4];
+    REQUIRE(run_on_own_context(chain.store_block(test::to_light(ahead), 5)) == error::success);
+
+    // Built from the stored block, read before its connect.
+    node::sync::compact_block_source const compact =
+        [&chain](hash_digest const& hash) -> ::asio::awaitable<domain::message::compact_block::const_ptr> {
+            auto const block = co_await chain.fetch_block(hash);
+            if ( ! block) {
+                co_return nullptr;
+            }
+            co_return std::make_shared<domain::message::compact_block const>(
+                domain::message::compact_block::factory_from_block(*block->first));
+        };
+    loopback_peer high;
+    loopback_peer by_headers;
+    high.session->set_prefers_headers(true);
+    high.session->set_prefers_compact_blocks(true);
+    by_headers.session->set_prefers_headers(true);
+    auto const announce = [&](loopback_peer& peer, hash_digest const& tip, std::optional<hash_digest>& last) {
+        auto done = ::asio::co_spawn(peer.ioc,
+            node::sync::announce_tip(chain, *peer.session, tip, last, compact), ::asio::use_future);
+        REQUIRE(done.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        done.get();
+        return peer.received();
+    };
+
+    // The block on the tip: its cmpctblock to the high-bandwidth peer, and
+    // nothing yet to the other, which is still owed it.
+    std::optional<hash_digest> high_last = c.tip();
+    auto const to_high = announce(high, ahead.hash(), high_last);
+    REQUIRE(to_high.size() == 1u);
+    REQUIRE(to_high[0].command == domain::message::compact_block::command);
+    byte_reader reader(to_high[0].payload);
+    auto const sent = domain::message::compact_block::from_data(reader, high.session->negotiated_version());
+    REQUIRE(sent);
+    CHECK(domain::chain::hash(sent->header()) == ahead.hash());
+    CHECK(high_last == ahead.hash());
+
+    std::optional<hash_digest> headers_last = c.tip();
+    CHECK(announce(by_headers, ahead.hash(), headers_last).empty());
+    CHECK(headers_last == c.tip());
+
+    // The connected tip, as before: headers to the peer that asked for them.
+    std::optional<hash_digest> from_parent = c.trunk[2].hash();
+    auto const connected = announce(by_headers, c.tip(), from_parent);
+    REQUIRE(connected.size() == 1u);
+    CHECK(connected[0].command == domain::message::headers::command);
+    CHECK(from_parent == c.tip());
 }
 
 TEST_CASE("getblocktxn for no transaction, or past the block, disconnects the peer",

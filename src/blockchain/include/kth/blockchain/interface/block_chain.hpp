@@ -762,6 +762,27 @@ struct KB_API block_chain {
     [[nodiscard]]
     code publish_chain_view(size_t connected_tip_height);
 
+    /// The block after the connected tip that passed full validation, UTXO and
+    /// scripts included, and is being connected: noted by the UTXO builder
+    /// once it has judged a batch of that one block, read by the peers' services
+    /// to serve it before the connect publishes it. A peer that was sent its
+    /// cmpctblock ahead of the connect (BIP152 high bandwidth) asks for the
+    /// transactions it is missing at once, and writing the block takes longer
+    /// than validating it (#1179).
+    ///
+    /// Not cleared when the block connects or when the chain moves: a reader
+    /// honours it only while the block's parent is the published tip, which
+    /// stops being true the moment the connect publishes, so it goes inert by
+    /// itself. A later note replaces it. Published as the view is, one pointer
+    /// swapped whole, so a reader on another thread takes no lock.
+    void note_validated_ahead(hash_digest const& hash);
+
+    /// The last block noted by note_validated_ahead(), if any. Says nothing
+    /// about the chain as it is now: check the block's parent against the
+    /// published tip before acting on it.
+    [[nodiscard]]
+    std::optional<hash_digest> validated_ahead() const;
+
     /// Close template capture and wait for the captures already admitted.
     ///
     /// Called before the first mutation of a batch or a reorganization, so that
@@ -1351,6 +1372,10 @@ private:
     // One swap publishes the whole triple; see published_chain_view.
     mutable boost::atomic_shared_ptr<published_chain_view const> chain_view_;
     std::atomic<uint64_t> view_generation_{0};
+
+    // Written by the UTXO builder alone, read by any peer's service; see
+    // note_validated_ahead(). Null until the first note.
+    boost::atomic_shared_ptr<hash_digest const> validated_ahead_;
 
     // Thread safe
     mutable prioritized_mutex validation_mutex_;

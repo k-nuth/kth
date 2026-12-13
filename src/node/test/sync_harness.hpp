@@ -99,11 +99,15 @@ inline domain::message::header::list headers_of(std::vector<domain::chain::block
 // `on_fatal` is what the build reports a fatal condition through. Most callers
 // want the default below, which fails the test; a caller that is deliberately
 // staging one of those conditions passes its own and inspects what came out.
+//
+// `validated`, when given, is where the build reports a batch of one block
+// that passed full validation, as it reports one to the coordinator.
 inline bool run_connect_tasks(test::chain_fixture& fixture,
                               std::vector<domain::chain::block> const& blocks,
                               uint32_t start_height,
                               std::function<void(std::string const&)> on_fatal,
-                              std::chrono::milliseconds timeout = std::chrono::seconds(120)) {
+                              std::chrono::milliseconds timeout = std::chrono::seconds(120),
+                              block_validated_ahead_channel* validated = nullptr) {
 
     auto& chain = fixture.chain();
     auto const end_height = start_height + uint32_t(blocks.size()) - 1;
@@ -171,7 +175,7 @@ inline bool run_connect_tasks(test::chain_fixture& fixture,
                     if (storage_failed) return true;
                     auto const built = chain.get_utxo_built_height();
                     return built && *built >= end_height;
-                }, std::move(on_fatal), &progress);
+                }, std::move(on_fatal), &progress, nullptr, nullptr, nullptr, validated);
         } catch (...) {
             watchdog.cancel();
             input.cancel();

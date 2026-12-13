@@ -30,6 +30,13 @@ namespace kth::node::sync {
 // (BIP130 sendheaders), and with an inv of the tip otherwise. A peer that
 // asked for high-bandwidth compact blocks (BIP152 sendcmpct(1, 1)) gets the
 // one new block as a cmpctblock instead.
+//
+// That peer gets it sooner: once the block on the connected tip has passed
+// full validation, before it is written and connected, which is most of the
+// time from its arrival to its connect (#1179). Only the cmpctblock goes out
+// then, and only to such a peer; the headers and inv announcements wait for
+// the connect, as BCHN's do. No invalid block is relayed this way, since the
+// validation it waited for is the one that would refuse it.
 
 /// BCHN's limit: past this many new blocks, or after a reorganization, the
 /// headers would not connect for the peer, so the tip goes out as an inv.
@@ -65,10 +72,43 @@ using compact_block_source = std::function<
 /// peer that prefers compact blocks and is owed only the block after the last
 /// announcement gets that block's cmpctblock from `compact`, when it gives
 /// one. Updates `last_announced` when the tip moved forward.
+///
+/// `compact_only`: `tip` is not connected yet, only validated in full
+/// (builds_on_tip). It goes out as that cmpctblock or not at all: to any other
+/// peer, or when there is no cmpctblock, nothing is sent and `last_announced`
+/// is left as it was, so the announcement after the connect reaches the peer
+/// as it would have without this one.
 [[nodiscard]] KN_API
 ::asio::awaitable<void> announce_tip(blockchain::header_index const& index,
     network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced,
+    compact_block_source compact = {}, bool compact_only = false);
+
+/// announce_tip as full_node installs it, for each tip the coordinator owes a
+/// peer: `compact_only` when `tip` is the block on `chain`'s published tip,
+/// owed before its connect. Decided when the peer's service takes the tip, so
+/// a block that connected meanwhile is announced as any connected tip.
+[[nodiscard]] KN_API
+::asio::awaitable<void> announce_tip(blockchain::block_chain const& chain,
+    network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced,
     compact_block_source compact = {});
+
+/// Whether `hash` is a block whose parent is `connected_tip`, the connected
+/// chain's tip. The one block above the connected chain the node announces and
+/// serves, once it has passed full validation and while it is being connected
+/// (block_chain::validated_ahead()): a block further up has not been validated
+/// in full, and one beside it is on another branch.
+[[nodiscard]] KN_API
+bool builds_on_tip(blockchain::header_index const& index, hash_digest const& connected_tip,
+    hash_digest const& hash);
+
+/// Whether the coordinator owes the peers `hash`, a block that passed full
+/// validation and is being connected, before its connect: it builds on
+/// `connected_tip`, it is as recent as a connected tip must be to be announced,
+/// and it is not `last_announced`, the tip the peers were last owed. Each
+/// peer's service then sends it with `compact_only`.
+[[nodiscard]] KN_API
+bool relay_before_connect(blockchain::header_index const& index, hash_digest const& connected_tip,
+    std::optional<hash_digest> const& last_announced, hash_digest const& hash);
 
 /// The cmpctblock of the latest tip announced with one, built once from the
 /// stored block and handed to every peer's service that asks for it, as BCHN

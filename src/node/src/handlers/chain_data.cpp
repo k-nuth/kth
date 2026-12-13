@@ -17,6 +17,7 @@
 #include <kth/node/detail/bloom_filters.hpp>
 #endif
 #include <kth/node/p2p_node.hpp>
+#include <kth/node/sync/tip_announcement.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -104,6 +105,19 @@ bool block_request_allowed(blockchain::header_index const& index, hash_digest co
     return chain.contains(idx) && index.has_block_data(idx);
 }
 
+bool block_request_allowed(blockchain::header_index const& index, hash_digest const& tip,
+    hash_digest const& hash, std::optional<hash_digest> const& validated_ahead) {
+
+    if (block_request_allowed(index, tip, hash)) {
+        return true;
+    }
+    // The marker outlives the connect, and the chain may have moved since it
+    // was noted: it names a block that may be served only while that block is
+    // still the next one on the tip.
+    return hash == validated_ahead && sync::builds_on_tip(index, tip, hash) &&
+        index.has_block_data(index.find(hash));
+}
+
 std::optional<domain::message::block_transactions> block_transactions_for(
     domain::message::block const& block, domain::message::get_block_transactions const& request) {
 
@@ -181,7 +195,8 @@ std::optional<domain::message::block_transactions> block_transactions_for(
             // filter are in the block, then those transactions. A peer that
             // loaded no filter has the one that holds everything, and gets
             // every transaction of the block (BCHN).
-            if (view && block_request_allowed(chain.headers(), view->tip_hash, item.hash())) {
+            if (view && block_request_allowed(chain.headers(), view->tip_hash, item.hash(),
+                    chain.validated_ahead())) {
                 auto const block = co_await chain.fetch_block(item.hash());
                 if (block) {
                     // The filter as it is now: the peer may have replaced it
@@ -208,11 +223,13 @@ std::optional<domain::message::block_transactions> block_transactions_for(
         if (item.type() != type_id::block && item.type() != type_id::compact_block) {
             continue;
         }
-        if (view && block_request_allowed(chain.headers(), view->tip_hash, item.hash())) {
+        if (view && block_request_allowed(chain.headers(), view->tip_hash, item.hash(),
+                chain.validated_ahead())) {
             auto const block = co_await chain.fetch_block(item.hash());
             if (block) {
                 auto const& served = *block->first;
-                // On the connected chain, so at or below the view's tip.
+                // On the connected chain, so at or below the view's tip, or
+                // the block after it.
                 bool const compact = item.type() == type_id::compact_block &&
                     ! served.transactions().empty() &&
                     block->second + max_compact_block_depth >= view->connected_tip_height;
@@ -251,8 +268,10 @@ std::optional<domain::message::block_transactions> block_transactions_for(
         co_return message_result::disconnect;
     }
     auto const view = chain.chain_view();
-    if ( ! view || ! block_request_allowed(chain.headers(), view->tip_hash, request.block_hash())) {
-        spdlog::debug("[chain_data] getblocktxn for block {} from [{}], not on the connected chain",
+    if ( ! view || ! block_request_allowed(chain.headers(), view->tip_hash, request.block_hash(),
+            chain.validated_ahead())) {
+        spdlog::debug("[chain_data] getblocktxn for block {} from [{}], neither on the connected chain "
+            "nor validated ahead of it",
             encode_hash(request.block_hash()), peer.authority());
         co_return message_result::handled;
     }

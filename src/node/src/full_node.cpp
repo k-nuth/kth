@@ -212,10 +212,12 @@ full_node::~full_node() {
 #endif
     // Each newly connected tip, owed to every peer by the sync coordinator, is
     // announced by the peer's own service; to a high-bandwidth compact block
-    // peer with the cmpctblock all of them share.
+    // peer with the cmpctblock all of them share. So is a block on the
+    // connected tip validated in full, before its connect, and to that peer
+    // alone.
     network_.set_tip_announcement_handler(
         [this](peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced) {
-            return sync::announce_tip(chain_.headers(), peer, tip, last_announced,
+            return sync::announce_tip(chain_, peer, tip, last_announced,
                 [this](hash_digest const& hash) { return compact_tips_.get(hash); });
         });
     // The fee filter (BIP133) each peer's service sends on its schedule: the

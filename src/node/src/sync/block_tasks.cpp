@@ -2272,7 +2272,8 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
     utxo_build_progress_channel* progress,
     block_rejection_channel* rejections,
     block_rejection_ack_channel* rejection_ack,
-    utxo_build_remainder_channel* remainder
+    utxo_build_remainder_channel* remainder,
+    block_validated_ahead_channel* validated
 ) {
     spdlog::debug("[utxo_build] Task started at height {}", start_height);
 
@@ -2795,6 +2796,21 @@ uint32_t utxo_fast_batch_reach(uint32_t batch_start, uint32_t batch_end, uint32_
                 co_return;
             }
             spdlog::debug("[utxo_build] Full validation OK for {}-{}", batch_start, batch_end);
+
+            // A batch of one block is a new block at the tip, and nothing below
+            // judges it again: a failure from here on is the node's own, and
+            // fatal. It is relayed to the high-bandwidth peers now, and served
+            // to them, instead of after the writes below, which take most of
+            // the time from its arrival to its connect (#1179). A longer batch
+            // is a node catching up, which announces nothing block by block.
+            if (batch_start == batch_end && ! validated_blocks.empty()) {
+                auto const hash = validated_blocks.front()->hash();
+                chain.note_validated_ahead(hash);
+                if (validated != nullptr) {
+                    (void)validated->try_send(std::error_code{},
+                        block_validated_ahead{batch_start, hash});
+                }
+            }
         }
 
         // Step 1a. The headers this batch will need, made durable BEFORE anything

@@ -679,6 +679,10 @@ static
     // Sync coordinator unified event channel (created here so peer_provider can close it during shutdown)
     sync_coordinator_event_channel coordinator_events(executor, 100);
     utxo_build_progress_channel utxo_progress(executor, 1);
+    // A block the builder validated in full and is connecting, for the
+    // coordinator to relay before the connect (messages.hpp). Capacity one,
+    // never waited on by the builder.
+    block_validated_ahead_channel utxo_validated(executor, 1);
 
     // The builder's contextual refusal and the coordinator's answer to it.
     // Capacity one each: one refusal is outstanding at most (messages.hpp).
@@ -1015,6 +1019,8 @@ static
         stored_chunks.close();
         utxo_progress.cancel();
         utxo_progress.close();
+        utxo_validated.cancel();
+        utxo_validated.close();
         // The builder may be parked waiting for an answer to a refusal; a
         // closed ack is the answer that ends it.
         utxo_rejections.cancel();
@@ -1251,6 +1257,11 @@ static
         }
     });
 
+    // A block validated ahead of its connect, the same way. Late is harmless:
+    // the coordinator relays it only while its parent is the connected tip.
+    all_tasks.spawn("coordinator_validated_bridge", detail::result_bridge(
+        utxo_validated, coordinator_events, "coordinator:validated_bridge"));
+
     // 7d. Incremental UTXO build task (reads from disk as contiguous blocks become available)
     //
     // On a thread of its own, not on this group's executor. Applying a batch is
@@ -1279,7 +1290,8 @@ static
         &utxo_progress,
         &utxo_rejections,
         &rejection_ack,
-        &utxo_remainder
+        &utxo_remainder,
+        &utxo_validated
     ));
 
     // Bridge: utxo_rejections -> coordinator_events. Awaited: a refusal
@@ -2567,6 +2579,26 @@ static
                 continue;
             }
 
+            if (auto const* ahead = std::get_if<block_validated_ahead>(&event)) {
+                // Owed to every peer as a tip is, and sent by each peer's
+                // service only to a high-bandwidth compact block peer (the
+                // announce_tip full_node installs). Only while the block is
+                // the next one on the published tip: once it connects, or the
+                // chain moves, the announcement after the connect is the one
+                // that counts. That one, the new tip's log and last_announced
+                // stay there.
+                auto const view = chain.chain_view();
+                if (view && relay_before_connect(organizer.index(), view->tip_hash, last_announced,
+                        ahead->hash)) {
+                    spdlog::debug("[sync_coordinator] Relaying validated block {} to high-bandwidth peers "
+                        "before its connect", encode_hash(ahead->hash));
+                    for (auto const& peer : header_peers) {
+                        peer->announce_tip(ahead->hash);
+                    }
+                }
+                continue;
+            }
+
             if (auto* submitted = std::get_if<local_block_submitted>(&event)) {
                 admit_local(std::move(submitted->submission));
                 continue;
@@ -2776,6 +2808,8 @@ static
         body_retry.cancel();
         utxo_progress.cancel();
         utxo_progress.close();
+        utxo_validated.cancel();
+        utxo_validated.close();
         // A builder parked on a refusal is woken by the closed ack.
         utxo_rejections.cancel();
         utxo_rejections.close();

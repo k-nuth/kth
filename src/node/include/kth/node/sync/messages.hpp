@@ -371,6 +371,28 @@ struct utxo_build_advanced {
 // for all publications, irrespective of the diagnostic height it carries.
 using utxo_build_progress_channel = concurrent_channel<utxo_build_advanced>;
 
+/// The UTXO builder judged the block at `height`, `hash`, the one block of its
+/// batch, and found it valid in full: UTXO, scripts and all. It is about to be
+/// written and connected, which takes longer than the validation did (#1179),
+/// so the coordinator owes it to the high-bandwidth compact block peers now.
+/// BCHN sends it earlier still, once the block's proof of work and structure
+/// check out; here it waits for the full validation, so no invalid block is
+/// relayed. Everything else about the block is announced after the connect,
+/// as before.
+///
+/// Its own channel, not utxo_build_progress_channel: a value there means
+/// "re-read the view", and this one names a block the view does not hold yet.
+struct block_validated_ahead {
+    uint32_t height{0};
+    hash_digest hash{};
+};
+
+// Capacity one in the orchestrator, sent with try_send by the builder, which
+// never waits on it. A value dropped for a full channel loses only the early
+// send of that block: the announcement after its connect still reaches every
+// peer.
+using block_validated_ahead_channel = concurrent_channel<block_validated_ahead>;
+
 // Retry one failed admission read. The coordinator owns the generation and
 // ignores a deadline that was replaced or cancelled before it was delivered.
 struct body_range_retry {
@@ -423,6 +445,7 @@ using sync_coordinator_event = std::variant<
     block_validated,
     chunk_validated,
     utxo_build_advanced,
+    block_validated_ahead,
     body_range_retry,
     block_rejected,
     local_block_submitted

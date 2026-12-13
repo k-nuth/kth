@@ -56,6 +56,7 @@
 #include <kth/network/protocols_coro.hpp>
 #include <kth/node/detail/header_ingest.hpp>
 #include <kth/node/detail/p2p_node_test_seam.hpp>
+#include <kth/node/handlers/chain_data.hpp>
 #include <kth/node/sync/compact_blocks.hpp>
 #include <kth/node/sync/tip_announcement.hpp>
 #include <kth/node/p2p_node.hpp>
@@ -409,15 +410,17 @@ struct wire_peer {
 };
 
 // A chain whose headers run to `headers_to` and whose bodies are connected up
-// to `bodies_to`, plus the block that comes next and is not in it.
+// to `bodies_to`, plus the block that comes next and is not in it. The next
+// block is about `age_seconds` old.
 struct staged_chain {
     std::vector<domain::chain::block> trunk;
     domain::chain::block next;
 };
 
-staged_chain stage(chain_fixture& fixture, uint32_t headers_to, uint32_t bodies_to) {
+staged_chain stage(chain_fixture& fixture, uint32_t headers_to, uint32_t bodies_to,
+    uint32_t age_seconds = 0) {
     auto const genesis = domain::chain::block::genesis_regtest();
-    auto const base_time = uint32_t(zulu_time()) - (headers_to + 30) * block_spacing;
+    auto const base_time = uint32_t(zulu_time()) - age_seconds - (headers_to + 30) * block_spacing;
 
     std::vector<domain::chain::block> trunk;
     auto prev = genesis.hash();
@@ -2045,7 +2048,7 @@ TEST_CASE("integrated: a newly connected block is announced to every peer",
         // it for its own sessions; these are the test's.
         run.network.set_tip_announcement_handler(
             [&fixture](network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last) {
-                return node::sync::announce_tip(fixture.chain().headers(), peer, tip, last);
+                return node::sync::announce_tip(fixture.chain(), peer, tip, last);
             });
         for (auto* peer : {&source, &by_headers, &by_inventory}) {
             services.push_back(::asio::co_spawn(peer->ioc,
@@ -2111,6 +2114,219 @@ TEST_CASE("integrated: a newly connected block is announced to every peer",
         ++inventories_seen;
     }
     CHECK(inventories_seen == 1);
+}
+
+// A block at the tip goes to a high-bandwidth compact block peer once it has
+// passed full validation, before the node writes and connects it (#1179).
+// When the early send reaches the peer depends on how the writes race the
+// peer's service, so this holds what does not: the peer is sent the block
+// once, as a cmpctblock, whichever path sent it, is served what it misses,
+// and every other announcement waits for the connect.
+TEST_CASE("integrated: a high-bandwidth peer is sent a new block once, as a cmpctblock, and served what it misses",
+          "[header_tip][integration][tip_announcement][compact_blocks]") {
+    captured_log log;
+    chain_fixture fixture{"announce_ahead"};
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    auto const staged = stage(fixture, 3, 3);
+    auto const& next = staged.next;
+
+    wire_peer source(node_settings("announce_ahead_source"), 9111, 3);
+    wire_peer high(node_settings("announce_ahead_high"), 9112, 3);
+    wire_peer by_headers(node_settings("announce_ahead_headers"), 9113, 3);
+    high.session->set_prefers_headers(true);
+    high.session->set_prefers_compact_blocks(true);
+    by_headers.session->set_prefers_headers(true);
+
+    bool connected = false;
+    bool stopped_cleanly = false;
+    std::optional<message_result> answered;
+    std::vector<wire_peer::sent_message> to_high;
+    std::vector<wire_peer::sent_message> to_headers;
+    std::vector<wire_peer::sent_message> served;
+    std::vector<std::future<void>> services;
+    {
+        node_run run(fixture, "announce_ahead");
+        // What full_node registers, with each cmpctblock built from the
+        // stored block, which is what its shared source does once.
+        run.network.set_tip_announcement_handler(
+            [&fixture](network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last) {
+                return node::sync::announce_tip(fixture.chain(), peer, tip, last,
+                    [&fixture](hash_digest const& hash)
+                            -> ::asio::awaitable<domain::message::compact_block::const_ptr> {
+                        auto const block = co_await fixture.chain().fetch_block(hash);
+                        if ( ! block) {
+                            co_return nullptr;
+                        }
+                        co_return std::make_shared<domain::message::compact_block const>(
+                            domain::message::compact_block::factory_from_block(*block->first));
+                    });
+            });
+        for (auto* peer : {&source, &high, &by_headers}) {
+            services.push_back(::asio::co_spawn(peer->ioc,
+                run.network.dispatcher().serve(*peer->session), ::asio::use_future));
+        }
+        run.connect(source.session);
+        run.connect(high.session);
+        run.connect(by_headers.session);
+        // Whatever the start sends, so what follows is the announcement.
+        (void)high.sent_until_quiet(quiet);
+        (void)by_headers.sent_until_quiet(quiet);
+
+        run.deliver(source.session, source.headers({next}));
+        data_chunk bytes(next.serialized_size());
+        byte_writer writer(bytes);
+        REQUIRE(next.to_data(writer));
+        REQUIRE(source.session->block_responses().try_send(
+            source.message(domain::message::block::command, std::move(bytes))));
+        connected = wait_until([&] {
+            auto const view = fixture.chain().chain_view();
+            return view && view->tip_hash == next.hash();
+        }, quick);
+        to_high = high.sent_until_quiet(quiet);
+        to_headers = by_headers.sent_until_quiet(quiet);
+
+        // The peer asks for what its mempool does not hold: the coinbase.
+        auto const request = domain::message::get_block_transactions::create(next.hash(), {0});
+        REQUIRE(request);
+        auto asked = ::asio::co_spawn(high.ioc, handlers::chain_data::handle_get_block_transactions(
+            fixture.chain(), *high.session, *request), ::asio::use_future);
+        REQUIRE(asked.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        answered = asked.get();
+        served = high.sent_until_quiet(quiet);
+        stopped_cleanly = run.stop_with({source.session, high.session, by_headers.session},
+            std::chrono::seconds(120));
+    }
+    log.dump("announce_ahead");
+    REQUIRE(connected);
+    CHECK(stopped_cleanly);
+    for (auto& service : services) {
+        REQUIRE(service.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        service.get();
+    }
+    // Relayed ahead once at most: when the connect is published first, the
+    // announcement after it is the only one.
+    CHECK(log.count("before its connect") <= 1u);
+
+    auto const version = high.session->negotiated_version();
+    size_t compacts_seen = 0;
+    for (auto const& sent : to_high) {
+        CHECK(sent.command != domain::message::headers::command);
+        CHECK(sent.command != domain::message::inventory::command);
+        if (sent.command != domain::message::compact_block::command) continue;
+        byte_reader reader(sent.payload);
+        auto const compact = domain::message::compact_block::from_data(reader, version);
+        REQUIRE(compact);
+        CHECK(domain::chain::hash(compact->header()) == next.hash());
+        REQUIRE(compact->transactions().size() == 1u);
+        CHECK(compact->transactions().front().transaction() == next.transactions().front());
+        ++compacts_seen;
+    }
+    CHECK(compacts_seen == 1u);
+
+    size_t headers_seen = 0;
+    for (auto const& sent : to_headers) {
+        CHECK(sent.command != domain::message::compact_block::command);
+        CHECK(sent.command != domain::message::inventory::command);
+        if (sent.command != domain::message::headers::command) continue;
+        byte_reader reader(sent.payload);
+        auto const headers = domain::message::headers::from_data(reader, version);
+        REQUIRE(headers);
+        REQUIRE(headers->elements().size() == 1u);
+        CHECK(domain::chain::hash(headers->elements().front()) == next.hash());
+        ++headers_seen;
+    }
+    CHECK(headers_seen == 1u);
+
+    REQUIRE(answered.has_value());
+    CHECK(*answered == message_result::handled);
+    size_t blocktxn_seen = 0;
+    for (auto const& sent : served) {
+        if (sent.command != domain::message::block_transactions::command) continue;
+        byte_reader reader(sent.payload);
+        auto const reply = domain::message::block_transactions::from_data(reader, version);
+        REQUIRE(reply);
+        CHECK(reply->block_hash() == next.hash());
+        CHECK(reply->transactions() == domain::chain::transaction::list{next.transactions().front()});
+        ++blocktxn_seen;
+    }
+    CHECK(blocktxn_seen == 1u);
+}
+
+// A block as old as initial block download is not announced once connected,
+// and is not relayed before either: the coordinator owes it to nobody.
+TEST_CASE("integrated: a block too old to announce is not relayed ahead of its connect",
+          "[header_tip][integration][tip_announcement][compact_blocks]") {
+    captured_log log;
+    // Fresh enough for the node to build one block at a time, and three days
+    // past what an announcement allows.
+    chain_fixture fixture{"announce_ahead_old", 24u * 30u};
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    auto const staged = stage(fixture, 3, 3, 3u * 24u * 60u * 60u);
+    auto const& next = staged.next;
+    REQUIRE(blockchain::recency_is_stale(next.header().timestamp(), announcement_max_tip_age_seconds));
+
+    wire_peer source(node_settings("announce_ahead_old_source"), 9121, 3);
+    wire_peer high(node_settings("announce_ahead_old_high"), 9122, 3);
+    high.session->set_prefers_headers(true);
+    high.session->set_prefers_compact_blocks(true);
+
+    bool connected = false;
+    bool stopped_cleanly = false;
+    std::vector<wire_peer::sent_message> to_high;
+    std::vector<std::future<void>> services;
+    {
+        node_run run(fixture, "announce_ahead_old");
+        run.network.set_tip_announcement_handler(
+            [&fixture](network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last) {
+                return node::sync::announce_tip(fixture.chain(), peer, tip, last,
+                    [&fixture](hash_digest const& hash)
+                            -> ::asio::awaitable<domain::message::compact_block::const_ptr> {
+                        auto const block = co_await fixture.chain().fetch_block(hash);
+                        if ( ! block) {
+                            co_return nullptr;
+                        }
+                        co_return std::make_shared<domain::message::compact_block const>(
+                            domain::message::compact_block::factory_from_block(*block->first));
+                    });
+            });
+        for (auto* peer : {&source, &high}) {
+            services.push_back(::asio::co_spawn(peer->ioc,
+                run.network.dispatcher().serve(*peer->session), ::asio::use_future));
+        }
+        run.connect(source.session);
+        run.connect(high.session);
+        (void)high.sent_until_quiet(quiet);
+
+        run.deliver(source.session, source.headers({next}));
+        data_chunk bytes(next.serialized_size());
+        byte_writer writer(bytes);
+        REQUIRE(next.to_data(writer));
+        REQUIRE(source.session->block_responses().try_send(
+            source.message(domain::message::block::command, std::move(bytes))));
+        connected = wait_until([&] {
+            auto const view = fixture.chain().chain_view();
+            return view && view->tip_hash == next.hash();
+        }, quick);
+        to_high = high.sent_until_quiet(quiet);
+        stopped_cleanly = run.stop_with({source.session, high.session}, std::chrono::seconds(120));
+    }
+    log.dump("announce_ahead_old");
+    REQUIRE(connected);
+    CHECK(stopped_cleanly);
+    for (auto& service : services) {
+        REQUIRE(service.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        service.get();
+    }
+    // Validated as one block, so the builder did report it.
+    CHECK(log.count("Full validation OK for 4-4") == 1u);
+    CHECK(log.count("before its connect") == 0u);
+    for (auto const& sent : to_high) {
+        CHECK(sent.command != domain::message::compact_block::command);
+        CHECK(sent.command != domain::message::headers::command);
+        CHECK(sent.command != domain::message::inventory::command);
+    }
 }
 
 // =============================================================================

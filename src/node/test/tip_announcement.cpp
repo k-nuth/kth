@@ -23,6 +23,7 @@
 #include <kth/domain/message/headers.hpp>
 #include <kth/domain/message/inventory.hpp>
 #include <kth/domain/message/send_compact.hpp>
+#include <kth/infrastructure/utility/timer.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sync/tip_announcement.hpp>
 
@@ -331,4 +332,148 @@ TEST_CASE("a peer that prefers compact blocks is announced the one new block as 
     CHECK(announce(c.trunk[16], compact) == domain::message::headers::command);
     CHECK(built == 1);
     peer.session->stop();
+}
+
+// -----------------------------------------------------------------------------
+// Before the connect (#1179)
+// -----------------------------------------------------------------------------
+
+TEST_CASE("only a block whose parent is the connected tip builds on it", "[tip_announcement]") {
+    indexed_chain c;
+    using node::sync::builds_on_tip;
+    // Either child of the tip at height ten.
+    CHECK(builds_on_tip(c.index, c.trunk[10], c.trunk[11]));
+    CHECK(builds_on_tip(c.index, c.trunk[10], c.branch[0]));
+    // The tip itself, one block further up, and the tip's parent.
+    CHECK_FALSE(builds_on_tip(c.index, c.trunk[10], c.trunk[10]));
+    CHECK_FALSE(builds_on_tip(c.index, c.trunk[10], c.trunk[12]));
+    CHECK_FALSE(builds_on_tip(c.index, c.trunk[10], c.trunk[9]));
+    // Beside the tip, on the other branch.
+    CHECK_FALSE(builds_on_tip(c.index, c.trunk[11], c.branch[0]));
+    CHECK_FALSE(builds_on_tip(c.index, c.trunk[11], c.branch[1]));
+    // A block the index does not hold, and genesis, which has no parent.
+    hash_digest unknown{};
+    unknown[0] = 0x42;
+    CHECK_FALSE(builds_on_tip(c.index, c.trunk[10], unknown));
+    CHECK_FALSE(builds_on_tip(c.index, null_hash, c.trunk[0]));
+}
+
+TEST_CASE("a recent block on the tip, not announced yet, is relayed before its connect", "[tip_announcement]") {
+    using node::sync::relay_before_connect;
+    // Three blocks ending now.
+    blockchain::header_index index{16};
+    hash_list recent;
+    auto const now = uint32_t(zulu_time());
+    auto prev = null_hash;
+    for (uint32_t h = 0; h <= 3; ++h) {
+        domain::chain::header const header{1, prev, null_hash, now - (3 - h) * 600, 0x207fffff, h};
+        recent.push_back(domain::chain::hash(header));
+        REQUIRE(index.add(recent.back(), header).inserted);
+        prev = recent.back();
+    }
+
+    CHECK(relay_before_connect(index, recent[2], std::nullopt, recent[3]));
+    CHECK(relay_before_connect(index, recent[2], recent[2], recent[3]));
+    // Already owed to the peers.
+    CHECK_FALSE(relay_before_connect(index, recent[2], recent[3], recent[3]));
+    // Not on the tip: one block further up.
+    CHECK_FALSE(relay_before_connect(index, recent[1], std::nullopt, recent[3]));
+    // On the tip, but as old as initial block download.
+    indexed_chain old;
+    REQUIRE(node::sync::builds_on_tip(old.index, old.trunk[10], old.trunk[11]));
+    CHECK_FALSE(relay_before_connect(old.index, old.trunk[10], std::nullopt, old.trunk[11]));
+}
+
+TEST_CASE("before its connect a block goes to a high-bandwidth peer owed only it, as its cmpctblock, or to nobody",
+          "[tip_announcement][compact_blocks]") {
+    indexed_chain c;
+    // The three kinds of peer, each its own session.
+    idle_session high;
+    idle_session by_headers;
+    idle_session by_inventory;
+    high.session->set_prefers_headers(true);
+    high.session->set_prefers_compact_blocks(true);
+    by_headers.session->set_prefers_headers(true);
+
+    size_t built = 0;
+    node::sync::compact_block_source const compact =
+        [&](hash_digest const& hash) -> ::asio::awaitable<domain::message::compact_block::const_ptr> {
+            ++built;
+            co_return std::make_shared<domain::message::compact_block const>(
+                c.index.get_header(c.index.find(hash)), 7u,
+                domain::message::compact_block::short_id_list{},
+                domain::message::prefilled_transaction::list{});
+        };
+    node::sync::compact_block_source const none =
+        [](hash_digest const&) -> ::asio::awaitable<domain::message::compact_block::const_ptr> {
+            co_return nullptr;
+        };
+
+    // Announce `tip` to `peer` after `last`: the command that went out, if any.
+    auto const announce = [&](idle_session& peer, hash_digest const& tip, std::optional<hash_digest>& last,
+            node::sync::compact_block_source source, bool compact_only) -> std::optional<std::string> {
+        auto done = ::asio::co_spawn(peer.io,
+            node::sync::announce_tip(c.index, *peer.session, tip, last, std::move(source), compact_only),
+            ::asio::use_future);
+        peer.io.restart();
+        peer.io.run();
+        done.get();
+        std::error_code ec;
+        auto const sent = peer.session->data_outbound().try_receive(ec);
+        CHECK_FALSE(peer.session->data_outbound().try_receive(ec));
+        if ( ! sent) {
+            return std::nullopt;
+        }
+        return command_of(*sent);
+    };
+
+    // The connected tip is at height ten; the block at eleven passed full
+    // validation and is being connected.
+    auto const tip = c.trunk[10];
+    auto const ahead = c.trunk[11];
+    std::optional<hash_digest> high_last = tip;
+    std::optional<hash_digest> headers_last = tip;
+    std::optional<hash_digest> inventory_last = tip;
+
+    // Not high bandwidth: nothing, and still owed it.
+    CHECK_FALSE(announce(by_headers, ahead, headers_last, compact, true));
+    CHECK(headers_last == tip);
+    CHECK_FALSE(announce(by_inventory, ahead, inventory_last, compact, true));
+    CHECK(inventory_last == tip);
+    CHECK(built == 0u);
+    // No cmpctblock to give, or nothing to give one: nothing, and still owed it.
+    CHECK_FALSE(announce(high, ahead, high_last, none, true));
+    CHECK(high_last == tip);
+    CHECK_FALSE(announce(high, ahead, high_last, {}, true));
+    CHECK(high_last == tip);
+    // Owed two blocks: it could not connect a cmpctblock, and none is built.
+    std::optional<hash_digest> two_behind = c.trunk[9];
+    CHECK_FALSE(announce(high, ahead, two_behind, compact, true));
+    CHECK(two_behind == c.trunk[9]);
+    CHECK(built == 0u);
+    // Owed only that block: its cmpctblock.
+    CHECK(announce(high, ahead, high_last, compact, true) == domain::message::compact_block::command);
+    CHECK(high_last == ahead);
+    CHECK(built == 1u);
+    // Nothing announced to it before: taken to hold the tip, so owed one.
+    std::optional<hash_digest> fresh;
+    CHECK(announce(high, ahead, fresh, compact, true) == domain::message::compact_block::command);
+    CHECK(fresh == ahead);
+    CHECK(built == 2u);
+
+    // After the connect, the same block as any connected tip: nothing more
+    // for the peers that have it, and what each of the others is owed.
+    CHECK_FALSE(announce(high, ahead, high_last, compact, false));
+    CHECK(built == 2u);
+    CHECK(announce(by_headers, ahead, headers_last, compact, false) == domain::message::headers::command);
+    CHECK(headers_last == ahead);
+    CHECK(announce(by_inventory, ahead, inventory_last, compact, false) == domain::message::inventory::command);
+    CHECK(inventory_last == ahead);
+    CHECK(announce(high, ahead, two_behind, compact, false) == domain::message::headers::command);
+    CHECK(two_behind == ahead);
+    CHECK(built == 2u);
+
+    high.session->stop();
+    by_headers.session->stop();
+    by_inventory.session->stop();
 }

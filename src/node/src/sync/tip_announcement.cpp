@@ -59,7 +59,7 @@ std::optional<tip_announcement> next_tip_announcement(blockchain::header_index c
 
 ::asio::awaitable<void> announce_tip(blockchain::header_index const& index,
     network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced,
-    compact_block_source compact) {
+    compact_block_source compact, bool compact_only) {
 
     // Nothing announced to this peer yet: it is taken to hold the tip's
     // parent, what the node connected before. If it does not, the headers do
@@ -77,7 +77,6 @@ std::optional<tip_announcement> next_tip_announcement(blockchain::header_index c
     if ( ! announcement) {
         co_return;
     }
-    last_announced = tip;
     // BIP152 high bandwidth: one new block on what the peer was last told
     // about goes out whole but for the transactions its mempool should hold.
     // Further than that the peer could not connect it, as with headers.
@@ -85,6 +84,14 @@ std::optional<tip_announcement> next_tip_announcement(blockchain::header_index c
     if (announcement->headers.size() == 1 && peer.prefers_compact_blocks() && compact) {
         compact_tip = co_await compact(tip);
     }
+    // Before its connect the block goes out as its cmpctblock or not at all,
+    // and then the last announcement stays: the one after the connect starts
+    // from it, so the headers or the inv it sends are what they would have
+    // been without this one.
+    if (compact_only && ! compact_tip) {
+        co_return;
+    }
+    last_announced = tip;
     code ec;
     if (compact_tip) {
         ec = co_await peer.send_data(*compact_tip);
@@ -105,6 +112,37 @@ std::optional<tip_announcement> next_tip_announcement(blockchain::header_index c
     if (ec) {
         spdlog::debug("[tip_announcement] Could not announce to [{}]: {}", peer.authority(), ec.message());
     }
+}
+
+::asio::awaitable<void> announce_tip(blockchain::block_chain const& chain,
+    network::peer_session& peer, hash_digest const& tip, std::optional<hash_digest>& last_announced,
+    compact_block_source compact) {
+
+    auto const view = chain.chain_view();
+    bool const ahead = view && builds_on_tip(chain.headers(), view->tip_hash, tip);
+    co_await announce_tip(chain.headers(), peer, tip, last_announced, std::move(compact), ahead);
+}
+
+bool builds_on_tip(blockchain::header_index const& index, hash_digest const& connected_tip,
+    hash_digest const& hash) {
+
+    auto const idx = index.find(hash);
+    if (idx == blockchain::header_index::null_index) {
+        return false;
+    }
+    auto const parent = index.get_parent_index(idx);
+    return parent != blockchain::header_index::null_index && index.get_hash(parent) == connected_tip;
+}
+
+bool relay_before_connect(blockchain::header_index const& index, hash_digest const& connected_tip,
+    std::optional<hash_digest> const& last_announced, hash_digest const& hash) {
+
+    if (hash == last_announced || ! builds_on_tip(index, connected_tip, hash)) {
+        return false;
+    }
+    // As for a connected tip: not during initial block download.
+    auto const timestamp = index.get_timestamp(index.find(hash));
+    return ! blockchain::recency_is_stale(timestamp, announcement_max_tip_age_seconds);
 }
 
 compact_tip_source::compact_tip_source(blockchain::block_chain const& chain)

@@ -32,7 +32,10 @@ namespace handlers::chain_data {
 // ending at the published tip. Headers the node holds above it, or on another
 // branch, are not offered, as in BCHN. Everything is resolved from the tip's
 // hash through parent links, which never change once an entry is published, so
-// a reorganization in progress cannot mix two branches into one answer.
+// a reorganization in progress cannot mix two branches into one answer. One
+// block more is served, never offered in headers: the one on the tip that
+// passed full validation and is being connected, whose cmpctblock goes to
+// high-bandwidth peers before its connect (sync/tip_announcement.hpp).
 
 /// The headers after the first locator hash on the connected chain ending at
 /// `tip`, up to `stop` (included) and at most `limit` of them. With no locator
@@ -48,6 +51,15 @@ domain::message::header::list headers_after_locator(blockchain::header_index con
 [[nodiscard]] KN_API
 bool block_request_allowed(blockchain::header_index const& index, hash_digest const& tip,
     hash_digest const& hash);
+
+/// The same, and also the block `validated_ahead` names
+/// (block_chain::validated_ahead()) while its parent is `tip` and its body is
+/// stored: it passed full validation and is being connected, and a
+/// high-bandwidth peer may have been sent its cmpctblock already, so the peer
+/// asks for what it misses before the connect publishes it.
+[[nodiscard]] KN_API
+bool block_request_allowed(blockchain::header_index const& index, hash_digest const& tip,
+    hash_digest const& hash, std::optional<hash_digest> const& validated_ahead);
 
 /// A compact block request (BIP152) is answered with a cmpctblock for a block
 /// at most this far below the connected tip, as in BCHN. A peer that asks for
@@ -73,11 +85,12 @@ std::optional<domain::message::block_transactions> block_transactions_for(
     network::peer_session& peer, domain::message::get_headers const& request);
 
 /// getdata -> one block or tx message per requested entry, in request order,
-/// and a notfound for those that cannot be served. A compact block request for
-/// a block near the connected tip is answered with a cmpctblock that prefills
-/// the coinbase, and for an older one with the full block. A transaction is
-/// served while it is pooled and was announced to the peer or listed in its
-/// answer to `mempool`.
+/// and a notfound for those that cannot be served. A block is served when it is
+/// on the connected chain or is the one validated ahead of its connect
+/// (block_request_allowed). A compact block request for a block near the
+/// connected tip is answered with a cmpctblock that prefills the coinbase, and
+/// for an older one with the full block. A transaction is served while it is
+/// pooled and was announced to the peer or listed in its answer to `mempool`.
 /// `filtered_blocks`: the node offers bloom filters (BIP37), so a filtered
 /// block request is answered with a `merkleblock` and what the peer's filter
 /// matched. Otherwise it is ignored, as any other type the node does not serve.
@@ -87,8 +100,10 @@ std::optional<domain::message::block_transactions> block_transactions_for(
     bool filtered_blocks = false);
 
 /// getblocktxn -> blocktxn from the stored block, for a block on the connected
-/// chain. A request for no transaction, or for a position past the block,
-/// disconnects, as in BCHN. A block that cannot be served is not answered.
+/// chain or the one validated ahead of its connect, whose cmpctblock a
+/// high-bandwidth peer may have been sent. A request for no transaction, or for
+/// a position past the block, disconnects, as in BCHN. A block that cannot be
+/// served is not answered.
 [[nodiscard]] KN_API
 ::asio::awaitable<message_result> handle_get_block_transactions(blockchain::block_chain& chain,
     network::peer_session& peer, domain::message::get_block_transactions const& request);

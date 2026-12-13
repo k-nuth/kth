@@ -2403,6 +2403,28 @@ code block_chain::publish_chain_view(size_t connected_tip_height) {
     return error::success;
 }
 
+void block_chain::note_validated_ahead(hash_digest const& hash) {
+    // An allocation that fails clears the marker rather than keeping the one
+    // before: that block is connected by now, and this one only loses being
+    // served before its own connect. The builder that calls this goes on.
+    boost::shared_ptr<hash_digest const> noted;
+    try {
+        noted = boost::make_shared<hash_digest const>(hash);
+    } catch (std::bad_alloc const&) {
+        spdlog::warn("[blockchain] Could not note block {} as validated ahead of its connect",
+            encode_hash(hash));
+    }
+    validated_ahead_.store(std::move(noted));
+}
+
+std::optional<hash_digest> block_chain::validated_ahead() const {
+    auto const noted = validated_ahead_.load();
+    if ( ! noted) {
+        return std::nullopt;
+    }
+    return *noted;
+}
+
 domain::chain::chain_state::ptr block_chain::chain_state() const {
     auto const view = chain_view();
     return view ? view->state : nullptr;

@@ -1140,3 +1140,78 @@ TEST_CASE("a switch that failed on its first disconnect publishes nothing",
     CHECK(after->generation == before->generation);
     CHECK(after->connected_tip_height == before->connected_tip_height);
 }
+
+// =============================================================================
+// The block validated ahead of its connect (#1179)
+// =============================================================================
+//
+// A new block at the tip passes full validation well before it is written and
+// connected. The builder notes it on the chain, for the peers' services to
+// serve, and reports it to the coordinator, which relays it to high-bandwidth
+// compact block peers before the connect. A node catching up connects batches
+// of many blocks, and announces nothing block by block.
+
+TEST_CASE("the block validated ahead is unset until noted, and the latest note is the one read",
+          "[chain_view][validated_ahead]") {
+    built_chain built("view_validated_ahead_marker", 2);
+    auto& chain = built.chain();
+
+    CHECK_FALSE(chain.validated_ahead().has_value());
+    chain.note_validated_ahead(built.trunk[0].hash());
+    CHECK(chain.validated_ahead() == built.trunk[0].hash());
+    chain.note_validated_ahead(built.trunk[1].hash());
+    CHECK(chain.validated_ahead() == built.trunk[1].hash());
+}
+
+TEST_CASE("a batch of one block is noted and reported before its connect, a longer one is not",
+          "[chain_view][validated_ahead]") {
+    built_chain built("view_validated_ahead_batches", 5);
+    built.add_headers(built.trunk, 1);
+    auto& chain = built.chain();
+
+    // Roomier than the coordinator's, so a report that should not be there is
+    // seen rather than refused.
+    ::asio::io_context io;
+    block_validated_ahead_channel validated(io.get_executor(), 8);
+    auto const reported = [&validated] {
+        std::vector<block_validated_ahead> out;
+        while (validated.try_receive([&out](std::error_code ec, block_validated_ahead value) {
+            if ( ! ec) out.push_back(value);
+        })) {}
+        return out;
+    };
+    auto const connect = [&](uint32_t first, uint32_t last) {
+        std::vector<domain::chain::block> const blocks(built.trunk.begin() + (first - 1),
+            built.trunk.begin() + last);
+        REQUIRE(run_connect_tasks(built.fixture, blocks, first,
+            [](std::string const& reason) { FAIL("the UTXO build reported a fatal condition: " << reason); },
+            std::chrono::seconds(120), &validated));
+        REQUIRE(chain.chain_view()->connected_tip_height == last);
+    };
+
+    // Two blocks stored at once are one batch: a node catching up.
+    connect(1, 2);
+    CHECK(reported().empty());
+    CHECK_FALSE(chain.validated_ahead().has_value());
+
+    // One block: its height and hash, and the chain names it.
+    connect(3, 3);
+    auto const one = reported();
+    REQUIRE(one.size() == 1u);
+    CHECK(one.front().height == 3u);
+    CHECK(one.front().hash == built.trunk[2].hash());
+    CHECK(chain.validated_ahead() == built.trunk[2].hash());
+
+    // The next one replaces it.
+    connect(4, 4);
+    auto const next = reported();
+    REQUIRE(next.size() == 1u);
+    CHECK(next.front().height == 4u);
+    CHECK(next.front().hash == built.trunk[3].hash());
+    CHECK(chain.validated_ahead() == built.trunk[3].hash());
+
+    // Without a channel the chain is still told.
+    connect_bodies(built.fixture, {built.trunk[4]}, 5);
+    CHECK(chain.validated_ahead() == built.trunk[4].hash());
+    CHECK(reported().empty());
+}
