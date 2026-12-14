@@ -135,12 +135,17 @@ result end() {
     result r;
     r.total = s.ecdsa.size() + s.schnorr.size() + s.slhdsa.size();
     r.invalid = verify_all(s.ecdsa, false) + verify_all(s.schnorr, true) + verify_all_slhdsa(s.slhdsa, s.slhdsa_verify);
+    cancel();
+    return r;
+}
+
+void cancel() noexcept {
+    state& s = tls();
     s.ecdsa.clear();
     s.schnorr.clear();
     s.slhdsa.clear();
     s.allowed = false;
     s.active = false;
-    return r;
 }
 
 } // namespace secp256k1_turbo::deferred

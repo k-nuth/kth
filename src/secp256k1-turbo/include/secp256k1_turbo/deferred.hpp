@@ -78,6 +78,9 @@ struct result {
 // backend, clears the collection and deactivates.
 result end();
 
+// Discard a collection that could not be completed on this thread.
+void cancel() noexcept;
+
 // Number of checks recorded so far on this thread.
 std::size_t pending();
 

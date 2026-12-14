@@ -32,6 +32,10 @@
 #include <kth/blockchain/populate/populate_base.hpp>
 
 #include <kth/blockchain/pools/mempool.hpp>
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+#include <secp256k1_turbo/batch_verify.hpp>
+#include <secp256k1_turbo/deferred.hpp>
+#endif
 
 #include "sync_harness.hpp"
 #include "child_process_harness.hpp"
@@ -1256,9 +1260,9 @@ namespace {
 // the test runs one handler at a time. The chain's own line runs on the
 // chain's threads, where a test cannot stand between two of its steps; this
 // one advances only when the test says so.
-template <typename Organizer>
+template <typename Organizer, size_t Workers = 2>
 struct stepped_line_of {
-    static constexpr size_t verifiers = 2;
+    static constexpr size_t verifiers = Workers;
 
     ::asio::io_context context;
     prioritized_mutex mutex;
@@ -1743,6 +1747,134 @@ TEST_CASE("admission commits the ready prefix while a later transaction is still
     CHECK(chain.mempool_ref().contains(second->hash()));
     CHECK(line.stop_and_drain());
 }
+
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+namespace {
+
+// The stepped executor runs on this thread. Count signatures recorded by
+// the real interpreter, before verification closes the collection.
+struct observed_organizer : blockchain::transaction_organizer {
+    using blockchain::transaction_organizer::transaction_organizer;
+    mutable size_t largest = 0;
+    mutable std::vector<uint32_t> batched;
+
+    std::expected<size_t, code> run_script_check(blockchain::script_check const& check,
+        domain::script_flags_t flags) const override {
+        auto const before = secp256k1_turbo::deferred::pending();
+        auto result = blockchain::transaction_organizer::run_script_check(check, flags);
+        auto const pending = secp256k1_turbo::deferred::pending();
+        largest = std::max(largest, pending);
+        if (pending > before) {
+            batched.push_back(check.tx->inputs()[check.input].previous_output().index());
+        }
+        return result;
+    }
+};
+
+} // namespace
+
+TEST_CASE("a lone pair of inputs runs inline with bounded host preparation",
+          "[mempool][admission][window][signature_batch][small]") {
+    admission_chain built("line_lone_pair", trunk_len);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const fan = spend_outputs(built.trunk.front().transactions().front(), {0}, 2, 2 * fee, flags, std::nullopt);
+    REQUIRE(run_on_chain(chain, [&] { return chain.submit_transaction(shared(fan)); }) == error::success);
+    auto const spend = shared(spend_outputs(fan, {0, 1}, 1, 2 * fee, flags, std::nullopt));
+    // Simulate admission before any block worker configures the backend.
+    auto const previous = secp256k1_turbo::host_threads();
+    secp256k1_turbo::set_host_threads(0);
+    stepped_line_of<observed_organizer, 1> line(chain);
+    auto const configured = secp256k1_turbo::host_threads();
+    secp256k1_turbo::set_host_threads(previous);
+    auto reply = ::asio::co_spawn(line.context, line.organizer.organize(spend), ::asio::use_future);
+    REQUIRE(line.step_until([&] { return ready(reply); }));
+    CHECK(reply.get() == error::success);
+    CHECK(chain.mempool_ref().contains(spend->hash()));
+    CHECK(line.organizer.batched.empty());
+    CHECK(configured == 1);
+    CHECK(line.stop_and_drain());
+}
+
+TEST_CASE("admission attributes invalid batched signatures to their own transactions",
+          "[mempool][admission][window][signature_batch]") {
+    admission_chain built("line_mixed_signatures", trunk_len, true, 1024);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const fan = spend_outputs(built.trunk.front().transactions().front(), {0}, 16, 16 * fee, flags, std::nullopt);
+    REQUIRE(run_on_chain(chain, [&] { return chain.submit_transaction(shared(fan)); }) == error::success);
+    stepped_line_of<observed_organizer, 8> line(chain);
+    ::asio::io_context caller;
+    std::vector<transaction_const_ptr> txs;
+    std::vector<std::future<code>> replies;
+    std::vector<size_t> answered;
+    for (uint32_t i = 0; i < 16; ++i) {
+        auto const forged = (i == 9 || i == 13) ? std::optional<size_t>{0} : std::nullopt;
+        // One valid signature belongs to a transaction that will fail the
+        // local size policy after verification. Another fails both checks.
+        auto const outputs = (i == 11 || i == 13) ? 40u : 1u;
+        txs.push_back(shared(spend_outputs(fan, {i}, outputs, outputs * fee, flags, forged)));
+        replies.push_back(::asio::co_spawn(caller, organize_noting(line.organizer, txs.back(), answered, i),
+            ::asio::use_future));
+        queue_request(caller);
+    }
+    REQUIRE(step_with_callers(line, caller, [&] { return answered.size() == replies.size(); }));
+    CHECK(line.organizer.largest >= 8);
+    for (auto index : {9u, 11u, 13u}) {
+        CHECK(std::ranges::contains(line.organizer.batched, index));
+    }
+    CHECK_FALSE(secp256k1_turbo::deferred::active());
+    for (size_t i = 0; i < replies.size(); ++i) {
+        CAPTURE(i);
+        CHECK(answered[i] == i);
+        bool const forged = i == 9 || i == 13;
+        auto const expected = forged ? bad_signature
+            : i == 11 ? error::standardness_transaction_size : error::success;
+        CHECK(replies[i].get() == expected);
+        CHECK(chain.mempool_ref().contains(txs[i]->hash()) == (expected == error::success));
+    }
+    CHECK(line.stop_and_drain());
+}
+
+// With all parts queued before the verifiers run, the default CUDA threshold
+// can be reached without ever waiting to fill a batch. CPU-only runs check
+// the same count and admission result.
+TEST_CASE("admission verifies a device-sized batch before reporting the signature count",
+          "[mempool][admission][window][signature_batch]") {
+    admission_chain built("line_device_batch", trunk_len);
+    auto& chain = built.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    constexpr uint32_t coins = 1024;
+    auto const fan = spend_outputs(built.trunk.front().transactions().front(), {0}, coins,
+        coins * fee, flags, std::nullopt);
+    REQUIRE(run_on_chain(chain, [&] { return chain.submit_transaction(shared(fan)); }) == error::success);
+    std::vector<uint32_t> all;
+    for (uint32_t i = 0; i < coins; ++i) {
+        all.push_back(i);
+    }
+    stepped_line_of<observed_organizer, 8> line(chain);
+    auto const bad = shared(spend_outputs(fan, all, 1, coins * fee, flags, 700));
+    auto refused = ::asio::co_spawn(line.context, line.organizer.organize(bad), ::asio::use_future);
+    REQUIRE(line.step_until([&] { return ready(refused); }));
+    CHECK(refused.get() == bad_signature);
+    CHECK_FALSE(chain.mempool_ref().contains(bad->hash()));
+    CHECK(std::ranges::contains(line.organizer.batched, 700u));
+    CHECK_FALSE(secp256k1_turbo::deferred::active());
+
+    line.organizer.largest = 0;
+    auto const tx = shared(spend_outputs(fan, all, 1, coins * fee, flags, std::nullopt));
+    auto reply = ::asio::co_spawn(line.context, line.organizer.organize(tx), ::asio::use_future);
+    REQUIRE(line.step_until([&] { return ready(reply); }));
+    REQUIRE(reply.get() == error::success);
+    auto const minimum = secp256k1_turbo::gpu_min_batch() <= coins ? 512u : 64u;
+    CHECK(line.organizer.largest >= minimum);
+    CHECK_FALSE(secp256k1_turbo::deferred::active());
+    auto const entry = chain.mempool_ref().entry(tx->hash());
+    REQUIRE(entry);
+    CHECK(entry->sigchecks == coins);
+    CHECK(line.stop_and_drain());
+}
+#endif
 
 TEST_CASE("admission holds a duplicate or child while its predecessor is still being verified",
           "[mempool][admission][line][window]") {

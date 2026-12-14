@@ -5,6 +5,7 @@
 #include <kth/blockchain/pools/transaction_organizer.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,11 @@
 #include <asio/co_spawn.hpp>
 #include <asio/deferred.hpp>
 #include <asio/this_coro.hpp>
+
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+#include <secp256k1_turbo/batch_verify.hpp>
+#include <secp256k1_turbo/deferred.hpp>
+#endif
 
 namespace kth::blockchain {
 
@@ -145,6 +151,11 @@ bool transaction_organizer::start() {
     ds_proof_broadcaster_.start();
     validator_.start();
     if ( ! line_started_) {
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+        // Admission can be the first user of the device. Its workers
+        // already run in parallel, just like the block validation workers.
+        secp256k1_turbo::set_host_threads(1);
+#endif
         line_started_ = true;
         // No task of the line is meant to end with an exception. One that
         // does must not go unnoticed: the callers would wait for answers that
@@ -365,6 +376,11 @@ code transaction_organizer::sequence(admission_request const& request,
     std::vector<window_item> stale;
     boost::unordered_flat_set<hash_digest> pending_ids;
     auto const capacity = admission_window_capacity(threads_);
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+    // Keep an entire SIMD vector together when splitting one transaction.
+    // The CPU backend always has at least one lane.
+    auto const lanes = secp256k1_turbo::lanes(secp256k1_turbo::best_backend());
+#endif
 
     while (true) {
         if (waiting.empty()) {
@@ -425,8 +441,14 @@ code transaction_organizer::sequence(admission_request const& request,
             if ( ! active.empty() && active.back().scripts) {
                 auto const& tail = active.back().scripts;
                 auto const count = tail->checks.size();
+                auto width = admission_part_size(count, threads_);
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+                if (count >= lanes) {
+                    width = std::min(admission_part_max_checks, ((width + lanes - 1) / lanes) * lanes);
+                }
+#endif
                 while ( ! going_back && ! tail->failed && tail->sent < count && in_flight < capacity) {
-                    auto const n = std::min(admission_part_size(count, threads_), count - tail->sent);
+                    auto const n = std::min(width, count - tail->sent);
                     auto const range = std::span(tail->checks).subspan(tail->sent, n);
                     if ( ! parts_.try_send(std::error_code{}, script_check_part{tail, range, state->enabled_flags()})) {
                         co_return;
@@ -526,6 +548,13 @@ code transaction_organizer::sequence(admission_request const& request,
                 continue;
             }
 
+            // Even fully populated checks can still be provisional if the
+            // verifier failed while finishing its signature batch.
+            if (item.scripts->failed) {
+                answer(request, std::unexpected(code(error::operation_failed)));
+                continue;
+            }
+
             // Again for a test: the pool may have gained a spender while the
             // scripts ran, from a block taken off the chain.
             if (request.kind == admission_kind::test_accept) {
@@ -615,6 +644,96 @@ code transaction_organizer::sequence(admission_request const& request,
 // The verifiers.
 //-----------------------------------------------------------------------------
 
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+namespace {
+
+// Take only work already available. No timer and no suspension to fill a
+// vector. Eight single-input transactions fill an IFMA vector, while eight
+// full parts can reach the default CUDA threshold of 512 signatures.
+constexpr size_t max_group_parts = 8;
+constexpr size_t vector_checks = 8;
+
+struct script_group {
+    std::array<script_check_part, max_group_parts> parts;
+    std::array<script_part_result, max_group_parts> results;
+    size_t size = 0;
+
+    void append(script_check_part&& part) {
+        parts[size++] = std::move(part);
+    }
+};
+
+// A verifier cannot lend its thread to another coroutine with a collection
+// open. A script failure can be final even before cryptography runs. Keep
+// each part's own verdict and publish nothing until the batch has finished.
+template <typename Run, typename Recheck>
+void verify_group(script_group& group, script_check_part_channel& parts, std::stop_token const& stop,
+                  Run run, Recheck recheck) {
+    namespace deferred = secp256k1_turbo::deferred;
+    try {
+        // Only a definitive failure may be deferred. Let the interpreter
+        // continue optimistically and gather more work while it runs, even
+        // if a later check ends up refusing the transaction.
+        bool const large = group.parts[0].scripts->checks.size() >= secp256k1_turbo::gpu_min_batch();
+        deferred::begin();
+        for (;;) {
+            auto const i = group.size - 1;
+            group.results[i] = run(group.parts[i]);
+            if (group.size == max_group_parts || ( ! large && deferred::pending() >= vector_checks)) {
+                break;
+            }
+            if (stop.stop_requested()) {
+                deferred::cancel();
+                return;
+            }
+            parts.try_receive([&](std::error_code error, script_check_part next) {
+                if ( ! error) {
+                    group.append(std::move(next));
+                }
+            });
+            if (group.size == i + 1) {
+                break;
+            }
+        }
+        auto const signatures = deferred::end();
+        if (signatures.invalid == 0) {
+            return;
+        }
+
+        // A bad signature must not reject its neighbours. The interpreter
+        // now runs inline, so it can attribute the exact failure. Successful
+        // checks are already tallied and must not be counted twice.
+        bool reproduced = false;
+        for (size_t i = 0; i < group.size; ++i) {
+            auto& part = group.parts[i];
+            for (auto& check : part.checks) {
+                if ( ! check.done) {
+                    continue;
+                }
+                auto const exact = recheck(check, part.flags);
+                if ( ! exact) {
+                    record_script_check(check, exact);
+                    reproduced = true;
+                }
+            }
+        }
+        if (reproduced) {
+            return;
+        }
+        spdlog::error("[blockchain] Deferred admission signature failure not reproduced inline");
+    } catch (...) {
+        deferred::cancel();
+        spdlog::error("[blockchain] Admission signature verification could not complete");
+    }
+    // Never admit a provisional success after an inconclusive batch.
+    for (size_t i = 0; i < group.size; ++i) {
+        group.results[i] = std::unexpected(code(error::operation_failed));
+    }
+}
+
+} // namespace
+#endif
+
 // A large transaction can have several parts in verification at once.
 ::asio::awaitable<void> transaction_organizer::script_verifier(std::stop_token stop) {
     while ( ! stop.stop_requested()) {
@@ -623,6 +742,24 @@ code transaction_organizer::sequence(admission_request const& request,
         if (ec || stop.stop_requested()) {
             co_return;
         }
+#if defined(KTH_SIGVERIFY_TURBO_BATCH) && ! defined(__EMSCRIPTEN__)
+        // Do not open a collection for a short isolated part. Input count
+        // only estimates signature work. Never wait for another part.
+        if (part.checks.size() >= vector_checks || parts_.ready()) {
+            script_group group;
+            group.append(std::move(part));
+            verify_group(group, parts_, stop,
+                [this](auto const& p) { return run_script_part(p); },
+                [this](auto const& check, auto flags) { return run_script_check(check, flags); });
+            for (size_t i = 0; i < group.size; ++i) {
+                if (stop.stop_requested() ||
+                    ! parts_done_.try_send(script_completion{std::move(group.parts[i].scripts), group.results[i]})) {
+                    co_return;
+                }
+            }
+            continue;
+        }
+#endif
         auto const result = run_script_part(part);
         if (stop.stop_requested() || ! parts_done_.try_send(script_completion{std::move(part.scripts), result})) {
             co_return;
