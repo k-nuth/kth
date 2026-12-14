@@ -321,6 +321,7 @@ bool server::authorized(std::string_view authorization_header) const {
         // watch: one that waits is woken by its deadline.
         method_context mctx{chain_, jobs_, network_, started_,
             work_changes_ != nullptr ? &work_ : nullptr, &closed};
+        auto call = dispatcher_.prepare(mctx, ctx.body);
         std::string response;
         // Nothing reads the socket while a handler runs, so a client that
         // goes away, or the server closing the socket to stop, would pass
@@ -348,7 +349,7 @@ bool server::authorized(std::string_view authorization_header) const {
                 std::error_code ignored;
                 socket.cancel(ignored);
             }, true);
-            response = co_await dispatcher_.handle(mctx, ctx.body);
+            response = co_await std::move(call.response);
         };
         auto watch = [&]() -> ::asio::awaitable<void> {
             while ( ! handled && pending.size() < buffer.size()) {
@@ -369,7 +370,12 @@ bool server::authorized(std::string_view authorization_header) const {
                 (void)closed.try_send(std::monostate{});
             }
         };
-        co_await (handle() && watch());
+        if (call.watch == disconnect_watch::required) {
+            co_await (handle() && watch());
+        } else {
+            // Leave pipelined bytes for the next iteration. No read to cancel.
+            response = co_await std::move(call.response);
+        }
         co_await write_response(socket, 200, "OK", response, ctx.keep_alive);
         if ( ! ctx.keep_alive) {
             co_return;

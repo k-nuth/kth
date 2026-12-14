@@ -22,6 +22,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <cstdio>
@@ -1287,7 +1288,9 @@ TEST_CASE("sendrawtransaction dispatch tells a broadcaster why a transaction was
     auto request = [&](std::string const& params) {
         auto const body = R"({"method":"sendrawtransaction","params":)" + params + R"(,"id":45})";
         ::asio::io_context io;
-        auto result = ::asio::co_spawn(io, dispatcher.handle(context, body), ::asio::use_future);
+        auto call = dispatcher.prepare(context, body);
+        CHECK(call.watch == node::rpc::disconnect_watch::unnecessary);
+        auto result = ::asio::co_spawn(io, std::move(call.response), ::asio::use_future);
         io.run();
         return result.get();
     };
