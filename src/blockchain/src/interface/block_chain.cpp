@@ -1057,6 +1057,10 @@ static constexpr bool chunk_serial_validation = true;
     co_return result;
 }
 
+awaitable_expected<pending_admission> block_chain::enqueue_transaction(transaction_const_ptr tx) {
+    return transaction_organizer_.enqueue_transaction(std::move(tx));
+}
+
 ::asio::awaitable<code> block_chain::submit_transaction(transaction_const_ptr tx) {
     co_return co_await transaction_organizer_.organize(tx);
 }

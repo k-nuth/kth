@@ -228,12 +228,25 @@ awaitable_expected<size_t> transaction_organizer::test_accept(transaction_const_
     co_return co_await request_admission(std::move(tx), admission_kind::test_accept, std::nullopt);
 }
 
-::asio::awaitable<admission_result> transaction_organizer::request_admission(transaction_const_ptr tx,
-    admission_kind kind, std::optional<uint64_t> first_seen) const {
+awaitable_expected<pending_admission> transaction_organizer::enqueue_transaction(transaction_const_ptr tx) const {
+    // Only the relay pipelines submissions. When there is room it can hand
+    // them to the owner in order without a scheduling hop per transaction.
+    admission_request request{std::move(tx), admission_kind::admit, std::nullopt, std::make_shared<admission_reply>(1)};
+    auto const cancellation = co_await ::asio::this_coro::cancellation_state;
+    if (request.tx && ! stopped() && cancellation.cancelled() == ::asio::cancellation_type::none) {
+        pending_admission pending{request.reply, stop_.get_token()};
+        if (requests_.try_send(std::move(request))) {
+            co_return pending;
+        }
+    }
+    co_return co_await enqueue(std::move(request));
+}
+
+awaitable_expected<pending_admission> transaction_organizer::enqueue(admission_request request) const {
     if (stopped()) {
         co_return std::unexpected(error::service_stopped);
     }
-    if ( ! tx) {
+    if ( ! request.tx) {
         co_return std::unexpected(error::operation_failed);
     }
     // A caller that is already cancelled queues nothing.
@@ -243,15 +256,11 @@ awaitable_expected<size_t> transaction_organizer::test_accept(transaction_const_
     }
     auto const executor = co_await ::asio::this_coro::executor;
     auto const stop = stop_.get_token();
-    // Shared with the request: the owner answers through it, and this caller
-    // closes it when it stops waiting, which a single channel handle moved
-    // into the request could not do.
-    auto const reply = std::make_shared<admission_reply>(1);
-
+    auto const reply = request.reply;
     // Named, then bound by reference: GCC 16 never destroys the object behind
     // a by-value structured binding still in scope at a later suspension.
     auto queued = co_await ::asio::experimental::make_select(
-        ::asio::experimental::send(requests_, admission_request{std::move(tx), kind, first_seen, reply})
+        ::asio::experimental::send(requests_, std::move(request))
     ).async_wait(executor, {}, stop, ::asio::as_tuple(::asio::deferred));
     auto const& [queue_error, unsent] = queued;
     (void)unsent;
@@ -260,9 +269,22 @@ awaitable_expected<size_t> transaction_organizer::test_accept(transaction_const_
         co_return std::unexpected(stop.stop_requested() || queue_error == ::asio::error::broken_pipe
             ? code(error::service_stopped) : code(::asio::error::operation_aborted));
     }
+    co_return pending_admission{reply, stop};
+}
+
+::asio::awaitable<admission_result> transaction_organizer::request_admission(transaction_const_ptr tx,
+    admission_kind kind, std::optional<uint64_t> first_seen) const {
+    admission_request request{std::move(tx), kind, first_seen, std::make_shared<admission_reply>(1)};
+    auto pending = co_await enqueue(std::move(request));
+    if ( ! pending) {
+        co_return std::unexpected(pending.error());
+    }
+    auto const executor = co_await ::asio::this_coro::executor;
+    auto const& reply = pending->reply;
+    auto const& stop = pending->stop;
     // A cancellation that arrived while the send completed must not make the
     // wait below throw with the request already queued.
-    cancellation = co_await ::asio::this_coro::cancellation_state;
+    auto const cancellation = co_await ::asio::this_coro::cancellation_state;
     if (cancellation.cancelled() != ::asio::cancellation_type::none) {
         reply->close();
         co_return std::unexpected(code(::asio::error::operation_aborted));

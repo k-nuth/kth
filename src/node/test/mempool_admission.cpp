@@ -234,7 +234,7 @@ TEST_CASE("a transaction a peer announces is asked for and reaches the mempool",
         ::asio::use_future);
     auto admitter = ::asio::co_spawn(ioc, tx_admission_task(admission,
         [&chain](domain::message::transaction::const_ptr pooled) {
-            return ::asio::co_spawn(chain.executor(), chain.submit_transaction(std::move(pooled)), ::asio::use_awaitable);
+            return chain.enqueue_transaction(std::move(pooled));
         }, channels), ::asio::use_future);
 
     REQUIRE(channels.submit(tx_announced{peer.session, {tx->hash()}}));

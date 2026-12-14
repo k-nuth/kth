@@ -507,9 +507,11 @@ using tx_relay_spawner = std::function<void(::asio::awaitable<void>)>;
     tx_admission_channel& admission,
     tx_relay_spawner spawn);
 
-/// Offers each transaction to the mempool and reports the result to the
-/// owner. Ends when `admission` is closed, after the one in hand.
-using tx_submit_fn = std::function<::asio::awaitable<code>(domain::message::transaction::const_ptr)>;
+/// Submissions and verdicts are both FIFO. Only the chain's admission
+/// owner can start independent script checks out of order.
+inline constexpr size_t tx_admission_window = 32;
+using tx_submit_fn = std::function<awaitable_expected<blockchain::pending_admission>(
+    domain::message::transaction::const_ptr)>;
 
 ::asio::awaitable<void> tx_admission_task(
     tx_admission_channel& admission,

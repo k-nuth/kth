@@ -1336,13 +1336,10 @@ static
         };
         all_tasks.spawn("tx_relay", detail::tx_relay_task(network.tx_relay(),
             std::move(relay_view), tx_admission, std::move(spawn_relay_task)));
-        // Admission takes the validation lock to commit: on the chain's own
-        // executor, as sendrawtransaction's callers and the tests run it, not
-        // on a network thread.
+        // Only enqueue here. Validation and commit run on the chain executor.
         all_tasks.spawn("tx_admission", detail::tx_admission_task(tx_admission,
             [&chain](domain::message::transaction::const_ptr tx) {
-                return ::asio::co_spawn(chain.executor(), chain.submit_transaction(std::move(tx)),
-                    ::asio::use_awaitable);
+                return chain.enqueue_transaction(std::move(tx));
             },
             network.tx_relay()));
     }

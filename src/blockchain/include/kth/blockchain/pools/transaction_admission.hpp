@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <vector>
 
 #include <asio/experimental/channel_select.hpp>
@@ -76,6 +77,13 @@ using admission_result = std::expected<size_t, code>;
 // most once, so the owner's try_send cannot find it full. A caller that stops
 // waiting closes it, which tells the owner to drop a request not yet taken.
 using admission_reply = ::asio::experimental::select_channel<admission_result>;
+
+// Enqueued, not yet admitted. A pipelined caller waits on the oldest reply
+// or the line's stop token. The channel does not borrow the caller's executor.
+struct pending_admission {
+    std::shared_ptr<admission_reply> reply;
+    std::stop_token stop;
+};
 
 struct admission_request {
     transaction_const_ptr tx;

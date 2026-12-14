@@ -184,9 +184,12 @@ struct KB_API block_chain {
         std::vector<std::shared_ptr<domain::chain::light_block const>> const& blocks,
         uint32_t start_height);
 
-    /// Validate `tx` against the chain and admit it to the mempool: the entry
-    /// for every transaction from outside the node (sendrawtransaction, the
-    /// peers, the C-API). transaction_validate() validates without admitting.
+    /// The peer relay can queue further transactions before the first
+    /// verdict. Wait for each reply or the line's stop token before using it.
+    [[nodiscard]]
+    awaitable_expected<pending_admission> enqueue_transaction(transaction_const_ptr tx);
+
+    /// Validate and admit through the same owner, waiting for the verdict.
     [[nodiscard]]
     ::asio::awaitable<code> submit_transaction(transaction_const_ptr tx);
 
