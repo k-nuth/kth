@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -16,6 +15,7 @@
 #include <vector>
 
 #include <asio/experimental/channel_select.hpp>
+#include <asio/experimental/concurrent_channel.hpp>
 
 #include <kth/domain.hpp>
 
@@ -27,27 +27,18 @@
 //      +------ reply -------+        +------ done -------+
 //
 // The owner alone sequences transactions (checks, previous outputs, fee) and
-// alone admits them to the mempool. It takes everything queued as one lot,
-// hands the lot's script checks to the verifiers in parts, and when every
-// part is back admits and answers the lot in arrival order.
+// alone admits them to the mempool. Independent transactions can be in
+// verification together. Only the front of the window may be committed.
 
 namespace kth::blockchain {
 
-// Requests waiting for the owner. A caller that finds it full suspends in its
-// send until the owner takes a lot, so the pressure reaches whoever produces
-// transactions (an RPC connection, the peers' admission task) and nothing is
-// dropped. The same as the largest lot, so one lot can empty it.
+// A producer suspends when the owner cannot take another request.
 constexpr size_t admission_request_capacity = 1024;
 
-// The limits of one lot. The first transaction of a lot is answered when the
-// whole lot is, and the requests that arrive meanwhile wait for the next one,
-// so a lot must stay short: at some 50 microseconds per signature check, 4096
-// checks are about 200 ms of one core and a few tens of milliseconds spread
-// over the verifiers. The transaction limit bounds the admission pass, which
-// takes the validation lock once per transaction. A lot always takes its first
-// transaction, however many inputs it has.
-constexpr size_t admission_lot_max_transactions = 1024;
-constexpr size_t admission_lot_max_inputs = 4096;
+// Limit work against one chain view and bound the checks held at once.
+// A transaction larger than the input budget can still run by itself.
+constexpr size_t admission_window_max_transactions = 1024;
+constexpr size_t admission_window_max_inputs = 4096;
 
 // A verifier runs a part from start to end without giving its thread back. On
 // a build with a single thread, the browser's, that thread is the one that
@@ -55,13 +46,8 @@ constexpr size_t admission_lot_max_inputs = 4096;
 // signature check, 64 checks are about 3 ms.
 constexpr size_t admission_part_max_checks = 64;
 
-// How many script checks each part of a lot carries when `checks` of them are
-// spread over `verifiers` tasks: as even as possible, and never more than the
-// maximum. A lot with fewer checks than verifiers gives each of them one
-// check: a signature check takes longer than the hand-off of its part, so a
-// short lot is verified in the time of one check instead of one after another
-// on a single verifier. A lot too large for one part per verifier goes out in
-// several rounds.
+// Split one transaction evenly across verifiers. A very large transaction
+// needs several rounds of parts so a verifier still yields between them.
 constexpr size_t admission_part_size(size_t checks, size_t verifiers) {
     auto const tasks = verifiers == 0 ? size_t(1) : verifiers;
     auto const even = checks / tasks + (checks % tasks == 0 ? size_t(0) : size_t(1));
@@ -101,7 +87,7 @@ struct admission_request {
 
 using admission_request_channel = ::asio::experimental::select_channel<admission_request>;
 
-// What the verifiers know between them about one transaction of a lot while
+// What the verifiers know between them about one transaction while
 // its script checks are out: whether it is already refused, and the signature
 // checks counted so far. The checks of a transaction go to several verifiers;
 // this is how one of them learns that the rest is not worth running.
@@ -180,32 +166,41 @@ std::expected<size_t, code> script_checks_result(std::span<script_check const> c
     return sigchecks;
 }
 
-// What the script checks of one lot point at: its transactions, one tally per
-// transaction and the checks themselves. A deque for the tallies: the checks
-// point at them and they do not move as the lot grows. The owner and every
-// part lent share it, so a part still out keeps it whole even if the owner
-// ends first.
-struct lot_scripts {
-    std::vector<transaction_const_ptr> transactions;
-    std::deque<script_check_tally> tallies;
+// Each outstanding part keeps the transaction, tally and disjoint checks
+// alive even if the owner stops first. Only the owner tracks the outstanding
+// parts. The verifiers access only their checks and the shared tally.
+struct transaction_scripts {
+    transaction_const_ptr tx;
+    script_check_tally tally;
     std::vector<script_check> checks;
+    size_t outstanding{};
+    size_t sent{};
+    bool failed{};
+
+    explicit transaction_scripts(transaction_const_ptr const& transaction)
+        : tx(transaction) {
+        auto const count = tx->inputs().size();
+        checks.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            checks.push_back(script_check{tx.get(), uint32_t(i), &tally, false, 0, code{}});
+        }
+    }
 };
 
-// A range of a lot's script checks, lent to one verifier. The owner does not
-// touch the range again until the verifier hands it back; no two parts
-// overlap.
 struct script_check_part {
-    std::shared_ptr<lot_scripts> lot;
+    std::shared_ptr<transaction_scripts> scripts;
     std::span<script_check> checks;
     domain::script_flags_t flags;
 };
 
-// A verifier finished a part and no longer holds it. An error when it could
-// not run the part to its end: the checks it did not reach are left unrun.
 using script_part_result = std::expected<void, code>;
+struct script_completion {
+    std::shared_ptr<transaction_scripts> scripts;
+    script_part_result result;
+};
 
-using script_check_part_channel = ::asio::experimental::select_channel<script_check_part>;
-using script_part_result_channel = ::asio::experimental::select_channel<script_part_result>;
+using script_check_part_channel = ::asio::experimental::concurrent_channel<void(std::error_code, script_check_part)>;
+using script_part_result_channel = ::asio::experimental::select_channel<script_completion>;
 
 } // namespace kth::blockchain
 

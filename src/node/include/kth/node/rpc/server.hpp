@@ -31,8 +31,8 @@ class p2p_node;
 
 namespace kth::node::rpc {
 
-// A minimal JSON-RPC-over-HTTP/1.1 server. It runs on the node's existing
-// standalone-asio executor (no second runtime), parses requests with llhttp,
+// A minimal JSON-RPC-over-HTTP/1.1 server. It runs on the supplied
+// standalone-asio executor, parses requests with llhttp,
 // and routes them through the dispatcher. Started only when rpc.enabled is true
 // and the build defines KTH_WITH_RPC.
 struct server {
