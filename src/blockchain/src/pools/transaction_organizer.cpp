@@ -38,20 +38,37 @@ namespace kth::blockchain {
 
 namespace {
 
+// Each outstanding part reserves one slot for its completion.
+constexpr size_t admission_window_capacity(size_t verifiers) noexcept {
+    return 2 * verifiers;
+}
+
 // A request the owner has taken, and where the line has it.
-struct lot_item {
+struct window_item {
     admission_request request;
-    // Its script checks are the lot's [first_check, first_check + inputs).
-    size_t first_check{0};
+    std::shared_ptr<transaction_scripts> scripts{};
+    std::optional<hash_digest> txid{};
     // It already went back once for fresh previous outputs and scripts,
     // because the chain moved before it could be answered.
     bool retried{false};
-    // It has been in a lot. The owner finishes what it started on: a caller
-    // that leaves afterwards does not make it drop the request.
+    // The owner finishes a retry even if the caller has left.
     bool started{false};
-    // Why sequencing refused it, if it did. It keeps its place in the lot so
+    // Why sequencing refused it, if it did. It keeps its place so
     // that it is answered in arrival order like the rest.
     code refused{};
+
+    // Never repopulate a transaction in use by a verifier. Children need
+    // their parents in the pool and dry runs must observe earlier evictions.
+    bool can_follow(window_item const& first, size_t inputs,
+                    boost::unordered_flat_set<hash_digest> const& pending) const {
+        if ( ! txid || first.request.kind != admission_kind::admit ||
+             inputs + request.tx->inputs().size() > admission_window_max_inputs || pending.contains(*txid)) {
+            return false;
+        }
+        return std::ranges::none_of(request.tx->inputs(), [&](auto const& input) {
+            return pending.contains(input.previous_output().hash());
+        });
+    }
 };
 
 void answer(admission_request const& request, admission_result result) {
@@ -105,9 +122,9 @@ transaction_organizer::transaction_organizer(prioritized_mutex& mutex, executor_
     // Every sender waiting for a place is a caller that already exists, so
     // their number needs no second limit.
     , requests_(admission_request_capacity, std::numeric_limits<size_t>::max())
-    // A lot has at most one part per verifier, so neither fills.
-    , parts_(threads_)
-    , parts_done_(threads_)
+    // The owner accounts for each part until it consumes its completion.
+    , parts_(executor_, admission_window_capacity(threads_))
+    , parts_done_(admission_window_capacity(threads_))
     , broadcaster_(executor_)
     , ds_proof_broadcaster_(executor_)
 {}
@@ -163,7 +180,7 @@ transaction_organizer::~transaction_organizer() {
 // service_stopped even if the executor of the line never runs again. It is
 // also the last word for the tasks: one that resumes after it returns without
 // using the organizer, so a part on its way to a verifier is not run and the
-// owner lets go of the lot. What the checks of a part point at is held by the
+// owner drops its window. What the checks of a part point at is held by the
 // part itself.
 bool transaction_organizer::stop() {
     stopped_ = true;
@@ -257,7 +274,7 @@ awaitable_expected<size_t> transaction_organizer::test_accept(transaction_const_
     auto& [reply_error, selected] = answered;
     if (reply_error) {
         // Stopped or cancelled. Closing the reply makes the owner drop the
-        // request if it has not put it in a lot; one that has been in a lot
+        // request if it has not started it; one already started
         // is finished without a listener. An answer that was already there
         // still counts.
         reply->close();
@@ -332,11 +349,8 @@ code transaction_organizer::sequence(admission_request const& request,
     return error::success;
 }
 
-// The one task that sequences and admits transactions. Each turn of its loop
-// is a lot: everything queued, validated against one published chain view up
-// to their scripts, then the scripts of the whole lot on the verifiers, then
-// admission in arrival order. While a lot is with the verifiers the requests
-// accumulate, which is what forms the next lot.
+// Keep the verifiers supplied while the owner commits the ready prefix.
+// A chain change drains the old window before any retry can reuse a tx.
 ::asio::awaitable<void> transaction_organizer::admission_owner(std::stop_token stop) {
     // It may start after the stop, and where the executor outlives the
     // organizer, after the organizer is gone.
@@ -345,16 +359,12 @@ code transaction_organizer::sequence(admission_request const& request,
     }
     auto const executor = co_await ::asio::this_coro::executor;
 
-    // Taken from the channel and not in a lot yet: a transaction the last lot
-    // had no room for or that spends one of its outputs, and before those the
-    // ones going back for fresh validation. Always consumed first, in order.
-    std::deque<lot_item> waiting;
-    std::vector<lot_item> lot;
-    std::vector<lot_item> stale;
-    // The transactions this lot would admit. One that spends an output of
-    // theirs cannot find it until they are in the mempool, so it waits for
-    // the next lot.
-    boost::unordered_flat_set<hash_digest> lot_admits;
+    // Retries precede any request held for capacity or a pending parent.
+    std::deque<window_item> waiting;
+    std::deque<window_item> active;
+    std::vector<window_item> stale;
+    boost::unordered_flat_set<hash_digest> pending_ids;
+    auto const capacity = admission_window_capacity(threads_);
 
     while (true) {
         if (waiting.empty()) {
@@ -365,137 +375,35 @@ code transaction_organizer::sequence(admission_request const& request,
             if (ec) {
                 co_return;
             }
-            waiting.push_back(lot_item{std::move(*selected.value<0>())});
+            waiting.push_back(window_item{std::move(*selected.value<0>())});
         }
         if (stop.stop_requested()) {
             co_return;
         }
 
-        // Sequence the lot against one chain view. Admission later requires
+        // Fill the window against one chain view. Admission later requires
         // that this is still the published one.
         auto const published = chain_.chain_view();
         auto const state = published ? published->state : nullptr;
-        lot.clear();
-        // What the script checks of this lot point at. The parts share it.
-        auto const scripts = std::make_shared<lot_scripts>();
-        auto& checks = scripts->checks;
-        auto& tallies = scripts->tallies;
-        lot_admits.clear();
-        // Every request looked at counts toward the limit of the lot, also the
-        // ones refused here and the ones whose caller left: a run of those
-        // must not keep the transactions already in the lot from their scripts.
+        size_t in_flight = 0;
+        size_t inputs = 0;
         size_t examined = 0;
-        while (examined < admission_lot_max_transactions) {
-            if (waiting.empty()) {
-                std::error_code ec;
-                auto next = requests_.try_receive(ec);
-                if ( ! next) {
-                    break;
-                }
-                waiting.push_back(lot_item{std::move(*next)});
+        auto const finish = [&](script_completion const& done) {
+            --in_flight;
+            --done.scripts->outstanding;
+            if ( ! done.result) {
+                done.scripts->failed = true;
             }
-            auto& candidate = waiting.front();
-            if ( ! candidate.started && abandoned(candidate.request)) {
-                waiting.pop_front();
-                ++examined;
-                continue;
-            }
-            auto const& tx = *candidate.request.tx;
-            auto const inputs = tx.inputs().size();
-            if ( ! lot.empty()) {
-                if (checks.size() + inputs > admission_lot_max_inputs) {
-                    break;
-                }
-                if (std::ranges::any_of(tx.inputs(), [&](auto const& input) {
-                        return lot_admits.contains(input.previous_output().hash()); })) {
-                    break;
-                }
-                // A test or a validation is judged against the pool as the
-                // admissions queued before it leave it, so it waits for the
-                // lot after theirs.
-                if (candidate.request.kind != admission_kind::admit && ! lot_admits.empty()) {
-                    break;
-                }
-            }
-            auto item = std::move(candidate);
-            waiting.pop_front();
-            ++examined;
-
-            // Also for one that went back: what a chain that is gone refused
-            // says nothing here.
-            item.refused = sequence(item.request, state);
-            if (item.refused) {
-                lot.push_back(std::move(item));
-                continue;
-            }
-            item.first_check = checks.size();
-            auto& tally = tallies.emplace_back();
-            scripts->transactions.push_back(item.request.tx);
-            for (size_t input = 0; input < inputs; ++input) {
-                checks.push_back(script_check{&tx, uint32_t(input), &tally, false, 0, code{}});
-            }
-            if (item.request.kind == admission_kind::admit) {
-                lot_admits.insert(tx.hash());
-            }
-            lot.push_back(std::move(item));
-        }
-
-        // Lend the script checks to the verifiers and wait for every part to
-        // come back, one round of at most a part per verifier at a time: the
-        // channels hold that many, so a round never waits on itself. A part
-        // that could not be run to its end stops the lending: the rest of the
-        // round is waited for, and the checks left unrun answer their
-        // transactions operation_failed.
-        if ( ! checks.empty()) {
-            auto const flags = state->enabled_flags();
-            auto const part_size = admission_part_size(checks.size(), threads_);
-            size_t first = 0;
-            bool part_failed = false;
-            while ( ! part_failed && first < checks.size()) {
-                size_t lent = 0;
-                for (; lent < threads_ && first < checks.size(); first += part_size) {
-                    auto const count = std::min(part_size, checks.size() - first);
-                    auto sent = co_await ::asio::experimental::make_select(
-                        ::asio::experimental::send(parts_,
-                            script_check_part{scripts, std::span(checks).subspan(first, count), flags})
-                    ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-                    auto const& [ec, unsent] = sent;
-                    (void)unsent;
-                    if (ec || stop.stop_requested()) {
-                        // The parts were closed: the line is stopping.
-                        co_return;
-                    }
-                    ++lent;
-                }
-                for (size_t back = 0; back < lent; ++back) {
-                    auto done = co_await ::asio::experimental::make_select(
-                        ::asio::experimental::receive(parts_done_)
-                    ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-                    auto& [ec, returned] = done;
-                    if (ec || stop.stop_requested()) {
-                        co_return;
-                    }
-                    if ( ! *returned.value<0>()) {
-                        part_failed = true;
-                    }
-                }
-            }
-        }
-        if (stop.stop_requested()) {
-            co_return;
-        }
-
-        // Admit and answer in arrival order.
+        };
         stale.clear();
         // Once an admission goes back for the chain that moved, every request
         // after it goes back too: none of them may enter the pool ahead of it,
-        // and what the lot worked out for them, a refusal included, is for a
+        // and what was determined for them, a refusal included, is for a
         // chain that is gone.
         bool going_back = false;
-        // A validation or a test answers for the chain as it is when it
-        // answers. One whose chain moved while its scripts ran goes back, once,
-        // like an admission, and so do the requests behind it.
-        auto const dry_run_stale = [&](lot_item& item) {
+        // A sequencing refusal and a dry run can both depend on the old
+        // prevouts. Retry once if the view changed before the answer.
+        auto const retry_if_stale = [&](window_item& item) {
             if (stopped() || chain_.chain_view() == published) {
                 return false;
             }
@@ -508,7 +416,102 @@ code transaction_organizer::sequence(admission_request const& request,
             }
             return true;
         };
-        for (auto& item : lot) {
+        while (true) {
+            if (stop.stop_requested()) {
+                co_return;
+            }
+            // Only the tail can have parts left to send. A credit covers
+            // both the outgoing part and its reply, so neither send blocks.
+            if ( ! active.empty() && active.back().scripts) {
+                auto const& tail = active.back().scripts;
+                auto const count = tail->checks.size();
+                while ( ! going_back && ! tail->failed && tail->sent < count && in_flight < capacity) {
+                    auto const n = std::min(admission_part_size(count, threads_), count - tail->sent);
+                    auto const range = std::span(tail->checks).subspan(tail->sent, n);
+                    if ( ! parts_.try_send(std::error_code{}, script_check_part{tail, range, state->enabled_flags()})) {
+                        co_return;
+                    }
+                    tail->sent += n;
+                    ++tail->outstanding;
+                    ++in_flight;
+                }
+            }
+
+            // Retire only in arrival order, even a refusal. If the head is
+            // still running, use this turn to start another independent tx.
+            if (active.empty() && examined != 0) {
+                break;
+            }
+            if (active.empty() || (active.front().scripts && active.front().scripts->outstanding != 0)) {
+                std::error_code ec;
+                if (in_flight != 0) {
+                    if (auto done = parts_done_.try_receive(ec)) {
+                        finish(*done);
+                        continue;
+                    }
+                }
+                auto const room = ! going_back && examined < admission_window_max_transactions &&
+                    active.size() < capacity && in_flight < capacity && inputs < admission_window_max_inputs &&
+                    (active.empty() || chain_.chain_view() == published);
+                if (room && waiting.empty()) {
+                    if (auto next = requests_.try_receive(ec)) {
+                        waiting.push_back(window_item{std::move(*next)});
+                    }
+                }
+                if (room && ! waiting.empty()) {
+                    auto& candidate = waiting.front();
+                    if ( ! candidate.started && abandoned(candidate.request)) {
+                        waiting.pop_front();
+                        ++examined;
+                        continue;
+                    }
+                    auto const& tx = *candidate.request.tx;
+                    auto const count = tx.inputs().size();
+                    bool const admit = candidate.request.kind == admission_kind::admit;
+                    if (admit && ! candidate.txid) {
+                        candidate.txid = tx.hash();
+                    }
+                    if (active.empty() || candidate.can_follow(active.front(), inputs, pending_ids)) {
+                        auto& entry = active.emplace_back(std::move(candidate));
+                        waiting.pop_front();
+                        ++examined;
+                        entry.refused = sequence(entry.request, state);
+                        if ( ! entry.refused) {
+                            entry.scripts = std::make_shared<transaction_scripts>(entry.request.tx);
+                            inputs += count;
+                            if (admit) {
+                                pending_ids.insert(*entry.txid);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // No work can start. Wait for the next completion, or for
+                // input if it can be used without skipping a queued request.
+                auto event = co_await ::asio::experimental::make_select(
+                    ::asio::experimental::receive(parts_done_),
+                    ::asio::experimental::receive(requests_).when(room && waiting.empty())
+                ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+                auto& [error, selected] = event;
+                if (error || stop.stop_requested()) {
+                    co_return;
+                }
+                if (selected.index == 0) {
+                    finish(*selected.value<0>());
+                } else {
+                    waiting.push_back(window_item{std::move(*selected.value<1>())});
+                }
+                continue;
+            }
+
+            auto item = std::move(active.front());
+            active.pop_front();
+            if (item.scripts) {
+                inputs -= item.scripts->checks.size();
+                if (item.request.kind == admission_kind::admit) {
+                    pending_ids.erase(*item.txid);
+                }
+            }
             if (going_back && ! stopped()) {
                 stale.push_back(std::move(item));
                 continue;
@@ -517,12 +520,14 @@ code transaction_organizer::sequence(admission_request const& request,
             auto const& tx = request.tx;
 
             if (item.refused) {
-                answer(request, std::unexpected(item.refused));
+                if ( ! retry_if_stale(item)) {
+                    answer(request, std::unexpected(item.refused));
+                }
                 continue;
             }
 
             // Again for a test: the pool may have gained a spender while the
-            // scripts of the lot ran, from a block taken off the chain.
+            // scripts ran, from a block taken off the chain.
             if (request.kind == admission_kind::test_accept) {
                 if (auto const conflict = pool_conflict(*tx)) {
                     answer(request, std::unexpected(conflict));
@@ -531,8 +536,7 @@ code transaction_organizer::sequence(admission_request const& request,
             }
 
             // Checks that include script validation; on success the tx sigchecks.
-            auto const verified = script_checks_result(
-                std::span<script_check const>(checks).subspan(item.first_check, tx->inputs().size()));
+            auto const verified = script_checks_result(item.scripts->checks);
             if ( ! verified) {
                 answer(request, verified);
                 continue;
@@ -545,7 +549,7 @@ code transaction_organizer::sequence(admission_request const& request,
             }
 
             if (request.kind == admission_kind::validate_only) {
-                if ( ! dry_run_stale(item)) {
+                if ( ! retry_if_stale(item)) {
                     answer(request, verified);
                 }
                 continue;
@@ -561,7 +565,7 @@ code transaction_organizer::sequence(admission_request const& request,
                 if (stop.stop_requested()) {
                     co_return;
                 }
-                if ( ! dry_run_stale(item)) {
+                if ( ! retry_if_stale(item)) {
                     answer(request, refused ? admission_result(std::unexpected(refused)) : verified);
                 }
                 continue;
@@ -601,6 +605,7 @@ code transaction_organizer::sequence(admission_request const& request,
             answer(request, verified);
         }
         for (auto item = stale.rbegin(); item != stale.rend(); ++item) {
+            item->scripts.reset();
             item->started = true;
             waiting.push_front(std::move(*item));
         }
@@ -610,33 +615,16 @@ code transaction_organizer::sequence(admission_request const& request,
 // The verifiers.
 //-----------------------------------------------------------------------------
 
-// One of a fixed set of tasks that run the script checks of the parts the
-// owner lends. A part is a range of checks, not a transaction: the inputs of
-// a large transaction are spread over several verifiers, and one part may
-// hold the inputs of many small ones.
+// A large transaction can have several parts in verification at once.
 ::asio::awaitable<void> transaction_organizer::script_verifier(std::stop_token stop) {
-    // As the owner: it may start after the stop.
-    if (stop.stop_requested()) {
-        co_return;
-    }
-    auto const executor = co_await ::asio::this_coro::executor;
-    while (true) {
-        auto taken = co_await ::asio::experimental::make_select(
-            ::asio::experimental::receive(parts_)
-        ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-        auto& [ec, selected] = taken;
+    while ( ! stop.stop_requested()) {
+        auto taken = co_await parts_.async_receive(::asio::as_tuple(::asio::use_awaitable));
+        auto& [ec, part] = taken;
         if (ec || stop.stop_requested()) {
             co_return;
         }
-        auto const part = *selected.value<0>();
         auto const result = run_script_part(part);
-
-        auto returned = co_await ::asio::experimental::make_select(
-            ::asio::experimental::send(parts_done_, result)
-        ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-        auto const& [done_error, unsent] = returned;
-        (void)unsent;
-        if (done_error || stop.stop_requested()) {
+        if (stop.stop_requested() || ! parts_done_.try_send(script_completion{std::move(part.scripts), result})) {
             co_return;
         }
     }

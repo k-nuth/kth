@@ -14,6 +14,9 @@
 
 #if defined(KTH_WITH_RPC)
 #include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
+#include <asio/read_until.hpp>
+#include <asio/write.hpp>
 #include <spdlog/sinks/callback_sink.h>
 #include <spdlog/spdlog.h>
 #endif
@@ -222,7 +225,23 @@ TEST_CASE("executor child: stopping the network also joins RPC", "[.executor-chi
         REQUIRE(node);
         bool const became_ready = ready.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
         bool completed = false;
+        ::asio::ip::tcp::socket client(reservation_context);
+        std::error_code io_error;
+        std::string response;
         if (became_ready) {
+            // Prove the RPC worker actually served a request. Keep the same
+            // session open with a partial next request while the network stops.
+            client.connect({::asio::ip::make_address("127.0.0.1"), cfg.rpc.port}, io_error);
+            std::string const body = R"({"method":"getblockcount","id":42})";
+            auto const request = "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dGVzdDp0ZXN0\r\n"
+                "Connection: keep-alive\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n"
+                + body + "POST / HTTP/1.1\r\n";
+            if ( ! io_error) {
+                ::asio::write(client, ::asio::buffer(request), io_error);
+            }
+            if ( ! io_error) {
+                ::asio::read_until(client, ::asio::dynamic_buffer(response, 4096), "}\n", io_error);
+            }
             node->network().stop(); // Deliberately not full_node::stop().
             // Normal network shutdown itself takes about five seconds. The
             // failure bound must leave room for that measured path to finish.
@@ -233,6 +252,13 @@ TEST_CASE("executor child: stopping the network also joins RPC", "[.executor-chi
         host.stop();
         CHECK(became_ready);
         CHECK(completed);
+        CHECK_FALSE(io_error);
+        CHECK(response.find(R"({"result":0,"error":null,"id":42})") != std::string::npos);
+        if (became_ready && ! io_error) {
+            char byte;
+            CHECK(client.read_some(::asio::buffer(&byte, 1), io_error) == 0);
+            CHECK((io_error == ::asio::error::eof || io_error == ::asio::error::connection_reset));
+        }
     }
     announce_completion();
     std::error_code ec;
