@@ -94,6 +94,10 @@ public:
     static constexpr std::chrono::seconds nonpreferred_delay{2};
     /// BCHN OVERLOADED_PEER_TX_DELAY.
     static constexpr std::chrono::seconds overloaded_delay{2};
+    /// Protect reply space briefly without shortening the network request.
+    static constexpr std::chrono::seconds reservation_interval{2};
+    /// Let a burst of unsolicited deliveries drain before requesting a copy.
+    static constexpr std::chrono::milliseconds retry_delay{50};
     /// BCHN GETDATA_TX_INTERVAL: how long a request may stay unanswered.
     static constexpr std::chrono::seconds request_interval{60};
 
@@ -110,6 +114,10 @@ public:
         std::vector<request> expired;
     };
 
+    /// Record the session direction before its first announcement or
+    /// delivery. Unknown sources share the inbound budget.
+    void connected(uint64_t peer, bool outbound);
+
     /// `peer` announced `txid`. False when it is not tracked: the peer
     /// announced it already, or has max_peer_announcements tracked.
     bool announced(uint64_t peer, bool preferred, hash_digest const& txid, time_point now);
@@ -123,15 +131,20 @@ public:
     /// `txid` is being validated: nobody is asked for it until forget().
     void hold(hash_digest const& txid);
 
-    /// `peer` delivered `txid` and nothing could take it: validation was
-    /// full. Its announcement is kept, asked of nobody, until unpark(); a
-    /// delivery nobody announced becomes the peer's announcement, within its
-    /// max_peer_announcements. False when that bound refused it.
-    bool park(uint64_t peer, hash_digest const& txid);
+    /// Keep a refused delivery as an announcement eligible at retry_at,
+    /// subject to the same capacity and peer limits as inventory.
+    bool park(uint64_t peer, hash_digest const& txid, time_point retry_at);
 
-    /// Validation has room again: what was parked is due now, from the peer
-    /// that delivered it.
-    void unpark(time_point now);
+    /// Release expired slots before a delivery without issuing new requests.
+    void expire_reservations(time_point now);
+
+    /// One waiting slot per protected txid. Early failover keeps the original
+    /// expiry. Once protection ends the request still counts against its peer.
+    [[nodiscard]]
+    size_t reserved() const { return reserved_.size(); }
+
+    [[nodiscard]]
+    bool reserved(hash_digest const& txid) const;
 
     /// Whether `peer` is asked for `txid` now.
     [[nodiscard]]
@@ -148,10 +161,6 @@ public:
     [[nodiscard]]
     size_t unsent(uint64_t peer) const;
 
-    /// Transactions parked.
-    [[nodiscard]]
-    size_t parked() const { return parked_.size(); }
-
     /// Whether `txid` is being validated.
     [[nodiscard]]
     bool held(hash_digest const& txid) const;
@@ -164,13 +173,14 @@ public:
     void disconnected(uint64_t peer);
 
     /// Expire what is overdue and choose whom to ask for what is due, at
-    /// most one peer per transaction. What is returned counts as asked.
+    /// most one peer per transaction. Slots include existing reservations.
+    /// Their deadlines and failovers run even when no new request fits.
     [[nodiscard]]
-    due take_requests(time_point now);
+    due take_requests(time_point now, size_t slots);
 
     /// When take_requests() next has something to do. Nothing when idle.
     [[nodiscard]]
-    std::optional<time_point> next_wakeup() const;
+    std::optional<time_point> next_wakeup(size_t slots) const;
 
     [[nodiscard]]
     size_t in_flight(uint64_t peer) const;
@@ -186,7 +196,7 @@ public:
     size_t size() const { return entries_.size(); }
 
 private:
-    enum class status { candidate, requested, completed, parked };
+    enum class status { candidate, deferred, requested, completed };
 
     struct announcement {
         uint64_t peer;
@@ -200,27 +210,45 @@ private:
     struct entry {
         std::vector<announcement> announcements;
         bool held{false};
+        std::optional<time_point> reserved_until;
+        bool inbound_reservation{false};
+        bool late{false};
+        std::optional<time_point> inbound_at;
         std::optional<time_point> scheduled;
     };
 
+    using schedule = std::set<std::pair<time_point, hash_digest>>;
+
     struct peer_state {
+        bool outbound{false};
         size_t in_flight{0};
         boost::unordered_flat_set<hash_digest> txids;
         // Asked of this peer, not yet in a getdata.
         boost::unordered_flat_set<hash_digest> unsent;
+        // Due but at this peer's share of the waiting room.
+        schedule deferred;
     };
 
+    void promote_next(uint64_t peer, peer_state& state);
     void complete(announcement& item, hash_digest const& txid);
     void complete(uint64_t peer, hash_digest const& txid);
     // Reschedule `txid`, or drop it when nothing is left to do for it.
     void settle(hash_digest const& txid);
+    schedule const& next_candidates(size_t slots) const;
+    schedule& schedule_for(entry const& item);
     void unschedule(entry& item, hash_digest const& txid);
     void drop(hash_digest const& txid, entry& item);
 
     boost::unordered_flat_map<hash_digest, entry> entries_;
     boost::unordered_flat_map<uint64_t, peer_state> peers_;
-    std::set<std::pair<time_point, hash_digest>> schedule_;
-    boost::unordered_flat_set<hash_digest> parked_;
+    // A fresh txid can have a candidate in both directions. Taking either
+    // removes both. The owner tracks just one reservation or deadline per id.
+    schedule outbound_;
+    schedule inbound_;
+    size_t inbound_reserved_{0};
+    schedule reserved_;
+    // Requests still in flight after their waiting slot was released.
+    schedule late_;
     uint64_t sequence_{0};
 };
 

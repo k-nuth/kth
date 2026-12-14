@@ -25,6 +25,23 @@ namespace kth::node::detail {
 // tx_request_tracker
 // =============================================================================
 
+namespace {
+
+// Leave room for another source even if the first one stops answering.
+constexpr size_t max_peer_reservations = tx_waiting_capacity / 2;
+
+// Share the space left after actual deliveries. Allow one last slot so
+// inbound-only traffic can still progress as the waiting room drains.
+constexpr size_t max_inbound_reservations(size_t slots) {
+    return slots == 1 ? 1 : slots / 2;
+}
+
+} // namespace
+
+void tx_request_tracker::connected(uint64_t peer, bool outbound) {
+    peers_[peer].outbound = outbound;
+}
+
 bool tx_request_tracker::announced(uint64_t peer, bool preferred, hash_digest const& txid,
                                    time_point now) {
     auto& counts = peers_[peer];
@@ -57,8 +74,12 @@ void tx_request_tracker::received(uint64_t peer, hash_digest const& txid) {
 
 void tx_request_tracker::hold(hash_digest const& txid) {
     auto& item = entries_[txid];
-    item.held = true;
     unschedule(item, txid);
+    item.reserved_until.reset();
+    item.held = true;
+    for (auto& announced : item.announcements) {
+        complete(announced, txid);
+    }
 }
 
 bool tx_request_tracker::held(hash_digest const& txid) const {
@@ -94,33 +115,78 @@ void tx_request_tracker::disconnected(uint64_t peer) {
     }
 }
 
-tx_request_tracker::due tx_request_tracker::take_requests(time_point now) {
+void tx_request_tracker::expire_reservations(time_point now) {
+    // The schedule also contains early failovers. Leave them to dispatch.
+    auto it = reserved_.begin();
+    while (it != reserved_.end() && it->first <= now) {
+        auto const txid = it++->second;
+        auto& item = entries_.at(txid);
+        if (*item.reserved_until <= now) {
+            unschedule(item, txid);
+            item.reserved_until.reset();
+            settle(txid);
+        }
+    }
+}
+
+tx_request_tracker::due tx_request_tracker::take_requests(time_point now, size_t slots) {
     boost::unordered_flat_map<uint64_t, hash_list> chosen;
     boost::unordered_flat_map<uint64_t, hash_list> overdue;
 
-    while ( ! schedule_.empty() && schedule_.begin()->first <= now) {
-        auto const txid = schedule_.begin()->second;
-        schedule_.erase(schedule_.begin());
-        auto& item = entries_.at(txid);
-        item.scheduled.reset();
-
-        // What is overdue failed: it frees its peer and the transaction.
-        for (auto& announced : item.announcements) {
-            if (announced.state == status::requested && announced.at <= now) {
-                complete(announced, txid);
-                overdue[announced.peer].push_back(txid);
-            }
+    while (true) {
+        auto const timeout = ! late_.empty() && late_.begin()->first <= now;
+        auto const retry = ! reserved_.empty() && reserved_.begin()->first <= now;
+        auto const& fresh = next_candidates(slots);
+        if ( ! timeout && ! retry && (reserved_.size() >= slots || fresh.empty()
+                                      || fresh.begin()->first > now)) {
+            break;
         }
+        auto const& pending = timeout ? late_ : (retry ? reserved_ : fresh);
+        auto const txid = pending.begin()->second;
+        auto& item = entries_.at(txid);
+        unschedule(item, txid);
 
-        auto const asked = std::ranges::any_of(item.announcements, [](announcement const& a) {
-            return a.state == status::requested;
-        });
-        if ( ! item.held && ! asked) {
-            // The best due candidate: outbound first, then the earliest, then
+        // A reservation expires independently of the peer's request. Leave
+        // the request in flight, with its original deadline and peer limit.
+        if (item.reserved_until && *item.reserved_until <= now) {
+            item.reserved_until.reset();
+            settle(txid);
+            continue;
+        }
+        if (timeout) {
+            for (auto& announced : item.announcements) {
+                if (announced.state == status::requested) {
+                    complete(announced, txid);
+                    overdue[announced.peer].push_back(txid);
+                    break;
+                }
+            }
+            // A fallback after expiry needs fresh space. Even with no space
+            // left, this deadline must be consumed exactly once.
+            settle(txid);
+            continue;
+        }
+        if ( ! item.held) {
+            // The best due candidate: preferred first, then the earliest, then
             // the first to announce.
             announcement* best = nullptr;
             for (auto& candidate : item.announcements) {
                 if (candidate.state != status::candidate || candidate.at > now) {
+                    continue;
+                }
+                auto const source = peers_.find(candidate.peer);
+                if (source == peers_.end()) {
+                    candidate.state = status::completed;
+                    continue;
+                }
+                // Check failovers too. An outbound reservation cannot be
+                // transferred to a full inbound group.
+                if ( ! source->second.outbound && inbound_reserved_ >= max_inbound_reservations(slots)) {
+                    continue;
+                }
+                if (source->second.in_flight >= max_peer_reservations) {
+                    candidate.state = status::deferred;
+                    source->second.deferred.emplace(candidate.at, txid);
                     continue;
                 }
                 if (best == nullptr
@@ -130,12 +196,38 @@ tx_request_tracker::due tx_request_tracker::take_requests(time_point now) {
                 }
             }
             if (best != nullptr) {
+                // Other announcers are now backups for this reservation.
+                for (auto& other : item.announcements) {
+                    if (other.state == status::candidate && &other != best) {
+                        // This backup did not consume its free slot.
+                        auto const source = peers_.find(other.peer);
+                        if (source != peers_.end()) {
+                            promote_next(other.peer, source->second);
+                        }
+                    } else if (other.state == status::deferred) {
+                        auto const source = peers_.find(other.peer);
+                        if (source == peers_.end()) {
+                            other.state = status::completed;
+                            continue;
+                        }
+                        source->second.deferred.erase({other.at, txid});
+                        other.state = status::candidate;
+                    }
+                }
+                if ( ! item.reserved_until) {
+                    item.reserved_until = now + reservation_interval;
+                }
                 best->state = status::requested;
                 best->at = now + request_interval;
                 auto& asked_peer = peers_[best->peer];
+                item.inbound_reservation = ! asked_peer.outbound;
                 ++asked_peer.in_flight;
                 asked_peer.unsent.insert(txid);
                 chosen[best->peer].push_back(txid);
+            } else {
+                // No eligible backup. Requeue by direction without holding
+                // a slot that another outbound request could use.
+                item.reserved_until.reset();
             }
         }
         settle(txid);
@@ -152,7 +244,7 @@ tx_request_tracker::due tx_request_tracker::take_requests(time_point now) {
     return out;
 }
 
-bool tx_request_tracker::park(uint64_t peer, hash_digest const& txid) {
+bool tx_request_tracker::park(uint64_t peer, hash_digest const& txid, time_point retry_at) {
     auto& counts = peers_[peer];
     auto& item = entries_[txid];
     auto it = std::ranges::find_if(item.announcements, [peer](announcement const& a) {
@@ -164,33 +256,19 @@ bool tx_request_tracker::park(uint64_t peer, hash_digest const& txid) {
             return false;
         }
         counts.txids.insert(txid);
-        item.announcements.push_back({peer, false, time_point::max(), sequence_++, status::parked});
+        item.announcements.push_back({peer, false, retry_at, sequence_++, status::candidate});
     } else {
         complete(*it, txid);
-        it->state = status::parked;
-        it->at = time_point::max();
+        it->state = status::candidate;
+        it->at = retry_at;
     }
-    parked_.insert(txid);
     settle(txid);
     return true;
 }
 
-void tx_request_tracker::unpark(time_point now) {
-    auto const parked = std::move(parked_);
-    parked_.clear();
-    for (auto const& txid : parked) {
-        auto const found = entries_.find(txid);
-        if (found == entries_.end()) {
-            continue;
-        }
-        for (auto& announced : found->second.announcements) {
-            if (announced.state == status::parked) {
-                announced.state = status::candidate;
-                announced.at = now;
-            }
-        }
-        settle(txid);
-    }
+bool tx_request_tracker::reserved(hash_digest const& txid) const {
+    auto const it = entries_.find(txid);
+    return it != entries_.end() && it->second.reserved_until.has_value();
 }
 
 hash_list tx_request_tracker::take_unsent(uint64_t peer, size_t count) {
@@ -222,11 +300,20 @@ bool tx_request_tracker::requested_from(uint64_t peer, hash_digest const& txid) 
     });
 }
 
-std::optional<tx_request_tracker::time_point> tx_request_tracker::next_wakeup() const {
-    if (schedule_.empty()) {
-        return std::nullopt;
+std::optional<tx_request_tracker::time_point> tx_request_tracker::next_wakeup(size_t slots) const {
+    std::optional<time_point> next;
+    if ( ! reserved_.empty()) {
+        next = reserved_.begin()->first;
     }
-    return schedule_.begin()->first;
+    if ( ! late_.empty() && ( ! next || late_.begin()->first < *next)) {
+        next = late_.begin()->first;
+    }
+    auto const& fresh = next_candidates(slots);
+    if (reserved_.size() < slots && ! fresh.empty()
+        && ( ! next || fresh.begin()->first < *next)) {
+        next = fresh.begin()->first;
+    }
+    return next;
 }
 
 size_t tx_request_tracker::in_flight(uint64_t peer) const {
@@ -244,16 +331,38 @@ bool tx_request_tracker::tracking(hash_digest const& txid) const {
 }
 
 void tx_request_tracker::complete(announcement& item, hash_digest const& txid) {
-    if (item.state == status::requested) {
-        auto const it = peers_.find(item.peer);
-        if (it != peers_.end()) {
-            if (it->second.in_flight > 0) {
-                --it->second.in_flight;
-            }
-            it->second.unsent.erase(txid);
-        }
+    auto const previous = std::exchange(item.state, status::completed);
+    if (previous == status::completed) {
+        return;
     }
-    item.state = status::completed;
+    auto const found = peers_.find(item.peer);
+    if (found == peers_.end()) {
+        return;
+    }
+    auto& peer = found->second;
+    if (previous == status::deferred) {
+        peer.deferred.erase({item.at, txid});
+        return;
+    }
+    if (previous == status::requested) {
+        --peer.in_flight;
+        peer.unsent.erase(txid);
+    }
+
+    // A promoted candidate may disappear before it can be requested.
+    // Replace it too, or the last deferred id can lose its wakeup.
+    promote_next(item.peer, peer);
+}
+
+void tx_request_tracker::promote_next(uint64_t peer, peer_state& state) {
+    if (state.in_flight >= max_peer_reservations || state.deferred.empty()) {
+        return;
+    }
+    auto const next = state.deferred.begin()->second;
+    state.deferred.erase(state.deferred.begin());
+    auto& waiting = entries_.at(next).announcements;
+    std::ranges::find(waiting, peer, &announcement::peer)->state = status::candidate;
+    settle(next);
 }
 
 void tx_request_tracker::complete(uint64_t peer, hash_digest const& txid) {
@@ -280,41 +389,83 @@ void tx_request_tracker::settle(hash_digest const& txid) {
         return;
     }
 
-    // A request out: its deadline. Otherwise the earliest candidate. A parked
-    // announcement is kept but schedules nothing: unpark() does.
     std::optional<time_point> when;
-    bool parked = false;
+    std::optional<time_point> inbound;
+    bool deferred = false;
+    item.late = false;
     for (auto const& announced : item.announcements) {
+        deferred = deferred || announced.state == status::deferred;
         if (announced.state == status::requested) {
             when = announced.at;
+            inbound.reset();
+            item.late = ! item.reserved_until;
             break;
         }
-        if (announced.state == status::candidate && ( ! when || announced.at < *when)) {
-            when = announced.at;
+        if (announced.state != status::candidate) {
+            continue;
         }
-        parked = parked || announced.state == status::parked;
+        auto const source = peers_.find(announced.peer);
+        if (source == peers_.end()) {
+            continue;
+        }
+        // Keep early failover on the original reservation. Otherwise index
+        // both directions so an earlier inbound offer cannot hide a backup.
+        auto& next = item.reserved_until || source->second.outbound ? when : inbound;
+        if ( ! next || announced.at < *next) {
+            next = announced.at;
+        }
+    }
+    if (inbound) {
+        item.inbound_at = inbound;
+        inbound_.emplace(*inbound, txid);
     }
     if ( ! when) {
-        if ( ! parked) {
-            // Nobody left to ask: every announcer answered, failed or left.
+        if ( ! inbound && ! deferred) {
             drop(txid, item);
         }
         return;
     }
+    if (item.reserved_until) {
+        when = std::min(*when, *item.reserved_until);
+        if (item.inbound_reservation) {
+            ++inbound_reserved_;
+        }
+    }
     item.scheduled = *when;
-    schedule_.emplace(*when, txid);
+    schedule_for(item).emplace(*when, txid);
+}
+
+tx_request_tracker::schedule const& tx_request_tracker::next_candidates(size_t slots) const {
+    if (inbound_reserved_ < max_inbound_reservations(slots) && ! inbound_.empty()
+        && (outbound_.empty() || *inbound_.begin() < *outbound_.begin())) {
+        return inbound_;
+    }
+    return outbound_;
+}
+
+tx_request_tracker::schedule& tx_request_tracker::schedule_for(entry const& item) {
+    if (item.reserved_until) {
+        return reserved_;
+    }
+    return item.late ? late_ : outbound_;
 }
 
 void tx_request_tracker::unschedule(entry& item, hash_digest const& txid) {
+    if (item.inbound_at) {
+        inbound_.erase({*item.inbound_at, txid});
+        item.inbound_at.reset();
+    }
     if (item.scheduled) {
-        schedule_.erase({*item.scheduled, txid});
+        if (item.reserved_until && item.inbound_reservation) {
+            --inbound_reserved_;
+        }
+        schedule_for(item).erase({*item.scheduled, txid});
         item.scheduled.reset();
     }
 }
 
 void tx_request_tracker::drop(hash_digest const& txid, entry& item) {
     unschedule(item, txid);
-    parked_.erase(txid);
     for (auto& announced : item.announcements) {
         complete(announced, txid);
         auto const it = peers_.find(announced.peer);
@@ -719,7 +870,7 @@ public:
     }
 
     std::optional<tx_request_tracker::time_point> next_wakeup() const {
-        return tracker_.next_wakeup();
+        return tracker_.next_wakeup(slots());
     }
 
     // The connected tip moved: what it resolves is read from the blocks
@@ -760,7 +911,7 @@ public:
         bool again = true;
         while (again) {
             again = false;
-            for (auto const& request : tracker_.take_requests(now).asked) {
+            for (auto const& request : tracker_.take_requests(now, slots()).asked) {
                 auto const it = peers_.find(request.peer);
                 if (it == peers_.end()) {
                     tracker_.disconnected(request.peer);
@@ -773,6 +924,12 @@ public:
     }
 
 private:
+    // Reserve only storage we own. Admission can take deliveries
+    // directly, but its free slots can also go to released children.
+    size_t slots() const {
+        return tx_waiting_capacity - waiting_.size();
+    }
+
     void on(tx_announced& value, tx_request_tracker::time_point now) {
         if ( ! view_.synchronized()) {
             return;
@@ -794,10 +951,10 @@ private:
         }
     }
 
-    void on(tx_received& value, tx_request_tracker::time_point) {
+    void on(tx_received& value, tx_request_tracker::time_point now) {
         auto const txid = value.tx->hash();
-        tracker_.received(value.peer, txid);
         if ( ! view_.synchronized()) {
+            tracker_.received(value.peer, txid);
             return;
         }
         // Unannounced or not, the sender is who its orphan's parents are
@@ -817,7 +974,9 @@ private:
             tracker_.hold(txid);
             return;
         }
-        if (waiting_.size() < tx_waiting_capacity) {
+        // The delivery can wake us before the timer for the same instant.
+        tracker_.expire_reservations(now);
+        if (tracker_.reserved() < slots() || tracker_.reserved(txid)) {
             // Validation is behind: kept, in order, for when it has room.
             waiting_.push_back({value.tx, value.peer});
             tracker_.hold(txid);
@@ -825,7 +984,9 @@ private:
         }
         // Behind by more than is kept: the transaction is not, but its
         // announcement is, until validation has room again.
-        if ( ! tracker_.park(value.peer, txid)) {
+        // An immediate retry would reserve each new slot ahead of the
+        // incoming burst. Use the tracker's existing wakeup to let it drain.
+        if ( ! tracker_.park(value.peer, txid, now + tx_request_tracker::retry_delay)) {
             spdlog::debug("[tx_relay] Transaction {} from peer {} dropped: validation is full "
                 "and the peer is at its announcement bound", encode_hash(txid), value.peer);
         }
@@ -877,7 +1038,7 @@ private:
         } else if (rejected(value.result)) {
             rejects_.insert(txid);
         }
-        feed(now);
+        feed();
     }
 
     // BCHN, TX_MISSING_INPUTS: rejected with a rejected parent; otherwise its
@@ -916,7 +1077,7 @@ private:
     // Give released children the next available slots even under sustained
     // input. Keep each retry until admission accepts it. The next verdict
     // drives another attempt if the channel is full.
-    void feed(tx_request_tracker::time_point now) {
+    void feed() {
         while (auto next = orphans_.next_ready()) {
             auto const txid = next->tx->hash();
             if ( ! admission_.try_send(std::move(*next))) {
@@ -927,10 +1088,6 @@ private:
         }
         while ( ! waiting_.empty() && admission_.try_send(tx_admission(waiting_.front()))) {
             waiting_.pop_front();
-        }
-        // And with room to keep what arrives, what was parked is asked again.
-        if (waiting_.size() < tx_waiting_capacity && tracker_.parked() > 0) {
-            tracker_.unpark(now);
         }
     }
 
@@ -948,6 +1105,7 @@ private:
         if ( ! peers_.contains(peer)) {
             forget_stopped_peers();
             peers_[peer].session = session;
+            tracker_.connected(peer, session->is_outbound());
         }
     }
 

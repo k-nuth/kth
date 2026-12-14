@@ -63,7 +63,7 @@ tracker::time_point const t0 = tracker::time_point{} + 1h;
 
 // Whom each request goes to, as {peer, txids}, sorted by peer.
 std::vector<tracker::request> due(tracker& requests, tracker::time_point now) {
-    auto out = requests.take_requests(now).asked;
+    auto out = requests.take_requests(now, tx_waiting_capacity).asked;
     std::sort(out.begin(), out.end(), [](auto const& a, auto const& b) { return a.peer < b.peer; });
     return out;
 }
@@ -108,7 +108,7 @@ TEST_CASE("tx request tracker: an unanswered request passes to the next announce
     REQUIRE(requests.announced(2, true, tx, t0));
     REQUIRE(asked(due(requests, t0), 1, tx));
 
-    REQUIRE(requests.next_wakeup() == t0 + tracker::request_interval);
+    REQUIRE(requests.next_wakeup(tx_waiting_capacity) == t0 + tracker::reservation_interval);
     CHECK(due(requests, t0 + tracker::request_interval - 1ms).empty());
     auto const next = due(requests, t0 + tracker::request_interval);
     CHECK(asked(next, 2, tx));
@@ -151,7 +151,7 @@ TEST_CASE("tx request tracker: when every announcer failed, the transaction is f
 
     CHECK_FALSE(requests.tracking(tx));
     CHECK(requests.announcements(1) == 0u);
-    CHECK_FALSE(requests.next_wakeup().has_value());
+    CHECK_FALSE(requests.next_wakeup(tx_waiting_capacity).has_value());
 
     // A later announcement starts over.
     REQUIRE(requests.announced(1, true, tx, t0 + 1s));
@@ -164,7 +164,7 @@ TEST_CASE("tx request tracker: outbound peers are asked first, the others after 
     auto const tx = txid_of(6);
     REQUIRE(requests.announced(1, false, tx, t0));
     CHECK(due(requests, t0).empty());
-    REQUIRE(requests.next_wakeup() == t0 + tracker::nonpreferred_delay);
+    REQUIRE(requests.next_wakeup(tx_waiting_capacity) == t0 + tracker::nonpreferred_delay);
 
     // An outbound announcement made later is still due first.
     REQUIRE(requests.announced(2, true, tx, t0 + 1s));
@@ -237,7 +237,7 @@ TEST_CASE("tx request tracker: what expires is reported, so what was not sent is
     REQUIRE(asked(due(requests, t0), 1, tx));
     CHECK(requests.requested_from(1, tx));
 
-    auto const later = requests.take_requests(t0 + tracker::request_interval);
+    auto const later = requests.take_requests(t0 + tracker::request_interval, tx_waiting_capacity);
     REQUIRE(later.expired.size() == 1u);
     CHECK(later.expired[0].peer == 1u);
     CHECK(later.expired[0].txids == hash_list{tx});
@@ -261,12 +261,12 @@ TEST_CASE("tx request tracker: what waits to be sent is only what is still asked
     CHECK(requests.unsent(1) == 0u);
 
     // Taken counts as sent: its deadline still runs, nothing waits.
-    (void)requests.take_requests(t0 + tracker::request_interval);
+    (void)requests.take_requests(t0 + tracker::request_interval, tx_waiting_capacity);
     CHECK(requests.unsent(1) == 0u);
     CHECK(requests.in_flight(1) == 0u);
 }
 
-TEST_CASE("tx request tracker: a parked delivery is kept and asked again when unparked",
+TEST_CASE("tx request tracker: a parked delivery is asked for only when a slot opens",
           "[tx_relay][tracker]") {
     tracker requests;
     auto const tx = txid_of(12);
@@ -275,31 +275,323 @@ TEST_CASE("tx request tracker: a parked delivery is kept and asked again when un
 
     // Delivered, and nothing could take it. Its only announcer is kept.
     requests.received(1, tx);
-    REQUIRE(requests.park(1, tx));
+    REQUIRE(requests.park(1, tx, t0 + 50ms));
     CHECK(requests.tracking(tx));
-    CHECK(requests.parked() == 1u);
+    CHECK(requests.next_wakeup(1) == t0 + 50ms);
+    CHECK(requests.take_requests(t0 + 49ms, 1).asked.empty());
+    CHECK_FALSE(requests.next_wakeup(0));
     CHECK(requests.in_flight(1) == 0u);
-    CHECK(due(requests, t0 + 1h).empty());
-
-    requests.unpark(t0 + 1h);
-    CHECK(requests.parked() == 0u);
+    CHECK(requests.take_requests(t0 + 1h, 0).asked.empty());
     CHECK(asked(due(requests, t0 + 1h), 1, tx));
 }
 
 TEST_CASE("tx request tracker: an unannounced delivery parks as its sender's announcement, within its bound",
           "[tx_relay][tracker]") {
     tracker requests;
-    REQUIRE(requests.park(1, txid_of(13)));
+    REQUIRE(requests.park(1, txid_of(13), t0));
     CHECK(requests.announcements(1) == 1u);
-    requests.unpark(t0);
     CHECK(asked(due(requests, t0), 1, txid_of(13)));
 
     for (uint32_t i = 1; i < tracker::max_peer_announcements; ++i) {
         REQUIRE(requests.announced(2, true, txid_of(2'000'000 + i), t0));
     }
-    REQUIRE(requests.park(2, txid_of(14)));
-    CHECK_FALSE(requests.park(2, txid_of(15)));
+    REQUIRE(requests.park(2, txid_of(14), t0));
+    CHECK_FALSE(requests.park(2, txid_of(15), t0));
     CHECK_FALSE(requests.tracking(txid_of(15)));
+}
+
+TEST_CASE("tx request tracker: one reservation follows the txid through failover",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    auto const tx = txid_of(19);
+    auto const other = txid_of(18);
+    for (uint64_t peer = 1; peer <= 3; ++peer) {
+        REQUIRE(requests.announced(peer, true, tx, t0));
+    }
+    REQUIRE(asked(requests.take_requests(t0, 1).asked, 1, tx));
+    REQUIRE(requests.announced(4, true, other, t0));
+    CHECK(requests.reserved() == 1u);
+    CHECK(requests.next_wakeup(1) == t0 + tracker::reservation_interval);
+    CHECK(requests.take_requests(t0, 1).asked.empty());
+
+    requests.not_found(1, tx);
+    CHECK(requests.reserved() == 1u);
+    CHECK(requests.next_wakeup(1) == t0);
+    auto const second = requests.take_requests(t0, 1);
+    REQUIRE(second.asked.size() == 1u);
+    CHECK(asked(second.asked, 2, tx));
+    requests.disconnected(2);
+    CHECK(requests.reserved() == 1u);
+    auto const third = requests.take_requests(t0, 1);
+    REQUIRE(third.asked.size() == 1u);
+    CHECK(asked(third.asked, 3, tx));
+
+    SECTION("the last timeout frees the slot in the same dispatch") {
+        auto const after = requests.take_requests(t0 + tracker::request_interval, 1);
+        CHECK(asked(after.expired, 3, tx));
+        CHECK(asked(after.asked, 4, other));
+        CHECK_FALSE(requests.tracking(tx));
+    }
+    SECTION("a late copy from another peer cancels the unsent request") {
+        requests.hold(tx);
+        CHECK(requests.unsent(3) == 0u);
+        CHECK(requests.in_flight(3) == 0u);
+        CHECK(requests.reserved() == 0u);
+        CHECK(asked(requests.take_requests(t0, 1).asked, 4, other));
+    }
+    CHECK(requests.reserved() == 1u);
+    requests.forget(other);
+    CHECK(requests.reserved() == 0u);
+    CHECK_FALSE(requests.next_wakeup(1));
+}
+
+TEST_CASE("tx request tracker: one silent peer cannot reserve every waiting slot",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    requests.connected(1, true);
+    for (uint32_t i = 0; i < tx_waiting_capacity; ++i) {
+        REQUIRE(requests.announced(1, true, txid_of(i), t0));
+    }
+    auto const first = due(requests, t0);
+    REQUIRE(first.size() == 1u);
+    REQUIRE_FALSE(first.front().txids.empty());
+    auto const tx = txid_of(900);
+    REQUIRE(requests.announced(2, true, tx, t0));
+    CHECK(asked(due(requests, t0), 2, tx));
+    CHECK(requests.next_wakeup(tx_waiting_capacity) == t0 + tracker::reservation_interval);
+
+    // One response from that peer lets its next request through.
+    requests.hold(first.front().txids.front());
+    auto const more = due(requests, t0);
+    REQUIRE(more.size() == 1u);
+    CHECK(more.front().peer == 1u);
+    CHECK(more.front().txids.size() == 1u);
+    requests.disconnected(1);
+    CHECK(requests.size() == 2u);
+    CHECK(requests.reserved() == 1u);
+}
+
+TEST_CASE("tx request tracker: the inbound budget also covers preferred peers and failover",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    requests.connected(1, false);
+    requests.connected(2, false);
+    requests.connected(3, true);
+    auto const limit = tx_waiting_capacity / 2;
+    for (uint32_t i = 0; i < limit; ++i) {
+        REQUIRE(requests.announced(1 + i % 2, true, txid_of(i), t0));
+    }
+    REQUIRE(due(requests, t0).size() == 2u);
+    REQUIRE(requests.reserved() == limit);
+
+    // A later outbound offer of the same id must still wake the owner.
+    auto const tx = txid_of(999);
+    REQUIRE(requests.announced(1, true, tx, t0));
+    REQUIRE(requests.announced(3, true, tx, t0 + 1s));
+    CHECK(requests.next_wakeup(tx_waiting_capacity) == t0 + 1s);
+    CHECK(asked(due(requests, t0 + 1s), 3, tx));
+    CHECK(requests.reserved() == limit + 1);
+
+    // A failed outbound request must not lend its slot to the full group.
+    requests.not_found(3, tx);
+    CHECK(due(requests, t0 + 1s).empty());
+    CHECK(requests.reserved() == limit);
+    CHECK(requests.next_wakeup(tx_waiting_capacity) == t0 + tracker::reservation_interval);
+    requests.hold(txid_of(0));
+    CHECK(asked(due(requests, t0 + 1s), 1, tx));
+    CHECK(requests.reserved() == limit);
+    requests.disconnected(1);
+    requests.disconnected(2);
+    CHECK(requests.reserved() == 0u);
+    CHECK_FALSE(requests.next_wakeup(tx_waiting_capacity).has_value());
+}
+
+TEST_CASE("tx request tracker: two silent sources cannot keep a third from making progress",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    requests.connected(1, true);
+    for (uint32_t i = 0; i < 2 * tx_waiting_capacity; ++i) {
+        REQUIRE(requests.announced(1 + i % 2, true, txid_of(i), t0));
+    }
+    REQUIRE(due(requests, t0).size() == 2u);
+    REQUIRE(requests.reserved() == tx_waiting_capacity);
+    auto const live = txid_of(999);
+    REQUIRE(requests.announced(3, true, live, t0 + 1s));
+    CHECK(due(requests, t0 + 1999ms).empty());
+    CHECK(requests.next_wakeup(tx_waiting_capacity) == t0 + 2s);
+
+    auto const next = requests.take_requests(t0 + 2s, tx_waiting_capacity);
+    CHECK(asked(next.asked, 3, live));
+    CHECK(next.expired.empty());
+    CHECK(requests.reserved() == 1u);
+    CHECK(requests.in_flight(1) + requests.in_flight(2) == tx_waiting_capacity);
+    requests.hold(live);
+    CHECK(requests.next_wakeup(tx_waiting_capacity) == t0 + tracker::request_interval);
+}
+
+TEST_CASE("tx request tracker: a slow reply loses its slot but retains its request deadline",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    auto const old = txid_of(42);
+    auto const fresh = txid_of(43);
+    REQUIRE(requests.announced(1, true, old, t0));
+    REQUIRE(requests.announced(2, true, old, t0));
+    REQUIRE(asked(requests.take_requests(t0, 1).asked, 1, old));
+    REQUIRE(requests.announced(3, true, fresh, t0 + 1s));
+    REQUIRE(asked(requests.take_requests(t0 + 2s, 1).asked, 3, fresh));
+    CHECK(requests.requested_from(1, old));
+    CHECK_FALSE(requests.reserved(old));
+    CHECK(requests.reserved(fresh));
+
+    SECTION("a late delivery cannot release another transaction's slot") {
+        requests.hold(old);
+        CHECK(requests.reserved() == 1u);
+        CHECK(requests.reserved(fresh));
+        CHECK(requests.in_flight(1) == 0u);
+        requests.forget(fresh);
+        CHECK_FALSE(requests.next_wakeup(1));
+    }
+    SECTION("late delivery when full is parked and requested once there is room") {
+        REQUIRE(requests.park(1, old, t0 + 2050ms));
+        CHECK_FALSE(requests.requested_from(1, old));
+        CHECK(requests.take_requests(t0 + 2050ms, 1).asked.empty());
+        requests.hold(fresh);
+        CHECK(requests.take_requests(t0 + 2050ms, 0).asked.empty());
+        auto const retry = requests.take_requests(t0 + 2050ms, 1);
+        CHECK(retry.asked.size() == 1u);
+        CHECK(requests.reserved(old));
+        requests.hold(old);
+        CHECK(requests.reserved() == 0u);
+        CHECK_FALSE(requests.next_wakeup(1));
+    }
+    SECTION("timeout is processed even when all slots are occupied") {
+        requests.hold(fresh);
+        auto const deadline = t0 + tracker::request_interval;
+        CHECK(requests.take_requests(deadline - 1ms, 0).expired.empty());
+        auto const timeout = requests.take_requests(deadline, 0);
+        CHECK(asked(timeout.expired, 1, old));
+        CHECK(timeout.asked.empty());
+        CHECK_FALSE(requests.next_wakeup(0));
+        CHECK(asked(requests.take_requests(deadline, 1).asked, 2, old));
+    }
+}
+
+TEST_CASE("tx request tracker: early failover does not extend the reservation",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    auto const tx = txid_of(17);
+    REQUIRE(requests.announced(1, true, tx, t0));
+    REQUIRE(requests.announced(2, true, tx, t0));
+    REQUIRE(asked(requests.take_requests(t0, 1).asked, 1, tx));
+    requests.not_found(1, tx);
+    REQUIRE(asked(requests.take_requests(t0 + 1s, 1).asked, 2, tx));
+    REQUIRE(requests.next_wakeup(1) == t0 + 2s);
+    CHECK(requests.take_requests(t0 + 2s, 1).asked.empty());
+    CHECK(requests.reserved() == 0u);
+    CHECK(requests.requested_from(2, tx));
+    CHECK(requests.next_wakeup(1) == t0 + 1s + tracker::request_interval);
+    requests.disconnected(2);
+    CHECK_FALSE(requests.next_wakeup(1));
+}
+
+TEST_CASE("tx request tracker: the last reply cannot strand deferred inventory",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    requests.connected(1, true);
+    hash_list ids;
+    for (uint32_t i = 0; i < 2 * tx_waiting_capacity; ++i) {
+        ids.push_back(txid_of(i));
+        REQUIRE(requests.announced(1, true, ids.back(), t0));
+    }
+    std::ranges::sort(ids);
+    auto const first = due(requests, t0);
+    REQUIRE(first.size() == 1u);
+    // All replies arrive while no fresh request fits. The peer then
+    // disowns everything except the last id in its deferred queue.
+    for (auto const& txid : first.front().txids) {
+        requests.hold(txid);
+    }
+    for (auto const& txid : ids) {
+        if (txid != ids.back()) {
+            requests.not_found(1, txid);
+        }
+    }
+    CHECK(asked(due(requests, t0), 1, ids.back()));
+}
+
+TEST_CASE("tx request tracker: choosing a preferred source frees the next deferred offer",
+          "[tx_relay][tracker][credits][promoted_offer]") {
+    tracker requests;
+    requests.connected(1, true);
+    requests.connected(2, true);
+    constexpr auto limit = tx_waiting_capacity / 2;
+    hash_list ids;
+    for (uint32_t i = 0; i < limit + 2; ++i) {
+        ids.push_back(txid_of(i));
+        REQUIRE(requests.announced(1, false, ids.back(), t0));
+    }
+    std::ranges::sort(ids);
+    auto const now = t0 + tracker::nonpreferred_delay;
+    auto const first = due(requests, now);
+    REQUIRE(requests.in_flight(1) == limit);
+    REQUIRE(asked(first, 1, ids.front()));
+
+    // The freed slot promotes the first deferred id. Peer 2 wins that
+    // request, so peer 1 can serve the second id in the same dispatch.
+    requests.not_found(1, ids.front());
+    REQUIRE(requests.announced(2, true, ids[limit], now));
+    auto const next = due(requests, now);
+    REQUIRE(asked(next, 2, ids[limit]));
+    CHECK(asked(next, 1, ids.back()));
+    CHECK(requests.in_flight(1) == limit);
+    CHECK(requests.reserved() == limit + 1);
+}
+
+TEST_CASE("tx request tracker: a saturated backup waits for a free peer slot",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    requests.connected(1, true);
+    auto const limit = tx_waiting_capacity / 2;
+    for (uint32_t i = 0; i <= limit; ++i) {
+        REQUIRE(requests.announced(1, true, txid_of(i), t0));
+    }
+    REQUIRE_FALSE(due(requests, t0).empty());
+    auto const tx = txid_of(limit);
+    REQUIRE_FALSE(requests.requested_from(1, tx));
+    REQUIRE(requests.announced(2, true, tx, t0));
+    REQUIRE(asked(due(requests, t0), 2, tx));
+    requests.not_found(2, tx);
+    CHECK(due(requests, t0).empty());
+    CHECK(requests.in_flight(1) == limit);
+    CHECK(requests.reserved() == limit);
+    CHECK(requests.next_wakeup(tx_waiting_capacity) == t0 + tracker::reservation_interval);
+    requests.hold(txid_of(0));
+    CHECK(asked(due(requests, t0), 1, tx));
+    CHECK(requests.in_flight(1) == limit);
+    CHECK(requests.reserved() == limit);
+    requests.hold(tx);
+    requests.disconnected(1);
+    CHECK(requests.reserved() == 0u);
+}
+
+TEST_CASE("tx request tracker: inbound reservations share the remaining waiting room",
+          "[tx_relay][tracker][credits]") {
+    tracker requests;
+    requests.connected(1, false);
+    requests.connected(2, true);
+    for (uint32_t i = 0; i < 4; ++i) {
+        REQUIRE(requests.announced(1, true, txid_of(i), t0));
+    }
+    REQUIRE_FALSE(requests.take_requests(t0, 4).asked.empty());
+    CHECK(requests.reserved() == 2u);
+    CHECK(requests.next_wakeup(4) == t0 + tracker::reservation_interval);
+    auto const tx = txid_of(10);
+    REQUIRE(requests.announced(2, true, tx, t0 + 1s));
+    CHECK(asked(requests.take_requests(t0 + 1s, 4).asked, 2, tx));
+    CHECK(requests.reserved() == 3u);
+    CHECK(requests.next_wakeup(6) == t0);
+    CHECK_FALSE(requests.take_requests(t0 + 1s, 6).asked.empty());
+    CHECK(requests.reserved() == 4u);
 }
 
 TEST_CASE("recent rejects: kept until the tip moves, and bounded", "[tx_relay][rejects]") {
@@ -661,27 +953,99 @@ TEST_CASE("tx relay: a delivery kept for validation is asked of nobody, and vali
     CHECK(admission_holds(rig, extra->hash()));
 }
 
-TEST_CASE("tx relay: a delivery past what is kept is asked for again when validation has room",
-          "[tx_relay][owner][admission]") {
-    // Its only announcer delivered it while validation and the waiting room
-    // were full. Not lost: asked again of that peer once there is room.
+TEST_CASE("tx relay: rotating inbound sessions leave room for outbound inventory",
+          "[tx_relay][owner][credits]") {
+    auto clock = tracker::clock::now();
+    relay_rig rig;
+    rig.clock = [&clock] { return clock; };
+    auto live = connect(rig.ioc, rig.config, 10);
+    rig.start(false);
+
+    for (uint32_t round = 0; round < 2; ++round) {
+        auto const first = 1u + 2 * round;
+        for (auto id : {first, first + 1}) {
+            auto session = std::make_shared<network::peer_session>(
+                ::asio::ip::tcp::socket(rig.ioc), rig.config, true);
+            session->set_nonce(id);
+            make_preferred(session);
+            hash_list inventory;
+            for (uint32_t i = 0; i < tx_waiting_capacity / 2; ++i) {
+                inventory.push_back(txid_of(id * 1000 + i));
+            }
+            rig.submit(tx_announced{session, std::move(inventory)});
+        }
+        clock += tracker::nonpreferred_delay;
+        rig.submit(tx_not_found{99, {}});
+        auto const tx = txid_of(9000 + round);
+        rig.submit(tx_announced{live.session, {tx}});
+        CHECK(contains(read_requests(rig.ioc, live, 200ms, round + 1), tx));
+        rig.submit(tx_peer_gone{first});
+        rig.submit(tx_peer_gone{first + 1});
+    }
+}
+
+TEST_CASE("tx relay: a delivery can use a reservation expiring on the same wakeup",
+          "[tx_relay][owner][admission][credits]") {
+    auto clock = tracker::clock::now();
+    relay_rig rig;
+    rig.clock = [&clock] { return clock; };
+    auto peer = connect(rig.ioc, rig.config, 1);
+    rig.start(false);
+    for (uint32_t i = 0; i < tx_admission_capacity + tx_waiting_capacity - 1; ++i) {
+        rig.submit(tx_received{2, make_tx(1000 + i)});
+    }
+    auto const pending = make_tx(901);
+    rig.submit(tx_announced{peer.session, {pending->hash()}});
+    REQUIRE(contains(read_requests(rig.ioc, peer, 2s), pending->hash()));
+
+    // The command wakes the owner before the timer has run.
+    clock += tracker::reservation_interval;
+    auto const delivery = make_tx(902);
+    rig.submit(tx_received{1, delivery, peer.session});
+    for (size_t i = 0; i < tx_waiting_capacity; ++i) {
+        (void)admit_one(rig);
+    }
+    CHECK(admission_holds(rig, delivery->hash()));
+}
+
+TEST_CASE("tx relay: one free slot requests just one transaction and protects its reply",
+          "[tx_relay][owner][admission][credits]") {
     relay_rig rig;
     auto peer = connect(rig.ioc, rig.config, 1);
     rig.start(false);
     for (uint32_t i = 0; i < tx_admission_capacity + tx_waiting_capacity; ++i) {
         rig.submit(tx_received{2, make_tx(1000 + i)});
     }
-
-    auto const tx = make_tx(999);
-    rig.submit(tx_announced{peer.session, {tx->hash()}});
-    REQUIRE(contains(read_requests(rig.ioc, peer, 2s), tx->hash()));
-    rig.submit(tx_received{1, tx});
-    CHECK(read_requests(rig.ioc, peer, 200ms, 2).size() == 1u);
-
+    auto const first = make_tx(901);
+    auto const second = make_tx(902);
+    SECTION("deliveries that could not be kept") {
+        rig.submit(tx_received{1, first, peer.session});
+        rig.submit(tx_received{1, second, peer.session});
+    }
+    SECTION("inventory while full") {
+        rig.submit(tx_announced{peer.session, {first->hash(), second->hash()}});
+    }
+    CHECK(read_requests(rig.ioc, peer, 100ms).empty());
     (void)admit_one(rig);
-    auto const requests = read_requests(rig.ioc, peer, 2s, 2);
-    REQUIRE(requests.size() == 2u);
-    CHECK(std::find(requests[1].begin(), requests[1].end(), tx->hash()) != requests[1].end());
+    auto const sent = read_requests(rig.ioc, peer, 2s);
+    REQUIRE(sent.size() == 1u);
+    REQUIRE(sent.front().size() == 1u);
+    auto const asked_first = sent.front().front() == first->hash();
+    auto const reply = asked_first ? first : second;
+    auto const pending = asked_first ? second : first;
+    REQUIRE(sent.front().front() == reply->hash());
+
+    // An unsolicited transaction cannot take the reserved place.
+    rig.submit(tx_received{2, make_tx(903)});
+    rig.submit(tx_received{1, reply});
+    (void)admit_one(rig);
+    auto const next = read_requests(rig.ioc, peer, 2s, 2);
+    REQUIRE(next.size() == 2u);
+    CHECK(next.back() == hash_list{pending->hash()});
+    for (size_t i = 1; i < tx_waiting_capacity; ++i) {
+        (void)admit_one(rig);
+    }
+    CHECK(admission_holds(rig, reply->hash()));
 }
 
 TEST_CASE("tx relay: what expires before its getdata leaves is not sent, and asked again once",
