@@ -839,6 +839,64 @@ TEST_CASE("tx orphanage: bounded, what expired is swept, and a peer's go with it
     CHECK(orphans.contains(make_child(98, {parent})->hash()));
 }
 
+TEST_CASE("tx orphanage: random eviction spares a child whose parent arrived",
+          "[tx_relay][orphans]") {
+    tx_orphanage orphans([](size_t) { return size_t{0}; });
+    auto const parent = make_tx(1)->hash();
+    auto const child = make_child(2, {parent});
+    REQUIRE(orphans.add(child, 1, o0));
+    orphans.parent_admitted(parent);
+
+    auto const missing = make_tx(3)->hash();
+    for (uint32_t i = 0; i <= tx_orphanage::capacity; ++i) {
+        REQUIRE(orphans.add(make_child(100 + i, {missing}), 2, o0));
+    }
+    CHECK(orphans.size() == tx_orphanage::capacity + 1);
+    CHECK_FALSE(orphans.contains(make_child(100, {missing})->hash()));
+    REQUIRE(orphans.next_ready());
+    CHECK(orphans.next_ready()->tx->hash() == child->hash());
+}
+
+TEST_CASE("tx orphanage: overflow competes for space but remembers its parent",
+          "[tx_relay][orphans]") {
+    tx_orphanage orphans([](size_t) { return size_t{0}; });
+    auto const parent = make_tx(1)->hash();
+    auto const other = make_tx(2)->hash();
+    for (uint32_t i = 0; i < tx_orphanage::capacity; ++i) {
+        REQUIRE(orphans.add(make_child(100 + i, {parent}), 1, o0));
+    }
+    orphans.parent_admitted(parent);
+    auto const overflow = make_child(3, {parent, other});
+    REQUIRE(orphans.add(overflow, 2, o0));
+    orphans.parent_admitted(other);
+    orphans.parent_admitted(parent);
+    REQUIRE(orphans.ready() == tx_orphanage::capacity);
+    REQUIRE(orphans.size() == tx_orphanage::capacity + 1);
+
+    SECTION("a free slot promotes the child exactly once without a new announcement") {
+        auto const first = orphans.next_ready();
+        REQUIRE(first);
+        orphans.erase(first->tx->hash());
+        CHECK(orphans.ready() == tx_orphanage::capacity);
+        orphans.erase_for_peer(1);
+        REQUIRE(orphans.next_ready());
+        CHECK(orphans.next_ready()->tx->hash() == overflow->hash());
+        orphans.erase(overflow->hash());
+        CHECK_FALSE(orphans.next_ready());
+    }
+
+    SECTION("the overflow can be evicted without leaving a stale retry") {
+        auto const missing = make_tx(4)->hash();
+        for (uint32_t i = 0; i < tx_orphanage::capacity; ++i) {
+            REQUIRE(orphans.add(make_child(200 + i, {missing}), 3, o0));
+        }
+        CHECK(orphans.size() == 2 * tx_orphanage::capacity);
+        CHECK_FALSE(orphans.contains(overflow->hash()));
+        orphans.erase_for_peer(1);
+        CHECK_FALSE(orphans.next_ready());
+    }
+}
+
 TEST_CASE("tx relay: an orphan's parent is asked of its sender, and the orphan validated again when it arrives",
           "[tx_relay][owner][orphans]") {
     relay_rig rig;
@@ -957,11 +1015,24 @@ TEST_CASE("tx relay: an orphan ready while validation is full is validated when 
     for (uint32_t i = 0; i < tx_admission_capacity; ++i) {
         rig.submit(tx_received{2, make_tx(2000 + i)});
     }
-    rig.submit(tx_admitted{parent, 2, error::success});
-    REQUIRE_FALSE(admission_holds(rig, child->hash()));
-
-    (void)admit_one(rig);
+    auto const fresh = make_tx(3000);
+    SECTION("the child precedes a queued arrival") {
+        rig.submit(tx_received{2, fresh});
+        rig.submit(tx_admitted{parent, 2, error::success});
+        REQUIRE_FALSE(admission_holds(rig, child->hash()));
+        (void)admit_one(rig);
+    }
+    SECTION("a new arrival cannot take a slot freed before the verdict") {
+        rig.submit(tx_admitted{parent, 2, error::success});
+        auto const in_flight = rig.admission.try_receive(ec);
+        REQUIRE(in_flight);
+        rig.submit(tx_received{2, fresh});
+        rig.submit(tx_admitted{in_flight->tx, in_flight->peer, error::success});
+    }
     CHECK(admission_holds(rig, child->hash()));
+    CHECK_FALSE(admission_holds(rig, fresh->hash()));
+    (void)admit_one(rig);
+    CHECK(admission_holds(rig, fresh->hash()));
 }
 
 // -----------------------------------------------------------------------------

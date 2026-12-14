@@ -256,14 +256,15 @@ struct tx_admission {
 };
 
 /// Transactions validation could not judge because inputs were missing,
-/// kept until a parent reaches the mempool (BCHN TxOrphanage). Bounded:
-/// what expires is swept, and past the capacity one is dropped at random.
+/// kept until a parent reaches the mempool (BCHN TxOrphanage). Waiting
+/// orphans and retries protected from random eviction each have their own
+/// budget of at most `capacity` transactions.
 class tx_orphanage {
 public:
     using clock = tx_request_tracker::clock;
     using time_point = tx_request_tracker::time_point;
 
-    /// BCHN DEFAULT_MAX_ORPHAN_TRANSACTIONS.
+    /// BCHN DEFAULT_MAX_ORPHAN_TRANSACTIONS. Apply the same bound to retries.
     static constexpr size_t capacity = 100;
     /// BCHN MAX_STANDARD_TX_SIZE: a larger transaction is not kept.
     static constexpr size_t max_transaction_size = 100'000;
@@ -288,7 +289,8 @@ public:
     bool contains(hash_digest const& txid) const;
 
     /// `parent` reached the mempool: what spends it is ready to be validated
-    /// again, in the order it becomes ready.
+    /// again. If the retry queue is full, the child remains eligible for
+    /// eviction until a slot opens. It needs no second notification.
     void parent_admitted(hash_digest const& parent);
 
     /// The first one ready, still kept: erase() it once validation takes it.
@@ -311,20 +313,26 @@ public:
     size_t ready() const { return ready_.size(); }
 
 private:
+    enum class state { waiting, deferred, ready };
+
     struct orphan {
         domain::message::transaction::const_ptr tx;
         uint64_t peer;
         time_point expires;
-        bool ready{false};
+        state status{state::waiting};
     };
 
     void sweep(time_point now);
+    void promote(hash_digest const& txid);
+    void remove_evictable(hash_digest const& txid);
 
     boost::unordered_flat_map<hash_digest, orphan> orphans_;
     // Each kept transaction under every transaction its inputs spend.
     boost::unordered_flat_map<hash_digest, boost::unordered_flat_set<hash_digest>> by_parent_;
-    // What is kept, for a uniform pick.
-    std::vector<hash_digest> order_;
+    // A uniform pick over waiting and deferred children only. deferred_
+    // indexes a subset of evictable_ in notification order, with no extra budget.
+    std::vector<hash_digest> evictable_;
+    std::deque<hash_digest> deferred_;
     std::deque<hash_digest> ready_;
     time_point next_sweep_{};
     pick_fn pick_;

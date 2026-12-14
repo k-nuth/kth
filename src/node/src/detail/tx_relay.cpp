@@ -374,11 +374,11 @@ bool tx_orphanage::add(domain::message::transaction::const_ptr tx, uint64_t peer
         by_parent_[input.previous_output().hash()].insert(txid);
     }
     orphans_.emplace(txid, orphan{std::move(tx), peer, now + expire_time});
-    order_.push_back(txid);
+    evictable_.push_back(txid);
 
     sweep(now);
-    while (orphans_.size() > capacity) {
-        auto const victim = order_[pick_(order_.size())];
+    while (evictable_.size() > capacity) {
+        auto const victim = evictable_[pick_(evictable_.size())];
         erase(victim);
     }
     return true;
@@ -395,11 +395,28 @@ void tx_orphanage::parent_admitted(hash_digest const& parent) {
     }
     for (auto const& child : it->second) {
         auto& item = orphans_.at(child);
-        if ( ! item.ready) {
-            item.ready = true;
-            ready_.push_back(child);
+        if (item.status != state::waiting) {
+            continue;
+        }
+        if (ready_.size() < capacity) {
+            promote(child);
+        } else {
+            item.status = state::deferred;
+            deferred_.push_back(child);
         }
     }
+}
+
+void tx_orphanage::remove_evictable(hash_digest const& txid) {
+    auto const at = std::ranges::find(evictable_, txid);
+    *at = evictable_.back();
+    evictable_.pop_back();
+}
+
+void tx_orphanage::promote(hash_digest const& txid) {
+    remove_evictable(txid);
+    orphans_.at(txid).status = state::ready;
+    ready_.push_back(txid);
 }
 
 std::optional<tx_admission> tx_orphanage::next_ready() const {
@@ -425,14 +442,19 @@ void tx_orphanage::erase(hash_digest const& txid) {
             by_parent_.erase(parent);
         }
     }
-    if (it->second.ready) {
+    if (it->second.status == state::ready) {
         std::erase(ready_, txid);
+        if ( ! deferred_.empty()) {
+            promote(deferred_.front());
+            deferred_.pop_front();
+        }
+    } else {
+        remove_evictable(txid);
+        if (it->second.status == state::deferred) {
+            std::erase(deferred_, txid);
+        }
     }
     orphans_.erase(it);
-
-    auto const at = std::ranges::find(order_, txid);
-    *at = order_.back();
-    order_.pop_back();
 }
 
 void tx_orphanage::erase_for_peer(uint64_t peer) {
@@ -790,7 +812,8 @@ private:
         if (tracker_.held(txid)) {
             return;                                 // a copy is being validated
         }
-        if (waiting_.empty() && admission_.try_send(tx_admission{value.tx, value.peer})) {
+        // A slot can open before we receive the corresponding verdict.
+        if (orphans_.ready() == 0 && waiting_.empty() && admission_.try_send(tx_admission{value.tx, value.peer})) {
             tracker_.hold(txid);
             return;
         }
@@ -890,22 +913,20 @@ private:
         }
     }
 
-    // Validation took one: what waits goes next, in order, then the orphans
-    // whose parent arrived. Each is taken from its place only once validation
-    // has it: what does not fit stays, and goes at the next answer.
+    // Give released children the next available slots even under sustained
+    // input. Keep each retry until admission accepts it. The next verdict
+    // drives another attempt if the channel is full.
     void feed(tx_request_tracker::time_point now) {
+        while (auto next = orphans_.next_ready()) {
+            auto const txid = next->tx->hash();
+            if ( ! admission_.try_send(std::move(*next))) {
+                return;
+            }
+            orphans_.erase(txid);
+            tracker_.hold(txid);
+        }
         while ( ! waiting_.empty() && admission_.try_send(tx_admission(waiting_.front()))) {
             waiting_.pop_front();
-        }
-        if (waiting_.empty()) {
-            while (auto next = orphans_.next_ready()) {
-                auto const txid = next->tx->hash();
-                if ( ! admission_.try_send(std::move(*next))) {
-                    break;
-                }
-                orphans_.erase(txid);
-                tracker_.hold(txid);
-            }
         }
         // And with room to keep what arrives, what was parked is asked again.
         if (waiting_.size() < tx_waiting_capacity && tracker_.parked() > 0) {
