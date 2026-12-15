@@ -78,8 +78,17 @@ std::expected<request, request_error> parse_request(std::string_view body) {
     if (params_read != simdjson::SUCCESS && params_read != simdjson::NO_SUCH_FIELD) {
         return parse_error();
     }
-    if (params_read == simdjson::SUCCESS && ! copy_raw(params, req.params)) {
-        return parse_error();
+    if (params_read == simdjson::SUCCESS) {
+        // Null params are omitted params, for every method: clients built on
+        // rust-jsonrpc, such as Rostrum, send "params":null for a call without
+        // arguments. is_null() reads the whole token, so nope, nul or nullx is
+        // not null; it refuses such a token without moving past it, and the
+        // token is kept for the method to check.
+        bool is_null = false;
+        auto const null_read = params.is_null().get(is_null);
+        if ((null_read != simdjson::SUCCESS || ! is_null) && ! copy_raw(params, req.params)) {
+            return parse_error();
+        }
     }
 
     return req;

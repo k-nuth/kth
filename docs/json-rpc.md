@@ -79,6 +79,10 @@ curl --user myuser:mypass -H 'content-type: application/json' \
 Responses use the Bitcoin envelope `{"result":..., "error":..., "id":...}`. Error
 codes follow Bitcoin Core (`-32700` parse error, `-32601` method not found, ...).
 
+`params` may be omitted. `"params":null` is taken as omitted params by every
+method: clients built on rust-jsonrpc, such as Rostrum, send it for a call
+without arguments.
+
 ### Batches
 
 A body that is a JSON array of request objects is a batch. Every member runs, in
