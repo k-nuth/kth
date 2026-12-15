@@ -402,13 +402,16 @@ struct relay_rig {
             }), ::asio::use_future);
         if (admitting) {
             admitter = ::asio::co_spawn(ioc, tx_admission_task(admission,
-                [this](domain::message::transaction::const_ptr tx) -> ::asio::awaitable<code> {
+                [this](domain::message::transaction::const_ptr tx) -> awaitable_expected<blockchain::pending_admission> {
                     submitted.push_back(tx);
                     auto const result = judge ? judge(*tx) : verdict;
                     if ( ! result) {
                         mempool.insert(tx->hash());
                     }
-                    co_return result;
+                    auto reply = std::make_shared<blockchain::admission_reply>(1);
+                    (void)reply->try_send(result ? blockchain::admission_result(std::unexpected(result))
+                                                 : blockchain::admission_result(size_t{1}));
+                    co_return blockchain::pending_admission{std::move(reply), {}};
                 }, channels), ::asio::use_future);
         }
         drain(ioc);
@@ -1171,6 +1174,91 @@ TEST_CASE("tx relay: a block that cannot be read is read at the next ring",
     ring(rig);
     CHECK(rig.reads == 3u);
     CHECK_FALSE(kept_until_parent(rig, parent, child->hash()));
+}
+
+TEST_CASE("tx relay: a second peer reaches admission while the first answer is pending",
+          "[tx_relay][admission][pipeline]") {
+    ::asio::io_context ioc;
+    tx_relay_channels channels;
+    tx_admission_channel admission{tx_admission_capacity};
+    auto const first = make_tx(101);
+    auto const second = make_tx(102);
+    std::vector<domain::message::transaction::const_ptr> queued;
+    auto one = std::make_shared<blockchain::admission_reply>(1);
+    auto two = std::make_shared<blockchain::admission_reply>(1);
+    auto task = ::asio::co_spawn(ioc, tx_admission_task(admission,
+        [&](domain::message::transaction::const_ptr tx) -> awaitable_expected<blockchain::pending_admission> {
+            queued.push_back(tx);
+            co_return blockchain::pending_admission{tx == first ? one : two, {}};
+        }, channels), ::asio::use_future);
+
+    REQUIRE(admission.try_send(tx_admission{first, 1}));
+    drain(ioc);
+    REQUIRE(admission.try_send(tx_admission{second, 2}));
+    drain(ioc);
+    CHECK(queued.size() == 2);
+    REQUIRE(two->try_send(std::unexpected(code(error::invalid_tx_version))));
+    drain(ioc);
+    CHECK(channels.commands.buffered() == 0);
+    REQUIRE(one->try_send(size_t{1}));
+    drain(ioc);
+    admission.close();
+    drain(ioc);
+    REQUIRE(task.wait_for(0s) == std::future_status::ready);
+    task.get();
+    REQUIRE(queued.size() == 2);
+    CHECK(queued[0] == first);
+    CHECK(queued[1] == second);
+    std::error_code ec;
+    auto a = channels.commands.try_receive(ec);
+    auto b = channels.commands.try_receive(ec);
+    REQUIRE(a);
+    REQUIRE(b);
+    auto const& accepted = std::get<tx_admitted>(*a);
+    auto const& rejected = std::get<tx_admitted>(*b);
+    CHECK(accepted.tx == first);
+    CHECK(accepted.peer == 1);
+    CHECK(accepted.result == error::success);
+    CHECK(rejected.tx == second);
+    CHECK(rejected.peer == 2);
+    CHECK(rejected.result == error::invalid_tx_version);
+}
+
+TEST_CASE("tx relay: a full admission window gives back one place per verdict and stops with the chain",
+          "[tx_relay][admission][pipeline][shutdown]") {
+    ::asio::io_context ioc;
+    tx_relay_channels channels;
+    tx_admission_channel admission{tx_admission_capacity};
+    std::stop_source stop;
+    std::vector<std::shared_ptr<blockchain::admission_reply>> replies;
+    auto task = ::asio::co_spawn(ioc, tx_admission_task(admission,
+        [&](domain::message::transaction::const_ptr) -> awaitable_expected<blockchain::pending_admission> {
+            auto& reply = replies.emplace_back(std::make_shared<blockchain::admission_reply>(1));
+            co_return blockchain::pending_admission{reply, stop.get_token()};
+        }, channels), ::asio::use_future);
+    for (uint32_t i = 0; i < tx_admission_window + 1; ++i) {
+        REQUIRE(admission.try_send(tx_admission{make_tx(i), i + 1u}));
+    }
+    drain(ioc);
+    REQUIRE(replies.size() == tx_admission_window);
+    CHECK(admission.buffered() == 1);
+    REQUIRE(replies.front()->try_send(size_t{1}));
+    drain(ioc);
+    REQUIRE(replies.size() == tx_admission_window + 1);
+    CHECK(admission.buffered() == 0);
+    std::error_code ec;
+    auto command = channels.commands.try_receive(ec);
+    REQUIRE(command);
+    CHECK(std::get<tx_admitted>(*command).peer == 1);
+
+    stop.request_stop();
+    drain(ioc);
+    REQUIRE(task.wait_for(0s) == std::future_status::ready);
+    task.get();
+    CHECK(channels.commands.buffered() == 0);
+    for (size_t i = 1; i < replies.size(); ++i) {
+        CHECK_FALSE(replies[i]->try_send(size_t{1}));
+    }
 }
 
 TEST_CASE("tx relay: closing the channel ends both tasks, also before they ever ran",

@@ -58,6 +58,10 @@ struct KB_API transaction_organizer {
     transaction_organizer(prioritized_mutex& mutex, executor_type executor, size_t threads, threadpool& thread_pool, block_chain& chain, settings const& settings);
     virtual ~transaction_organizer();
 
+    /// Queue a live transaction without waiting for its verdict.
+    [[nodiscard]]
+    awaitable_expected<pending_admission> enqueue_transaction(transaction_const_ptr tx) const;
+
     bool start();
     bool stop();
 
@@ -108,6 +112,8 @@ protected:
     void line_failed(std::exception_ptr failure);
 
 private:
+    awaitable_expected<pending_admission> enqueue(admission_request request) const;
+
     // Reception: queues one request for the owner and waits for its answer.
     ::asio::awaitable<admission_result> request_admission(transaction_const_ptr tx,
         admission_kind kind, std::optional<uint64_t> first_seen) const;

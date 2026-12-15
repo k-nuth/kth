@@ -1020,7 +1020,7 @@ private:
         owner.dispatch(now);
     }
 
-    // The admission task ends after the transaction in hand.
+    // Wake admission even if the chain has yet to answer the oldest request.
     admission.close();
     spdlog::debug("[tx_relay] Task ended");
 }
@@ -1068,16 +1068,62 @@ tx_relay_view chain_relay_view(blockchain::block_chain& chain) {
     tx_relay_channels& channels)
 {
     auto const executor = co_await ::asio::this_coro::executor;
+    struct pending_tx {
+        tx_admission source;
+        blockchain::pending_admission verdict;
+    };
+    std::deque<pending_tx> pending;
     while (true) {
-        auto completion = co_await ::asio::experimental::make_select(
-            ::asio::experimental::receive(admission)
-        ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
-        auto& [ec, selected] = completion;
-        if (ec) {
-            break;
+        // Prefer a ready answer, otherwise feed the chain until the window
+        // fills. Never wait for more traffic to deliver a lone verdict.
+        std::error_code ec;
+        std::optional<blockchain::admission_result> answer;
+        std::optional<tx_admission> next;
+        if ( ! pending.empty()) {
+            answer = pending.front().verdict.reply->try_receive(ec);
         }
-        auto const [tx, peer] = std::move(*selected.value<0>());
-        auto const result = co_await submit(tx);
+        bool const room = pending.size() < tx_admission_window;
+        if ( ! answer && room) {
+            next = admission.try_receive(ec);
+        }
+        if ( ! answer && ! next) {
+            if (pending.empty()) {
+                auto event = co_await ::asio::experimental::make_select(
+                    ::asio::experimental::receive(admission)
+                ).async_wait(executor, {}, std::stop_token{}, ::asio::as_tuple(::asio::deferred));
+                auto& [error, selected] = event;
+                if (error) {
+                    break;
+                }
+                next = std::move(*selected.value<0>());
+            } else {
+                auto const& front = pending.front().verdict;
+                auto event = co_await ::asio::experimental::make_select(
+                    ::asio::experimental::receive(*front.reply),
+                    ::asio::experimental::receive(admission).when(room)
+                ).async_wait(executor, {}, front.stop, ::asio::as_tuple(::asio::deferred));
+                auto& [error, selected] = event;
+                if (error) {
+                    break;
+                }
+                if (selected.index == 0) {
+                    answer = std::move(*selected.value<0>());
+                } else {
+                    next = std::move(*selected.value<1>());
+                }
+            }
+        }
+        if (next) {
+            auto queued = co_await submit(next->tx);
+            if ( ! queued) {
+                break;
+            }
+            pending.push_back({std::move(*next), std::move(*queued)});
+            continue;
+        }
+        auto const [tx, peer] = std::move(pending.front().source);
+        pending.pop_front();
+        auto const result = *answer ? code(error::success) : answer->error();
         if (result) {
             spdlog::debug("[tx_relay] Transaction {} not admitted: {}",
                 encode_hash(tx->hash()), result.message());
@@ -1087,6 +1133,9 @@ tx_relay_view chain_relay_view(blockchain::block_chain& chain) {
         if ( ! co_await report(channels, tx_admitted{tx, peer, result, std::move(missing)})) {
             break;
         }
+    }
+    for (auto& item : pending) {
+        item.verdict.reply->close();
     }
     spdlog::debug("[tx_relay] Admission task ended");
 }
