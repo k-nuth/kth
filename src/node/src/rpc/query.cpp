@@ -457,6 +457,9 @@ std::string render_block_verbose(domain::chain::block const& block, block_locati
     if (location.next_block_hash) {
         w.field("nextblockhash", encode_hash(*location.next_block_hash));
     }
+    if (location.shv_root) {
+        w.field("shvroot", encode_hash(*location.shv_root));
+    }
     w.end_object();
     return w.str();
 }
@@ -614,7 +617,8 @@ std::string render_block_header(domain::chain::header const& header,
                                 size_t height, hash_digest const& hash,
                                 int64_t confirmations,
                                 std::optional<chain_progress> progress,
-                                std::optional<int64_t> confirmations_ticks) {
+                                std::optional<int64_t> confirmations_ticks,
+                                std::optional<hash_digest> shv_root) {
     writer w;
     w.begin_object();
     w.field("hash", encode_hash(hash));
@@ -632,6 +636,24 @@ std::string render_block_header(domain::chain::header const& header,
     w.field("time", int64_t(header.timestamp()));
     w.field("bits", encode_base16(header.bits()));
     w.field("nonce", int64_t(header.nonce()));
+    if (shv_root) {
+        w.field("shvroot", encode_hash(*shv_root));
+    }
+    w.end_object();
+    return w.str();
+}
+
+std::string render_shv(domain::chain::header const& header,
+    hash_list const& proof, uint64_t block_height, hash_digest const& target,
+    hash_digest const& commitment_hash, bool to_root) {
+    writer w;
+    w.begin_object();
+    w.key("branch");
+    write_hash_array(w, proof);
+    w.field("header", header_to_hex(header));
+    w.field("blockheight", block_height);
+    w.field(to_root ? "root" : "peak", encode_hash(target));
+    w.field("commitmenthash", encode_hash(commitment_hash));
     w.end_object();
     return w.str();
 }

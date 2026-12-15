@@ -146,6 +146,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     src/detail/header_walk.cpp
     src/detail/header_walk_tasks.cpp
     src/detail/local_admission_tasks.cpp
+    src/detail/shv.cpp
     src/detail/tx_announcements.cpp
     src/detail/tx_relay.cpp
     src/executor/executor.cpp
@@ -299,6 +300,7 @@ set(kth_headers
   include/kth/node/define.hpp
   include/kth/node/settings.hpp
   include/kth/node/full_node.hpp
+  include/kth/node/detail/shv.hpp
   include/kth/node/parser.hpp
 
   # Mining helpers shared by the JSON-RPC server and other template consumers.
@@ -531,7 +533,10 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
           test/mining_job_store.cpp
           test/mining_block_submit.cpp
           test/mining_work_changes.cpp
-          test/settings.cpp)
+          test/settings.cpp
+          test/shv.cpp
+          test/shv_transport.cpp
+          test/shv_chain.cpp)
 
   # JSON-RPC unit tests build only when the server is compiled in.
   if(KTH_WITH_RPC AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")

@@ -14,8 +14,10 @@
 
 #include <kth/blockchain.hpp>
 #include <kth/domain/multi_crypto_support.hpp>
+#include <kth/domain/message/get_shv.hpp>
 #include <kth/node/configuration.hpp>
 #include <kth/node/define.hpp>
+#include <kth/node/detail/shv.hpp>
 #include <kth/node/detail/fee_filter.hpp>
 #if defined(KTH_WITH_NEUTRINO) && ! defined(__EMSCRIPTEN__)
 #include <kth/node/detail/compact_filters.hpp>
@@ -89,6 +91,9 @@ full_node::full_node(configuration const& configuration)
 
     // Set user agent after initialization (network_ holds reference to network_settings_)
     network_settings_.user_agent = get_user_agent({});
+    auto const shv_service = uint64_t(domain::message::version::service::node_shv);
+    network_settings_.services = (network_settings_.services & ~shv_service)
+        | (configuration.chain.mmr_index ? shv_service : 0);
     // The bloom filter service bit follows the setting: a wallet looks for
     // it before it loads a filter, and without it the node refuses one. A
     // build without the feature never sets it.
@@ -283,6 +288,9 @@ full_node::~full_node() {
 #endif
 
 #if ! defined(__EMSCRIPTEN__)
+    network_.register_message_handler(domain::message::get_shv::command,
+        detail::make_get_shv_handler(chain_, network_));
+
     // Compact blocks peers send (BIP152), rebuilt from the mempool once the
     // node is caught up, and the blocktxn that completes one: both taken
     // from the read loop without waiting.

@@ -33,6 +33,7 @@
 #endif
 #include <kth/domain/config/network.hpp>
 #include <kth/domain/message/block.hpp>
+#include <kth/domain/message/shv.hpp>
 #include <kth/domain/chain/faster_blocks.hpp>
 #include <kth/domain/version.hpp>
 #include <kth/domain/message/transaction.hpp>
@@ -788,6 +789,78 @@ get_blockchain_info(method_context& ctx, request const& /*req*/) {
     });
 }
 
+// getshv <type> <commitment_height> <block_height_or_hash> -> a header inclusion proof.
+::asio::awaitable<std::expected<std::string, rpc_error>>
+get_shv(method_context& ctx, request const& req) {
+    if (params_array_size(req.params) != 3) {
+        co_return kth::fail(make_error(error_code::invalid_params,
+            "getshv requires [type, commitment_height, block_height_or_hash]"));
+    }
+    if ( ! ctx.chain.shv_enabled()) {
+        co_return kth::fail(make_error(error_code::misc_error,
+            "MMR index is not enabled"));
+    }
+
+    auto const type = params_string(req.params, 0);
+    if ( ! type) {
+        co_return kth::fail(make_error(error_code::type_error,
+            "type must be a string"));
+    }
+    auto const commitment = params_shv_commitment(req.params, 1);
+    if ( ! commitment) {
+        co_return kth::fail(make_error(error_code::type_error,
+            "commitment_height must be an integer"));
+    }
+    if (*type != "root" && *type != "peak") {
+        co_return kth::fail(make_error(error_code::invalid_parameter,
+            "Unknown type"));
+    }
+    if (commitment->negative) {
+        co_return kth::fail(make_error(error_code::invalid_parameter,
+            "commitment_height must be non-negative"));
+    }
+    auto const selector = params_shv_selector(req.params, 2);
+    if ( ! selector) {
+        co_return kth::fail(make_error(error_code::invalid_parameter,
+            "Invalid block_height_or_hash"));
+    }
+
+    domain::message::shv_request wire_req{
+        .type = uint8_t((*type == "root" ? domain::message::shv_proof_to_root : 0u) |
+                        (selector->by_hash ? domain::message::shv_by_hash : 0u)),
+        .commitment_height = commitment->height,
+    };
+    if (selector->by_hash) {
+        wire_req.block_height_or_hash = selector->hash;
+    } else {
+        for (size_t i = 0; i < sizeof(selector->height); ++i) {
+            wire_req.block_height_or_hash[i] = uint8_t(selector->height >> (i * 8));
+        }
+    }
+
+    auto const responses = ctx.chain.shv_responses(std::span{&wire_req, 1});
+    if ( ! responses) {
+        co_return kth::fail(make_error(error_code::internal_error,
+            "chain state unavailable"));
+    }
+
+    auto const& entry = responses->responses.front();
+    switch (entry.status) {
+        case domain::message::shv_status_commitment_above_tip:
+            co_return kth::fail(make_error(error_code::invalid_parameter,
+                "commitment_height beyond chain tip"));
+        case domain::message::shv_status_not_found:
+            co_return kth::fail(make_error(error_code::invalid_parameter,
+                "Block not found"));
+        case domain::message::shv_status_above_commitment:
+            co_return kth::fail(make_error(error_code::invalid_parameter,
+                "block_height cannot exceed commitment_height"));
+        default:
+            co_return render_shv(entry.header, entry.proof, entry.block_height,
+                entry.target, entry.commitment_hash, *type == "root");
+    }
+}
+
 // getchaintips -> every chain tip the header index knows, highest first: the
 // connected tip as "active", and each other header without children with its
 // branch length from the connected chain, as "valid-headers" when the node
@@ -934,7 +1007,8 @@ get_block(method_context& ctx, request const& req) {
         .chain_work = index.total_chain_work(args->hash),
         .next_block_hash = std::nullopt,
         .progress = chain_progress{progress->ticks, progress->target_time, progress->next_target_time},
-        .confirmations_ticks = progress->confirmations_ticks};
+        .confirmations_ticks = progress->confirmations_ticks,
+        .shv_root = ctx.chain.shv_root(height, args->hash)};
     if (location.confirmations > 1) {
         auto const connected_tip = index.find(view->tip_hash);
         auto const next = index.get_ancestor(connected_tip, int32_t(height + 1));
@@ -1029,14 +1103,16 @@ get_block_header(method_context& ctx, request const& req) {
     }
 
     auto const& [header, height] = *result;
+    auto const root = ctx.chain.shv_root(height, *hash);
     auto const progress = ctx.chain.get_block_progress(*hash);
     if (!progress) co_return kth::fail(from_code(progress.error()));
 #if defined(KTH_CURRENCY_BCH)
     co_return render_block_header(*header, height, *hash, progress->confirmations,
         chain_progress{progress->ticks, progress->target_time, progress->next_target_time},
-        progress->confirmations_ticks);
+        progress->confirmations_ticks, root);
 #else
-    co_return render_block_header(*header, height, *hash, progress->confirmations);
+    co_return render_block_header(*header, height, *hash, progress->confirmations,
+        std::nullopt, std::nullopt, root);
 #endif
 
 }
@@ -1754,6 +1830,7 @@ void register_builtin_methods(dispatcher& d) {
     d.add("getblockheader", get_block_header);
     d.add("getdifficulty", get_difficulty);
     d.add("getblockchaininfo", get_blockchain_info);
+    d.add("getshv", get_shv);
     d.add("getnetworkhashps", get_network_hash_ps);
     d.add("getchaintips", get_chain_tips);
     d.add("getnetworkinfo", get_network_info);

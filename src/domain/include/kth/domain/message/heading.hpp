@@ -55,6 +55,7 @@ enum class message_type {
 #endif
     get_data,
     get_headers,
+    get_shv,
     headers,
     inventory,
     memory_pool,
@@ -65,6 +66,7 @@ enum class message_type {
     reject,
     send_compact,
     send_headers,
+    shv,
     transaction,
     verack,
     version,
