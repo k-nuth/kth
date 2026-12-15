@@ -136,6 +136,32 @@ bool template_provider_session::stale(uint64_t id) const {
 
 template_provider_session::result
 template_provider_session::set_template(blockchain::mining_template value) {
+    return publish(std::move(value), true);
+}
+
+template_provider_session::result
+template_provider_session::set_coinbase_only_template(blockchain::mining_template value) {
+    // A client that already mines this tip's coinbase-only template is owed
+    // the full one only: another SetNewPrevHash would restart its work.
+    if (awaits_full_template_for(value.previous_block_hash)) return {};
+    auto result = publish(std::move(value), true);
+    awaiting_full_ = ! result.close;
+    return result;
+}
+
+template_provider_session::result
+template_provider_session::update_template(blockchain::mining_template value) {
+    if ( ! holds_work_for(value.previous_block_hash)) {
+        return publish(std::move(value), true);
+    }
+    // The client mines this tip with the nBits it was sent; a solution is
+    // judged with the same.
+    value.bits = active_bits_;
+    return publish(std::move(value), false);
+}
+
+template_provider_session::result
+template_provider_session::publish(blockchain::mining_template value, bool activate) {
     if (state_ != state::ready || ! constraints_) return close();
 
     auto const size_reserve = coinbase_fixed_reserve
@@ -152,7 +178,7 @@ template_provider_session::set_template(blockchain::mining_template value) {
 
     new_template message;
     message.template_id = next_id_;
-    message.future_template = true;
+    message.future_template = activate;
     message.version = value.version;
     message.coinbase_tx_version = 1;
     message.coinbase_prefix = domain::machine::operation(height->data()).to_data();
@@ -184,14 +210,17 @@ template_provider_session::set_template(blockchain::mining_template value) {
         big >>= 8;
     }
     auto bytes = frame(message);
-    auto const activation = frame(set_new_prev_hash{message.template_id,
-        value.previous_block_hash, value.current_time, value.bits, target_bytes});
-    bytes.insert(bytes.end(), activation.begin(), activation.end());
-
-    set_tip(value.previous_block_hash, value.height == 0 ? 0 : size_t(value.height) - 1);
+    if (activate) {
+        auto const activation = frame(set_new_prev_hash{message.template_id,
+            value.previous_block_hash, value.current_time, value.bits, target_bytes});
+        bytes.insert(bytes.end(), activation.begin(), activation.end());
+        set_tip(value.previous_block_hash, value.height == 0 ? 0 : size_t(value.height) - 1);
+        active_bits_ = value.bits;
+    }
     templates_.push_back({next_id_++, std::move(value), std::move(message.merkle_path), too_large, false});
     if (templates_.size() > max_templates) templates_.pop_front();
     work_current_ = true;
+    awaiting_full_ = false;
     return {std::move(bytes), false};
 }
 
@@ -454,7 +483,27 @@ template_provider::template_provider(sv2_settings const& settings,
                 value.error().message());
             co_return template_provider_session::result{};
         }
-        co_return session.set_template(std::move(*value));
+        // A selection for the tip this client already has work for follows
+        // the SetNewPrevHash sent for it; any other starts new work.
+        co_return session.update_template(std::move(*value));
+    };
+    // Work on a new tip before the mempool is read: the coinbase alone, from
+    // the published chain state, so its SetNewPrevHash leaves as soon as the
+    // block connects. The full template comes next as a NewTemplate for the
+    // same tip (sv2-spec 07). A refusal sends nothing; the full fetch after
+    // it is refused for the same reason and logs it.
+    auto coinbase_only_template = [&]() -> template_provider_session::result {
+        auto value = chain_.coinbase_only_mining_template();
+        if ( ! value) {
+            return {};
+        }
+        return session.set_coinbase_only_template(std::move(*value));
+    };
+    auto write = [&](data_chunk const& response) -> ::asio::awaitable<bool> {
+        if (response.empty()) co_return true;
+        auto [write_error, written] = co_await ::asio::async_write(socket,
+            ::asio::buffer(response), ::asio::as_tuple(::asio::use_awaitable));
+        co_return ! write_error;
     };
     auto dispatch = [&]() -> ::asio::awaitable<void> {
         // Close both producers even when parsing, allocation or a chain call
@@ -470,6 +519,8 @@ template_provider::template_provider(sv2_settings const& settings,
             template_provider_session::result result;
             if (input.kind == event_kind::tip) {
                 if ( ! session.constraints() || (view && session.has_work_for(view->tip_hash))) continue;
+                auto const first = coinbase_only_template();
+                if ( ! co_await write(first.response) || first.close) co_return;
                 result = co_await next_template();
             } else {
                 result = session.process(input.header, input.payload);
@@ -480,11 +531,7 @@ template_provider::template_provider(sv2_settings const& settings,
                 // for until work for the new constraints is sent.
                 if (result.constraints_changed) result = co_await next_template();
             }
-            if ( ! result.response.empty()) {
-                auto [write_error, written] = co_await ::asio::async_write(socket,
-                    ::asio::buffer(result.response), ::asio::as_tuple(::asio::use_awaitable));
-                if (write_error) co_return;
-            }
+            if ( ! co_await write(result.response)) co_return;
             if (result.close) co_return;
             if (result.solution) {
                 // A local block, admitted through the sync pipeline as a

@@ -1160,6 +1160,16 @@ struct KB_API block_chain {
         std::optional<uint32_t> request_time = std::nullopt,
         std::optional<uint64_t> after_generation = std::nullopt) const;
 
+    // The template for the next block with no transactions: its coinbase
+    // alone, worth the subsidy, so any coinbase reserve fits it. Built from
+    // the published chain state only, without the mempool, the rebuild token
+    // or the template cache, so it is ready the moment a block connects; an
+    // SV2 Template Provider sends it on a new tip ahead of the full template.
+    // Refused, as fetch_mining_template is, while the node is behind its
+    // headers or a transition holds the chain. Never cached.
+    [[nodiscard]] std::expected<blockchain::mining_template, code>
+    coinbase_only_mining_template(std::optional<uint32_t> request_time = std::nullopt) const;
+
     // Mining-relevant chain snapshot (height, difficulty, mempool size, network)
     // for getmininginfo. C-API counterpart: kth_chain_async_fetch_mining_info.
     [[nodiscard]] awaitable_expected<blockchain::mining_info>

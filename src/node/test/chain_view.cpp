@@ -640,6 +640,73 @@ TEST_CASE("a template is refused while a transition holds the gate", "[chain_vie
     CHECK(fetch().has_value());
 }
 
+TEST_CASE("a coinbase-only template has the full template's header and nothing else", "[chain_view][gate]") {
+    // What an SV2 Template Provider sends the moment a block connects, before
+    // the mempool is read: the same parent, height, nBits, times and limits as
+    // the full template of that publication, with no transactions and no fees.
+    built_chain built("coinbase_only_template", trunk_len);
+    std::vector<domain::chain::block> first(built.trunk.begin(), built.trunk.begin() + 20);
+    built.add_headers(first, 1);
+    connect_bodies(built.fixture, first, 1);
+    auto& chain = built.chain();
+    REQUIRE(chain.synchronization().synchronized());
+
+    auto const now = uint32_t(zulu_time());
+    auto const fetch = [&]() -> std::expected<blockchain::mining_template, code> {
+        ::asio::io_context ctx;
+        std::optional<std::expected<blockchain::mining_template, code>> out;
+        ::asio::co_spawn(ctx, [&]() -> ::asio::awaitable<void> {
+            out = co_await chain.fetch_mining_template(blockchain::coinbase_reserve{1000u}, now);
+        }, ::asio::detached);
+        ctx.run_for(std::chrono::seconds(30));
+        REQUIRE(out);
+        return *out;
+    };
+
+    auto const full = fetch();
+    REQUIRE(full.has_value());
+    auto const quick = chain.coinbase_only_mining_template(now);
+    REQUIRE(quick.has_value());
+    CHECK(quick->version == full->version);
+    CHECK(quick->previous_block_hash == first.back().hash());
+    CHECK(quick->previous_block_hash == full->previous_block_hash);
+    CHECK(quick->height == 21u);
+    CHECK(quick->height == full->height);
+    CHECK(quick->bits == full->bits);
+    CHECK(quick->min_time == full->min_time);
+    CHECK(quick->current_time == full->current_time);
+    CHECK(quick->size_limit == full->size_limit);
+    CHECK(quick->sigchecks_limit == full->sigchecks_limit);
+    CHECK(quick->selection.txs.empty());
+    CHECK(quick->selection.total_fees == 0);
+    CHECK(quick->coinbase_value == full->coinbase_value - full->selection.total_fees);
+
+    SECTION("a transition holding the gate refuses it") {
+        REQUIRE(chain.begin_transition());
+        auto const refused = chain.coinbase_only_mining_template(now);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == error::transition_in_progress);
+        chain.end_transition();
+        CHECK(chain.coinbase_only_mining_template(now).has_value());
+    }
+    SECTION("headers ahead of the connected tip refuse it") {
+        std::vector<domain::chain::block> second(built.trunk.begin() + 20, built.trunk.end());
+        built.add_headers(second, 21);
+        auto const refused = chain.coinbase_only_mining_template(now);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == error::node_behind);
+    }
+    SECTION("the next block moves it to the new tip") {
+        std::vector<domain::chain::block> second(built.trunk.begin() + 20, built.trunk.begin() + 21);
+        built.add_headers(second, 21);
+        connect_bodies(built.fixture, second, 21);
+        auto const next = chain.coinbase_only_mining_template(now);
+        REQUIRE(next.has_value());
+        CHECK(next->previous_block_hash == second.back().hash());
+        CHECK(next->height == 22u);
+    }
+}
+
 TEST_CASE("mining info answers while a transition holds the gate", "[chain_view][gate]") {
     // It observes rather than constructs, so it stays available exactly when
     // something is wrong — and it says which of the three reasons applies.
