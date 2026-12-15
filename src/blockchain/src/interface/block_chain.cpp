@@ -2611,6 +2611,11 @@ size_t block_chain::mempool_trim(uint64_t limit) {
 }
 
 code block_chain::commit_validated_transaction(mempool_entry entry, chain_view_ptr const& expected) {
+    return commit_validated_transaction(std::move(entry), expected, std::nullopt);
+}
+
+code block_chain::commit_validated_transaction(mempool_entry entry, chain_view_ptr const& expected,
+    std::optional<mempool_script_context> script_context) {
     // The same admission gate used by template capture keeps a chain transition
     // from starting between the snapshot check and the mempool mutation.
     captured_lease const capture(capture_gate_);
@@ -2631,7 +2636,7 @@ code block_chain::commit_validated_transaction(mempool_entry entry, chain_view_p
     auto const txid = entry.tx->hash();
     entry.entry_id = mempool_admissions_.next_id();
     auto const tracked = entry;
-    if ( ! mempool_.add(std::move(entry))) {
+    if ( ! mempool_.add(std::move(entry), std::move(script_context))) {
         return error::double_spend_mempool;
     }
     mempool_limit_.added(tracked);

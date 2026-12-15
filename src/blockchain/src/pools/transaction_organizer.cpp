@@ -385,6 +385,7 @@ code transaction_organizer::sequence(admission_request const& request,
         // that this is still the published one.
         auto const published = chain_.chain_view();
         auto const state = published ? published->state : nullptr;
+        auto const flags = state ? state->enabled_flags() : domain::script_flags_t{};
         size_t in_flight = 0;
         size_t inputs = 0;
         size_t examined = 0;
@@ -428,7 +429,7 @@ code transaction_organizer::sequence(admission_request const& request,
                 while ( ! going_back && ! tail->failed && tail->sent < count && in_flight < capacity) {
                     auto const n = std::min(admission_part_size(count, threads_), count - tail->sent);
                     auto const range = std::span(tail->checks).subspan(tail->sent, n);
-                    if ( ! parts_.try_send(std::error_code{}, script_check_part{tail, range, state->enabled_flags()})) {
+                    if ( ! parts_.try_send(std::error_code{}, script_check_part{tail, range, flags})) {
                         co_return;
                     }
                     tail->sent += n;
@@ -578,8 +579,13 @@ code transaction_organizer::sequence(admission_request const& request,
             auto const seen = request.first_seen.value_or(uint64_t(
                 std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count()));
+            std::optional<mempool_script_context> script_context;
+#if defined(KTH_CURRENCY_BCH)
+            // Publish only after every script in this window entry succeeded.
+            script_context = mempool_script_context::capture(*tx, flags);
+#endif
             auto const committed = chain_.commit_validated_transaction(
-                entry_of(tx, *verified, seen), published);
+                entry_of(tx, *verified, seen), published, std::move(script_context));
             //#################################################################
 
             // The chain view changed between sequencing and here. A new

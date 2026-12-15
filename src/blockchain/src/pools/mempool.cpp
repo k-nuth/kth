@@ -14,6 +14,7 @@
 
 #include <boost/unordered/unordered_flat_set.hpp>
 
+#include <kth/infrastructure/utility/byte_writer.hpp>
 #include <kth/infrastructure/utility/pseudo_random.hpp>
 
 namespace kth::blockchain {
@@ -39,6 +40,10 @@ mempool::mempool(uint64_t k0, uint64_t k1)
     , spent_by_(initial_capacity, salted_outpoint_hasher{k0, k1}) {}
 
 bool mempool::add(mempool_entry entry) {
+    return add(std::move(entry), std::nullopt);
+}
+
+bool mempool::add(mempool_entry entry, std::optional<mempool_script_context> context) {
     KTH_STATS_TIME_START(add);
     KTH_STATS_INCREMENT(stats_, add_calls);
 
@@ -91,7 +96,7 @@ bool mempool::add(mempool_entry entry) {
     }
 
     // Commit the transaction; release the claims if it is a duplicate.
-    if ( ! pool_.try_insert(txid, std::move(entry))) {
+    if ( ! pool_.try_insert(txid, pooled_entry{std::move(entry), std::move(context)})) {
         release(claimed);
         KTH_STATS_INCREMENT(stats_, add_rejected_duplicate);
         KTH_STATS_TIME_ADD(stats_, add, add_time_ns);
@@ -292,6 +297,46 @@ std::optional<mempool_entry> mempool::entry(hash_digest const& txid) const {
 
     KTH_STATS_TIME_ADD(stats_, entry, entry_time_ns);
     return result;
+}
+
+std::optional<mempool_script_context> mempool_script_context::capture(
+    domain::chain::transaction const& tx, domain::script_flags_t flags) {
+    mempool_script_context result{flags};
+    if (tx.inputs().size() == 1) {
+        auto const& output = tx.inputs().front().previous_output().validation.cache;
+        if ( ! output.is_valid()) {
+            return std::nullopt;
+        }
+        auto const size = output.serialized_size(true);
+        if (size <= result.prevouts.size()) {
+            byte_writer writer(result.prevouts);
+            if ( ! output.to_data(writer, true) || writer.position() != size) {
+                return std::nullopt;
+            }
+            result.inline_size = uint8_t(size);
+            return result;
+        }
+    }
+    std::ranges::copy(tx.utxos_hash(), result.prevouts.begin());
+    return result;
+}
+
+std::optional<uint32_t> mempool::verified_script_checks(hash_digest const& txid,
+    domain::chain::transaction const& tx, domain::script_flags_t flags) const {
+    std::optional<mempool_script_context> saved;
+    uint32_t sigchecks = 0;
+    pool_.visit(txid, [&](pooled_entry const& entry) {
+        if (entry.script_context && entry.script_context->flags == flags) {
+            saved = entry.script_context;
+            sigchecks = entry.sigchecks;
+        }
+    });
+    // The digest can be expensive for many inputs. Compute it after leaving
+    // the map visit, and only if admission has a result with matching flags.
+    if (saved && saved == mempool_script_context::capture(tx, flags)) {
+        return sigchecks;
+    }
+    return std::nullopt;
 }
 
 // Direct adjacency, un-instrumented (see header). Read pool_ / spent_by_ once

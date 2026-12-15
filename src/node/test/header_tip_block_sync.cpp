@@ -2323,7 +2323,15 @@ TEST_CASE("integrated: a compact block whose transactions are in the mempool con
     auto submissions = std::make_shared<blockchain::block_submission_channel>(4, 1);
     REQUIRE(fixture.start(submissions));
     auto const staged = stage(fixture, 100, 100);
-    auto const block = spending_block(fixture, staged, staged.trunk.back(), 101, true);
+    auto const block = spending_block(fixture, staged, staged.trunk.back(), 101, false);
+    auto& chain = fixture.chain();
+    auto const spend = std::make_shared<domain::message::transaction const>(block.transactions()[1]);
+    REQUIRE_FALSE(::asio::co_spawn(chain.executor(), chain.submit_transaction(spend), ::asio::use_future).get());
+    REQUIRE(chain.get_mempool_transaction(spend->hash()));
+#if defined(KTH_CURRENCY_BCH)
+    auto const flags = chain.chain_view()->state->enabled_flags();
+    REQUIRE(chain.mempool_ref().verified_script_checks(spend->hash(), *spend, flags));
+#endif
     if (known_header) {
         REQUIRE(fixture.organizer().add_headers(headers_of({block})).headers_added == 1u);
         persist_headers(fixture, {block}, 101);
