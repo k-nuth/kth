@@ -29,11 +29,15 @@
 
 #include <catch2/generators/catch_generators.hpp>
 
+#include <kth/domain/message/addrv2.hpp>
+#include <kth/infrastructure/utility/timer.hpp>
 #include <kth/network.hpp>
+#include <kth/network/protocols_coro.hpp>
 #include <kth/node.hpp>
 #include <kth/node/p2p_node.hpp>
 
 #include <asio/as_tuple.hpp>
+#include <asio/cancel_after.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
@@ -101,6 +105,61 @@ network::settings make_test_settings_p2p() {
 }
 
 
+::asio::awaitable<bool> read_socks5_bytes(::asio::ip::tcp::socket& socket,
+    std::vector<uint8_t>& bytes, size_t size) {
+    auto const offset = bytes.size();
+    bytes.resize(offset + size);
+    auto [ec, count] = co_await ::asio::async_read(socket,
+        ::asio::buffer(bytes.data() + offset, size), ::asio::as_tuple(::asio::use_awaitable));
+    co_return ! ec && count == size;
+}
+
+// The server side of a SOCKS5 CONNECT that succeeds: method 0x00, then a
+// reply for any address. The socket then carries whatever the client sends.
+::asio::awaitable<bool> accept_socks5_connect(::asio::ip::tcp::socket& socket) {
+    std::vector<uint8_t> greeting;
+    if ( ! co_await read_socks5_bytes(socket, greeting, 2)) {
+        co_return false;
+    }
+    if ( ! co_await read_socks5_bytes(socket, greeting, greeting[1])) {
+        co_return false;
+    }
+    std::vector<uint8_t> const method{0x05, 0x00};
+    auto [method_ec, method_count] = co_await ::asio::async_write(socket,
+        ::asio::buffer(method), ::asio::as_tuple(::asio::use_awaitable));
+    if (method_ec || method_count != method.size()) {
+        co_return false;
+    }
+    std::vector<uint8_t> request;
+    if ( ! co_await read_socks5_bytes(socket, request, 4)) {
+        co_return false;
+    }
+    size_t address_size = 0;
+    switch (request[3]) {
+        case 1:
+            address_size = 4;
+            break;
+        case 4:
+            address_size = 16;
+            break;
+        case 3:
+            if ( ! co_await read_socks5_bytes(socket, request, 1)) {
+                co_return false;
+            }
+            address_size = request.back();
+            break;
+        default:
+            co_return false;
+    }
+    if ( ! co_await read_socks5_bytes(socket, request, address_size + 2)) {
+        co_return false;
+    }
+    std::vector<uint8_t> const reply{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0};
+    auto [reply_ec, reply_count] = co_await ::asio::async_write(socket,
+        ::asio::buffer(reply), ::asio::as_tuple(::asio::use_awaitable));
+    co_return ! reply_ec && reply_count == reply.size();
+}
+
 // The node tests do not link src/network/test. This is the success path of the
 // proxy there: method 0x00, then a CONNECT reply, then shutdown of the write
 // side. connect() waits for a handshake after the duplicate and ban gates, and
@@ -145,57 +204,8 @@ struct socks5_success_proxy {
         listener.cancel(ignored);
     }
 
-    ::asio::awaitable<bool> read_bytes(::asio::ip::tcp::socket& socket,
-        std::vector<uint8_t>& bytes, size_t size) {
-        auto const offset = bytes.size();
-        bytes.resize(offset + size);
-        auto [ec, count] = co_await ::asio::async_read(socket,
-            ::asio::buffer(bytes.data() + offset, size), ::asio::as_tuple(::asio::use_awaitable));
-        co_return ! ec && count == size;
-    }
-
     ::asio::awaitable<bool> negotiate(::asio::ip::tcp::socket& socket) {
-        std::vector<uint8_t> greeting;
-        if ( ! co_await read_bytes(socket, greeting, 2)) {
-            co_return false;
-        }
-        if ( ! co_await read_bytes(socket, greeting, greeting[1])) {
-            co_return false;
-        }
-        std::vector<uint8_t> const method{0x05, 0x00};
-        auto [method_ec, method_count] = co_await ::asio::async_write(socket,
-            ::asio::buffer(method), ::asio::as_tuple(::asio::use_awaitable));
-        if (method_ec || method_count != method.size()) {
-            co_return false;
-        }
-        std::vector<uint8_t> request;
-        if ( ! co_await read_bytes(socket, request, 4)) {
-            co_return false;
-        }
-        size_t address_size = 0;
-        switch (request[3]) {
-            case 1:
-                address_size = 4;
-                break;
-            case 4:
-                address_size = 16;
-                break;
-            case 3:
-                if ( ! co_await read_bytes(socket, request, 1)) {
-                    co_return false;
-                }
-                address_size = request.back();
-                break;
-            default:
-                co_return false;
-        }
-        if ( ! co_await read_bytes(socket, request, address_size + 2)) {
-            co_return false;
-        }
-        std::vector<uint8_t> const reply{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0};
-        auto [reply_ec, reply_count] = co_await ::asio::async_write(socket,
-            ::asio::buffer(reply), ::asio::as_tuple(::asio::use_awaitable));
-        if (reply_ec || reply_count != reply.size()) {
+        if ( ! co_await accept_socks5_connect(socket)) {
             co_return false;
         }
         std::error_code ignored;
@@ -299,6 +309,37 @@ bool accepts_connections(uint16_t port) {
 void finish_proxy(socks5_success_proxy& proxy, ::asio::io_context& ctx) {
     proxy.close();
     run_until_p2p(ctx, [&]{ return proxy.finished.load(); }, 1000ms);
+}
+
+// A seed, reached directly or through the proxy: behind one it answers the
+// CONNECT first. It completes the handshake, answers the request for addresses
+// with `reply`, and reads until the node closes the session.
+::asio::awaitable<bool> serve_addrv2_seed(::asio::ip::tcp::acceptor& acceptor,
+        network::settings settings, bool behind_proxy, domain::message::addrv2 reply) {
+    auto [ec, socket] = co_await acceptor.async_accept(
+        ::asio::cancel_after(30s, ::asio::as_tuple(::asio::use_awaitable)));
+    if (ec) {
+        co_return false;
+    }
+    if (behind_proxy && ! co_await accept_socks5_connect(socket)) {
+        co_return false;
+    }
+    auto peer = std::make_shared<network::peer_session>(std::move(socket), settings, true);
+    auto config = network::make_handshake_config(settings, 100, 903);
+    config.ws_discovery = false;
+    if ( ! co_await network::perform_handshake_direct(*peer, config)) {
+        peer->stop();
+        co_return false;
+    }
+    bool answered = false;
+    auto const deadline = std::chrono::steady_clock::now() + 60s;
+    while (auto message = co_await peer->read_message_direct(deadline)) {
+        if ( ! answered && message->heading.command() == domain::message::get_address::command) {
+            answered = co_await peer->send_direct(reply) == error::success;
+        }
+    }
+    peer->stop();
+    co_return answered;
 }
 
 } // namespace
@@ -587,6 +628,151 @@ TEST_CASE("a node behind a proxy does not listen for inbound connections", "[p2p
     CHECK(stopped_cleanly);
     CHECK(listens == ! behind_proxy);
     CHECK(reachable == ! behind_proxy);
+}
+
+// An address the node could not reach leaves the peer database, an onion one as
+// an IP one: nothing listens on the port of the proxy, so both attempts fail.
+TEST_CASE("an onion address that cannot be reached leaves the peer database as an IP one does", "[p2p_node][socks5][onion]") {
+    auto settings = proxy_connect_settings("127.0.0.1:" + std::to_string(free_port()));
+    settings.outbound_connections = 1;
+    auto const onion = infrastructure::config::authority::parse_from(
+        "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", 8333);
+    auto const ip = infrastructure::config::authority::parse_from("8.8.8.8", 8333);
+    REQUIRE(onion);
+    REQUIRE(ip);
+
+    bool stored = true;
+    bool removed = false;
+    bool stopped_cleanly = false;
+    {
+        p2p_node node(settings);
+        auto started = ::asio::co_spawn(node.thread_pool().get_executor(),
+            [&node]() -> ::asio::awaitable<int> {
+                auto const ec = co_await node.start();
+                co_return ec.value();
+            }, ::asio::use_future);
+        REQUIRE(started.wait_for(30s) == std::future_status::ready);
+        REQUIRE(started.get() == 0);
+
+        for (auto const& address : {*onion, *ip}) {
+            auto announced = address.to_network_address();
+            announced.set_services(domain::message::version::service::node_network);
+            announced.set_timestamp(uint32_t(zulu_time()));
+            stored = node.peer_db().store_address(announced) && stored;
+        }
+
+        auto running = ::asio::co_spawn(node.thread_pool().get_executor(),
+            [&node]() -> ::asio::awaitable<int> {
+                auto const ec = co_await node.run();
+                co_return ec.value();
+            }, ::asio::use_future);
+
+        // Bounded: the outbound loop tries both at once, and each fails at
+        // the port of the proxy.
+        auto const deadline = std::chrono::steady_clock::now() + 30s;
+        while ( ! removed && std::chrono::steady_clock::now() < deadline) {
+            removed = ! node.peer_db().exists(*onion) && ! node.peer_db().exists(*ip);
+            if ( ! removed) {
+                std::this_thread::sleep_for(10ms);
+            }
+        }
+
+        node.stop();
+        stopped_cleanly = running.wait_for(60s) == std::future_status::ready;
+    }
+
+    CHECK(stored);
+    CHECK(removed);
+    CHECK(stopped_cleanly);
+}
+
+// A seed hands out addresses of every network. The node stores the ones it can
+// dial: IP ones always, onion ones only through a proxy, I2P ones never.
+TEST_CASE("a node stores only the seed addresses it can dial", "[p2p_node][socks5][onion][i2p]") {
+    bool const behind_proxy = GENERATE(false, true);
+    CAPTURE(behind_proxy);
+
+    ::asio::io_context ctx;
+    ::asio::ip::tcp::acceptor seed(ctx, {::asio::ip::address_v4::loopback(), 0});
+    auto const seed_port = seed.local_endpoint().port();
+    auto const level = domain::message::version::level::maximum;
+
+    // Behind a proxy the seed listens where the proxy would: the node sends
+    // it the CONNECT for the seed name, then talks to the seed on that socket.
+    auto settings = proxy_connect_settings(behind_proxy ? "127.0.0.1:" + std::to_string(seed_port) : "");
+    settings.protocol_maximum = level;
+    // An empty user agent is a prefix of every blacklisted one.
+    settings.user_agent = "/SeedTest:1/";
+    if (behind_proxy) {
+        settings.seeds.emplace_back("seed.example", 8333);
+    } else {
+        settings.seeds.emplace_back("127.0.0.1", seed_port);
+    }
+    auto seed_settings = make_test_settings_p2p();
+    seed_settings.protocol_maximum = level;
+    seed_settings.user_agent = "/SeedTest:1/";
+
+    // The node waits for ten stored addresses: ten IP ones end that wait, so
+    // it closes the session once it has read the one reply.
+    auto const now = uint32_t(zulu_time());
+    auto const services = uint64_t(domain::message::version::service::node_network);
+    domain::message::addrv2::entry_list entries;
+    for (uint8_t i = 1; i <= 10; ++i) {
+        auto const ip = domain::message::addrv2_entry::create(now, services,
+            domain::message::bip155_network::ipv4, data_chunk{8, 8, 8, i}, 8333);
+        REQUIRE(ip);
+        entries.push_back(*ip);
+    }
+    auto const i2p = domain::message::addrv2_entry::create(now, services,
+        domain::message::bip155_network::i2p, data_chunk(32, 0x11), 0);
+    auto const onion = domain::message::addrv2_entry::create(now, services,
+        domain::message::bip155_network::torv3, data_chunk(32, 0x22), 8333);
+    REQUIRE(i2p);
+    REQUIRE(onion);
+    entries.push_back(*i2p);
+    entries.push_back(*onion);
+    auto const reply = domain::message::addrv2::create(entries);
+    REQUIRE(reply);
+    auto const i2p_address = i2p->to_network_address();
+    auto const onion_address = onion->to_network_address();
+    REQUIRE(i2p_address);
+    REQUIRE(onion_address);
+
+    std::atomic<bool> seed_finished{false};
+    bool answered = false;
+    ::asio::co_spawn(ctx, serve_addrv2_seed(seed, seed_settings, behind_proxy, *reply),
+        [&](std::exception_ptr exception, bool result) {
+            answered = ! exception && result;
+            seed_finished.store(true);
+        });
+
+    size_t stored = 0;
+    bool i2p_stored = true;
+    bool onion_stored = ! behind_proxy;
+    {
+        p2p_node node(settings);
+        // The database is empty, so start() seeds, and returns once the seed
+        // session has ended.
+        auto started = ::asio::co_spawn(node.thread_pool().get_executor(),
+            [&node]() -> ::asio::awaitable<int> {
+                auto const ec = co_await node.start();
+                co_return ec.value();
+            }, ::asio::use_future);
+        run_until_p2p(ctx, [&]{ return started.wait_for(0s) == std::future_status::ready; }, 90s);
+        REQUIRE(started.wait_for(0s) == std::future_status::ready);
+        CHECK(started.get() == 0);
+        stored = node.peer_db().size();
+        i2p_stored = node.peer_db().exists(infrastructure::config::authority(*i2p_address));
+        onion_stored = node.peer_db().exists(infrastructure::config::authority(*onion_address));
+        node.stop();
+    }
+    seed.close();
+    run_until_p2p(ctx, [&]{ return seed_finished.load(); }, 5000ms);
+
+    CHECK(answered);
+    CHECK_FALSE(i2p_stored);
+    CHECK(onion_stored == behind_proxy);
+    CHECK(stored == (behind_proxy ? 11u : 10u));
 }
 
 // The parser refuses the pair, and settings built without it reach run().

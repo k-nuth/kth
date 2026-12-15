@@ -5,6 +5,8 @@
 #include <kth/infrastructure/math/hash.hpp>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cerrno>
@@ -56,6 +58,71 @@ hash_digest sha256_hash(byte_span data) {
 data_chunk sha256_hash_chunk(byte_span data) {
     data_chunk hash(hash_size);
     CSHA256().Write(data.data(), data.size()).Finalize(hash.data());
+    return hash;
+}
+
+namespace {
+
+// Keccak-f[1600], FIPS 202 section 3.3: theta, rho and pi, chi, iota.
+void keccak_f1600(std::array<uint64_t, 25>& state) noexcept {
+    constexpr std::array<uint64_t, 24> constants{
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008};
+    constexpr std::array<int, 25> rotations{
+        0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14};
+    for (auto const constant : constants) {
+        std::array<uint64_t, 5> columns{};
+        for (size_t x = 0; x < 5; ++x) {
+            for (size_t y = 0; y < 5; ++y) columns[x] ^= state[x + 5 * y];
+        }
+        std::array<uint64_t, 25> permuted{};
+        for (size_t x = 0; x < 5; ++x) {
+            auto const delta = columns[(x + 4) % 5] ^ std::rotl(columns[(x + 1) % 5], 1);
+            for (size_t y = 0; y < 5; ++y) {
+                auto const index = x + 5 * y;
+                permuted[y + 5 * ((2 * x + 3 * y) % 5)] = std::rotl(state[index] ^ delta, rotations[index]);
+            }
+        }
+        for (size_t x = 0; x < 5; ++x) {
+            for (size_t y = 0; y < 5; ++y) {
+                state[x + 5 * y] = permuted[x + 5 * y] ^
+                    ((~permuted[(x + 1) % 5 + 5 * y]) & permuted[(x + 2) % 5 + 5 * y]);
+            }
+        }
+        state[0] ^= constant;
+    }
+}
+
+} // namespace
+
+hash_digest sha3_256_hash(byte_span data) {
+    // The rate of SHA3-256: 1600 bits less twice the 256-bit output.
+    constexpr size_t rate = 136;
+    std::array<uint64_t, 25> state{};
+    auto const absorb = [&state](uint8_t byte, size_t offset) {
+        state[offset / 8] ^= uint64_t(byte) << (8 * (offset % 8));
+    };
+    size_t offset = 0;
+    for (auto const byte : data) {
+        absorb(byte, offset);
+        if (++offset == rate) {
+            keccak_f1600(state);
+            offset = 0;
+        }
+    }
+    // The SHA-3 suffix 01 and pad10*1 (FIPS 202 sections 6.1 and 5.1). When
+    // one byte is left in the block, both land in it.
+    absorb(0x06, offset);
+    absorb(0x80, rate - 1);
+    keccak_f1600(state);
+    hash_digest hash;
+    for (size_t i = 0; i < hash.size(); ++i) {
+        hash[i] = uint8_t(state[i / 8] >> (8 * (i % 8)));
+    }
     return hash;
 }
 

@@ -65,7 +65,8 @@ p2p_node::p2p_node(network::settings const& settings)
     : settings_(settings)
     , pool_("network", thread_ceiling(settings.threads))  // default 4, 0 = all cores
     , manager_(pool_.get_executor())
-    , peer_db_(settings.peers_file, settings.host_pool_capacity)
+    , peer_db_(settings.peers_file, settings.host_pool_capacity,
+        [this](infrastructure::config::authority const& address) { return reachable(address); })
     , top_block_({null_hash, 0})
     , new_peer_channel_(std::make_unique<concurrent_channel<peer_event>>(pool_.get_executor(), 100))
     , stop_signal_(std::make_unique<concurrent_event_channel>(pool_.get_executor(), 1))
@@ -446,7 +447,7 @@ void p2p_node::ban_peer(
     ban_reason reason)
 {
     if (peer) {
-        if (peer->has_numeric_authority()) {
+        if (peer->has_peer_address()) {
             peer_db_.ban(peer->authority(), duration, reason);
         }
         peer->stop(error::channel_stopped);
@@ -481,10 +482,11 @@ bool p2p_node::report_misbehavior(
         spdlog::debug("[p2p_node] Misbehavior from [{}]: {} (score +{})",
             peer->destination(), reason, score);
     }
-    // A peer reached through the proxy by hostname has no numeric address, so it
-    // gets no record: two of them would share the unspecified address's. A report
-    // that would ban a numeric peer on its own disconnects it instead.
-    if ( ! peer->has_numeric_authority()) {
+    // A peer reached through the proxy by hostname has no address, so it gets no
+    // record: two of them would share the unspecified address's. A report that
+    // would ban a peer with an address on its own disconnects it instead. An I2P
+    // or onion peer has its own address, and its record is kept by it.
+    if ( ! peer->has_peer_address()) {
         if (score < peer_session::misbehavior_ban_threshold) {
             return false;
         }
@@ -513,15 +515,16 @@ bool p2p_node::report_misbehavior(
     return peer_db_.add_misbehavior(authority, score);
 }
 
-void p2p_node::record_peer_performance(
+bool p2p_node::record_peer_performance(
     peer_session::ptr const& peer,
     uint32_t blocks,
     uint32_t time_ms)
 {
-    if ( ! peer || ! peer->has_numeric_authority()) {
-        return;
+    if ( ! peer || ! peer->has_peer_address()) {
+        return false;
     }
     peer_db_.record_block_download(peer->authority(), blocks, time_ms);
+    return true;
 }
 
 void p2p_node::record_peer_performance(
@@ -536,6 +539,10 @@ bool p2p_node::is_slow_peer(infrastructure::config::authority const& authority,
                              double threshold_ms) const
 {
     return peer_db_.is_slow_peer(authority, threshold_ms);
+}
+
+bool p2p_node::is_slow_peer(peer_session::ptr const& peer, double threshold_ms) const {
+    return peer && peer->has_peer_address() && peer_db_.is_slow_peer(peer->authority(), threshold_ms);
 }
 
 double p2p_node::get_peer_speed(infrastructure::config::authority const& authority) const
@@ -897,7 +904,7 @@ awaitable_expected<peer_session::ptr> p2p_node::connect(
     }
 
     // Check if banned before proceeding
-    if (peer->has_numeric_authority() && peer_db_.is_banned(peer->authority())) {
+    if (peer->has_peer_address() && peer_db_.is_banned(peer->authority())) {
         spdlog::debug("[p2p_node] Rejecting connection to banned peer {}:{}", host, port);
         peer->stop();
         co_return std::unexpected(error::address_blocked);
@@ -1480,7 +1487,7 @@ select_channel<peer_notification>& p2p_node::peer_events() {
                                 reader, peer->negotiated_version());
                             if (addrv2_result) {
                                 addresses = addrv2_result->to_network_addresses();
-                                spdlog::debug("[p2p_node] Seed {}:{} sent ADDRV2: {} entries, {} IPv4/IPv6",
+                                spdlog::debug("[p2p_node] Seed {}:{} sent ADDRV2: {} entries, {} IP, Tor v3 or I2P",
                                     seed_host, seed_port,
                                     addrv2_result->addresses().size(), addresses.size());
                             }
@@ -1533,6 +1540,16 @@ select_channel<peer_notification>& p2p_node::peer_events() {
 
 ::asio::awaitable<void> p2p_node::run_outbound() {
     co_await maintain_outbound_connections();
+}
+
+bool p2p_node::reachable(infrastructure::config::authority const& address) const {
+    if (address.is_i2p()) {
+        return false;
+    }
+    if (address.is_tor_v3()) {
+        return ! settings_.proxy.empty();
+    }
+    return true;
 }
 
 ::asio::awaitable<void> p2p_node::run_inbound() {
@@ -1766,7 +1783,13 @@ select_channel<peer_notification>& p2p_node::peer_events() {
             if (self) {
                 addresses.push_back(*self);
             }
-            auto const authorities = peer_db_.get_connectable(1000 - addresses.size());
+            // A peer that did not ask for addrv2 gets addr, which cannot carry
+            // an I2P or onion address: those are left out before the limit,
+            // so they do not take the places of the IPs it can be sent.
+            auto const authorities = peer->wants_addrv2()
+                ? peer_db_.get_connectable(1000 - addresses.size())
+                : peer_db_.get_connectable(1000 - addresses.size(),
+                    [](infrastructure::config::authority const& address) { return ! address.is_overlay(); });
             addresses.reserve(authorities.size() + addresses.size());
             for (auto const& authority : authorities) {
                 bool const own = authority == settings_.self
@@ -1937,7 +1960,8 @@ void p2p_node::wake_status_task() noexcept {
                 if (authority == settings_.self) {
                     continue;
                 }
-                auto const ip = authority.asio_ip();
+                // An I2P or onion address is its own key; each IP is normalized.
+                auto const ip = normalized_address(authority);
 
                 // Skip an address that is being left alone (see outbound_retry),
                 // before asking the manager about it.
@@ -1952,8 +1976,13 @@ void p2p_node::wake_status_task() noexcept {
                     continue;
                 }
 
-                // Skip if already connected to this IP
-                if (co_await manager_.exists_by_ip(ip)) {
+                // Skip if already connected to this address. An I2P or onion
+                // peer has no IP: the manager knows it by its name. The manager
+                // compares IPs as the sessions hold them, IPv4 mapped to IPv6.
+                bool const connected = authority.is_overlay()
+                    ? co_await manager_.exists_by_destination(infrastructure::config::endpoint(authority))
+                    : co_await manager_.exists_by_ip(authority.asio_ip());
+                if (connected) {
                     ++skipped_connected;
                     continue;
                 }
@@ -1967,7 +1996,7 @@ void p2p_node::wake_status_task() noexcept {
                 }
 
                 // Skip if banned
-                if (peer_db_.is_banned(ip)) {
+                if (peer_db_.is_banned(authority)) {
                     ++skipped_banned;
                     continue;
                 }
@@ -1975,7 +2004,7 @@ void p2p_node::wake_status_task() noexcept {
                 // Check for duplicate IP in current batch
                 bool duplicate = false;
                 for (auto const& existing : addresses) {
-                    if (infrastructure::config::authority(existing).asio_ip() == ip) {
+                    if (normalized_address(infrastructure::config::authority(existing)) == ip) {
                         duplicate = true;
                         break;
                     }
@@ -2005,7 +2034,7 @@ void p2p_node::wake_status_task() noexcept {
 
                 for (auto const& addr : addresses) {
                     auto const authority = infrastructure::config::authority(addr);
-                    auto const ip = authority.asio_ip();
+                    auto const ip = normalized_address(authority);
 
                     // Add to pending connections before spawning
                     pending_connections_.insert(ip);
@@ -2198,7 +2227,7 @@ void p2p_node::wake_status_task() noexcept {
                         admitted_at = std::chrono::steady_clock::now();
 
                         // Update peer_database with version info from handshake
-                        if (auto ver = peer->peer_version(); ver && peer->has_numeric_authority()) {
+                        if (auto ver = peer->peer_version(); ver && peer->has_peer_address()) {
                             auto [record, result] = peer_db_.get_or_create(peer->authority());
                             using enum get_result;
                             if (result != created_not_stored) {
@@ -2293,10 +2322,10 @@ void p2p_node::wake_status_task() noexcept {
                 // must not keep the session in the manager: the address is then
                 // simply not left alone, and the teardown below goes on. The
                 // record is kept by address, and a destination reached through
-                // the proxy by hostname has none.
-                if (direction == peer_direction::outbound && peer->has_numeric_authority()) {
+                // the proxy by hostname has none; an I2P or onion peer has its own.
+                if (direction == peer_direction::outbound && peer->has_peer_address()) {
                     try {
-                        auto const ip = peer->authority().asio_ip();
+                        auto const ip = normalized_address(peer->authority());
                         if (peer->stop_reason() == error::peer_throttling) {
                             // Closed by the download for serving no blocks.
                             outbound_retry_.session_unproductive(ip, std::chrono::steady_clock::now());

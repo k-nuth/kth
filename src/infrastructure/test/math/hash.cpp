@@ -9,6 +9,8 @@
 
 #include <crypto/sha256.h>
 
+#include <string_view>
+
 using namespace kth;
 
 // Start Test Suite: hash tests
@@ -47,6 +49,41 @@ TEST_CASE("sha256 hash test", "[hash tests]") {
     data_chunk const chunk{ 'd', 'a', 't', 'a' };
     auto const hash = sha256_hash(chunk);
     REQUIRE(encode_base16(hash) == "3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7");
+}
+
+// FIPS 202 examples (NIST CSRC), then inputs around the 136-byte block of
+// SHA3-256: one byte short of it, exactly it, one past it, and two blocks.
+TEST_CASE("sha3-256 hash test", "[hash tests]") {
+    auto const text = [](std::string_view value) {
+        return data_chunk(value.begin(), value.end());
+    };
+    CHECK(encode_base16(sha3_256_hash(data_chunk{})) ==
+        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+    CHECK(encode_base16(sha3_256_hash(text("abc"))) ==
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+    CHECK(encode_base16(sha3_256_hash(text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+        "41c0dba2a9d6240849100376a8235e2c82e1b9998a999e21db32dd97496d3376");
+    CHECK(encode_base16(sha3_256_hash(text("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+                                           "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"))) ==
+        "916f6061fe879741ca6469b43971dfdb28b1a32dc36cb3254e812be27aad1d18");
+    CHECK(encode_base16(sha3_256_hash(data_chunk(1000000, 'a'))) ==
+        "5c8875ae474a3634ba4fd55ec85bffd661f32aca75c6d699d0cdcb6c115891c1");
+
+    auto const counting = [](size_t size) {
+        data_chunk result(size);
+        for (size_t i = 0; i < size; ++i) {
+            result[i] = uint8_t(i);
+        }
+        return result;
+    };
+    CHECK(encode_base16(sha3_256_hash(counting(135))) ==
+        "fded8fd9d6551c601eeb3b7c6bc5e5cfd8aad1d015b7e9aaa9c9b9475231d5e2");
+    CHECK(encode_base16(sha3_256_hash(counting(136))) ==
+        "cf3ccff92480a29160c2d38317c430e14749bfee1788106957dfe73f8c4930e5");
+    CHECK(encode_base16(sha3_256_hash(counting(137))) ==
+        "ce9d7dc90913ee5d92745019479a5352c6d6279bef18ed07dc0a83ee8084daca");
+    CHECK(encode_base16(sha3_256_hash(counting(272))) ==
+        "0b21ec4a8eff6d179e09ba9fe0ab08515b24e0923fbf419f5c30a38e64577db5");
 }
 
 TEST_CASE("sha512 hash test", "[hash tests]") {
