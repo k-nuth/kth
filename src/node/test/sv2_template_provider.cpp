@@ -11,28 +11,44 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <exception>
+#include <expected>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
+#include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
+#include <asio/cancellation_type.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/address_v4.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
+#include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <kth/domain/message/transaction.hpp>
+#include <kth/infrastructure/formats/base_16.hpp>
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/noise.hpp>
+#include <kth/node/sv2/noise_credentials.hpp>
 #include <kth/node/sv2/template_provider.hpp>
 
 using namespace kth;
@@ -53,14 +69,14 @@ template <typename Message>
 data_chunk frame(Message const& message, uint16_t extension_type = 0) {
     auto const payload = to_data_chunk(message);
     auto bytes = to_data_chunk(message_header{extension_type, Message::message_type,
-        static_cast<uint32_t>(payload.size())});
+        uint32_t(payload.size())});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
 }
 
 template_provider_session::result process(template_provider_session& session,
     uint16_t extension_type, uint8_t message_type, data_chunk const& payload) {
-    return session.process({extension_type, message_type, static_cast<uint32_t>(payload.size())},
+    return session.process({extension_type, message_type, uint32_t(payload.size())},
         payload);
 }
 
@@ -148,6 +164,10 @@ struct listener_fixture {
     std::shared_ptr<completion> completed = std::make_shared<completion>();
     std::vector<std::shared_ptr<::asio::ip::tcp::socket>> clients;
     bool running = false;
+    // Another context the waits run too, when a case gives the provider one
+    // of its own: one that computes Noise handshakes, and that the case can
+    // hold by clearing this.
+    ::asio::io_context* computing = nullptr;
 
     explicit listener_fixture(node::sv2_settings const& settings, bool local_admission = false)
         : submissions(local_admission ? std::make_shared<blockchain::block_submission_channel>(4, 1) : nullptr)
@@ -176,8 +196,19 @@ struct listener_fixture {
         while ( ! predicate() && std::chrono::steady_clock::now() < deadline) {
             io.restart();
             io.run_for(5ms);
+            if (computing != nullptr) {
+                computing->restart();
+                (void)computing->poll();
+            }
         }
         return predicate();
+    }
+
+    // Every handler that is ready, until none is: what the provider does with
+    // what it has already been sent, waiting for nothing more.
+    void drain() {
+        io.restart();
+        while (io.poll() != 0) {}
     }
 
     template <typename T>
@@ -241,6 +272,13 @@ struct listener_fixture {
     }
 
     std::shared_ptr<operation> read(::asio::ip::tcp::socket& client, size_t size) {
+        auto state = start_read(client, size);
+        REQUIRE(wait_until([&] { return state->done; }));
+        return state;
+    }
+
+    // A read left running, for a case that checks it has not completed yet.
+    std::shared_ptr<operation> start_read(::asio::ip::tcp::socket& client, size_t size) {
         auto state = std::make_shared<operation>();
         state->bytes.resize(size);
         ::asio::async_read(client, ::asio::buffer(state->bytes),
@@ -249,7 +287,6 @@ struct listener_fixture {
                 state->size = count;
                 state->done = true;
             });
-        REQUIRE(wait_until([&] { return state->done; }));
         return state;
     }
 
@@ -614,7 +651,7 @@ TEST_CASE("sv2 session closes on malformed, server-only and undefined messages",
     auto session = ready_session();
     auto const bytes = to_data_chunk(request_transaction_data{7});
     require_closed(session.process({0, request_transaction_data::message_type,
-        static_cast<uint32_t>(bytes.size() + 1)}, bytes));
+        uint32_t(bytes.size() + 1)}, bytes));
     template_provider_session oversized;
     require_closed(oversized.process({0, 0, template_provider_session::max_payload_size + 1}, {}));
 }
@@ -793,7 +830,7 @@ TEST_CASE("sv2 does not advertise templates outside coinbase or TDP limits", "[s
     SECTION("coinbase SigChecks cannot fit") { value.sigchecks_limit = 1; }
     SECTION("target overflows") { value.bits = 0x23010000; }
     SECTION("height prefix exceeds eight bytes") {
-        value.height = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+        value.height = size_t(std::numeric_limits<int64_t>::max());
     }
     auto session = ready_session();
     require_closed(session.set_template(std::move(value)));
@@ -948,6 +985,7 @@ TEST_CASE("sv2 listener closes a connection on an oversized, partial or channel 
 
 TEST_CASE("sv2 stop ends idle and half-read connections", "[sv2 template_provider]") {
     listener_fixture fixture(loopback_settings());
+    (void)seed_chain(fixture, 5);
     auto const port = fixture.start();
     auto idle = fixture.connect(port);
     auto in_header = fixture.connect(port);
@@ -955,10 +993,14 @@ TEST_CASE("sv2 stop ends idle and half-read connections", "[sv2 template_provide
     auto const bytes = frame(setup());
     fixture.write(*in_header, byte_span(bytes).first(3));
     fixture.write(*in_payload, byte_span(bytes).first(message_header::size + 1));
-    // A completed setup shows the listener is serving connections by now.
+    // One set up, with its constraints sent and its work received, waits for
+    // the next work: no setup deadline is left to end it.
     auto ready = fixture.connect(port);
     fixture.write(*ready, frame(setup()));
     (void)fixture.receive<setup_connection_success>(*ready);
+    fixture.write(*ready, frame(coinbase_output_constraints{120, 3}));
+    auto const work = fixture.receive<new_template>(*ready);
+    REQUIRE(fixture.receive<set_new_prev_hash>(*ready).template_id == work.template_id);
 
     fixture.stop();
     fixture.require_closed(*idle);
@@ -1273,3 +1315,690 @@ TEST_CASE("sv2 keeps a client through a moment without a template and sends one 
     fixture.stop();
     fixture.require_closed(*client);
 }
+
+#if ! defined(_WIN32)
+
+// The listener over Noise: the same flow through the encrypted transport, with
+// a client built from this tree's initiator.
+
+namespace {
+
+// The provider's clocks in these cases: certificates read `unix_now`, and a
+// wait ends once `steady_now` has been moved past its deadline. Neither moves
+// unless the case moves it, so no case depends on how fast it runs.
+struct test_clock {
+    explicit test_clock(::asio::io_context& io)
+        : wake(io, ::asio::steady_timer::time_point::max())
+    {}
+
+    uint32_t unix_now = 0;
+    size_t unix_reads = 0;
+    std::chrono::steady_clock::duration steady_now{};
+    // Waits begun: a connection's setup deadline starts one when it is
+    // accepted.
+    size_t waits = 0;
+    ::asio::steady_timer wake;
+
+    void advance(std::chrono::steady_clock::duration by) {
+        steady_now += by;
+        wake.cancel();
+    }
+};
+
+// Parameters, not lambda captures: they live in the coroutine frame.
+::asio::awaitable<void> wait_until_reached(std::shared_ptr<test_clock> clock,
+    std::chrono::steady_clock::duration deadline) {
+    while (clock->steady_now < deadline) {
+        (void)co_await clock->wake.async_wait(::asio::as_tuple(::asio::use_awaitable));
+        // Cancelled by the operation that awaits it, not woken by the case.
+        auto const state = co_await ::asio::this_coro::cancellation_state;
+        if (state.cancelled() != ::asio::cancellation_type::none) co_return;
+    }
+}
+
+// What the provider logs, kept for the case to read.
+struct captured_log {
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink
+        = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+    std::shared_ptr<spdlog::logger> previous = spdlog::default_logger();
+
+    captured_log() {
+        auto installed = std::make_shared<spdlog::logger>("captured", sink);
+        installed->set_level(spdlog::level::trace);
+        spdlog::set_default_logger(installed);
+    }
+    ~captured_log() { spdlog::set_default_logger(previous); }
+    captured_log(captured_log const&) = delete;
+    captured_log& operator=(captured_log const&) = delete;
+
+    [[nodiscard]] size_t count(std::string_view text) const {
+        auto const lines = sink->last_formatted();
+        return size_t(std::count_if(lines.begin(), lines.end(), [text](std::string const& line) {
+            return line.find(text) != std::string::npos;
+        }));
+    }
+};
+
+template_provider_clock provider_clock(std::shared_ptr<test_clock> clock) {
+    return {
+        [clock]() -> std::expected<uint32_t, noise_error> {
+            ++clock->unix_reads;
+            return clock->unix_now;
+        },
+        [clock](std::chrono::steady_clock::duration duration) {
+            ++clock->waits;
+            return wait_until_reached(clock, clock->steady_now + duration);
+        }};
+}
+
+struct noise_listener_fixture : listener_fixture {
+    node::sv2_settings noise_settings;
+    hash_digest authority{};
+    std::shared_ptr<test_clock> clock = std::make_shared<test_clock>(io);
+    // Frames opened by a read that held more than the one asked for.
+    std::map<noise_transport const*, std::deque<data_chunk>> opened;
+
+    explicit noise_listener_fixture(::asio::any_io_executor handshakes = {})
+        : listener_fixture(loopback_settings())
+        , noise_settings(loopback_settings())
+    {
+        auto const now = noise_clock();
+        REQUIRE(now.has_value());
+        clock->unix_now = *now;
+        noise_settings.noise = true;
+        noise_settings.static_key_file = (chain.dir() / "noise-static").string();
+        noise_settings.authority_key_file = (chain.dir() / "noise-authority").string();
+        auto loaded = credentials();
+        authority = loaded.authority_public_key;
+        configure(std::move(loaded), std::move(handshakes));
+    }
+
+    noise_credentials credentials() {
+        auto loaded = load_noise_credentials(noise_settings, clock->unix_now);
+        INFO(loaded.error_or(""));
+        REQUIRE(loaded.has_value());
+        return std::move(*loaded);
+    }
+
+    // Credentials whose certificate was signed offline for [from, until]:
+    // the authority's public key is pinned and its secret not loaded.
+    noise_credentials offline(uint32_t from, uint32_t until) {
+        auto const online = credentials();
+        REQUIRE(online.authority.has_value());
+        auto const certificate = noise_certificate::sign(online.authority->secret(),
+            online.static_key.public_key(), from, until);
+        REQUIRE(certificate.has_value());
+        noise_settings.certificate_file = (chain.dir() / "offline-certificate").string();
+        {
+            auto const bytes = certificate->bytes();
+            std::ofstream output(noise_settings.certificate_file, std::ios::binary);
+            std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
+            REQUIRE(output.good());
+        }
+        noise_settings.authority_public_key = noise_authority_key(authority);
+        auto loaded = credentials();
+        REQUIRE_FALSE(loaded.authority.has_value());
+        return loaded;
+    }
+
+    void configure(noise_credentials value, ::asio::any_io_executor handshakes = {}) {
+        provider = std::make_shared<template_provider>(noise_settings, io.get_executor(),
+            chain.chain(), work_changes.subscribe(), std::move(value), provider_clock(clock),
+            std::move(handshakes));
+    }
+
+    data_chunk first_flight(noise_initiator& initiator) {
+        auto const first = initiator.start();
+        REQUIRE(first.has_value());
+        return *first;
+    }
+
+    noise_transport handshake(::asio::ip::tcp::socket& client) {
+        noise_initiator initiator(noise_keypair::generate(), authority, clock->unix_now);
+        auto const first = first_flight(initiator);
+        write(client, byte_span(first).first(13));
+        write(client, byte_span(first).subspan(13));
+        auto const second = read(client, noise_responder::flight_size);
+        REQUIRE_FALSE(second->error);
+        auto const keys = initiator.finish(second->bytes);
+        REQUIRE(keys.has_value());
+        return noise_transport(*keys, true, u24_max);
+    }
+
+    template <typename Message>
+    data_chunk sealed(noise_transport& transport, Message const& message) {
+        auto bytes = transport.encrypt_frame(frame(message));
+        REQUIRE(bytes.has_value());
+        return std::move(*bytes);
+    }
+
+    template <typename Message>
+    void send(::asio::ip::tcp::socket& client, noise_transport& transport, Message const& message) {
+        auto const bytes = sealed(transport, message);
+        write(client, byte_span(bytes).first(7));
+        write(client, byte_span(bytes).subspan(7));
+    }
+
+    std::shared_ptr<operation> read_some(::asio::ip::tcp::socket& client, size_t limit) {
+        auto state = std::make_shared<operation>();
+        state->bytes.resize(limit);
+        client.async_read_some(::asio::buffer(state->bytes),
+            [state](std::error_code error, size_t count) {
+                state->error = error;
+                state->size = count;
+                state->done = true;
+            });
+        REQUIRE(wait_until([&] { return state->done; }));
+        state->bytes.resize(state->size);
+        return state;
+    }
+
+    // The next frame from the provider. A byte at a time, `bytewise` also
+    // proves that the decryptor keeps an incomplete header or tag without
+    // taking it for a frame; otherwise whatever has arrived is read at once.
+    template <typename Message>
+    Message receive(::asio::ip::tcp::socket& client, noise_transport& transport,
+        bool bytewise = false) {
+        auto& queued = opened[&transport];
+        auto const deadline = std::chrono::steady_clock::now() + 5s;
+        for (size_t count = 0; queued.empty() && count < 65536; ++count) {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            auto const next = bytewise ? read(client, 1) : read_some(client, 4096);
+            REQUIRE_FALSE(next->error);
+            auto received = transport.feed(next->bytes);
+            REQUIRE(received.status.has_value());
+            if (bytewise) REQUIRE(received.frames.size() <= 1);
+            for (auto& frame : received.frames) queued.push_back(std::move(frame));
+        }
+        REQUIRE_FALSE(queued.empty());
+        auto const frame = std::move(queued.front());
+        queued.pop_front();
+        return response<Message>(frame);
+    }
+};
+
+} // namespace
+
+TEST_CASE("sv2 Noise listener serves setup and chain templates over encrypted frames", "[sv2 noise]") {
+    noise_listener_fixture fixture;
+    auto const trunk = seed_chain(fixture, 5);
+    auto const expected = fixture.execute(fixture.chain.chain().fetch_mining_template(
+        blockchain::coinbase_reserve{248 + 120, 3}));
+    REQUIRE(expected.has_value());
+    auto client = fixture.connect(fixture.start());
+    auto transport = fixture.handshake(*client);
+    fixture.send(*client, transport, setup());
+    auto const success = fixture.receive<setup_connection_success>(*client, transport, true);
+    REQUIRE(success.used_version == 2);
+    REQUIRE(success.flags == 0);
+
+    fixture.send(*client, transport, coinbase_output_constraints{120, 3});
+    auto const work = fixture.receive<new_template>(*client, transport, true);
+    auto const previous = fixture.receive<set_new_prev_hash>(*client, transport, true);
+    REQUIRE(work.template_id == previous.template_id);
+    REQUIRE(work.future_template);
+    REQUIRE(work.version == expected->version);
+    REQUIRE(work.coinbase_tx_value_remaining == expected->coinbase_value);
+    REQUIRE(previous.prev_hash == trunk.back().hash());
+    REQUIRE(previous.n_bits == expected->bits);
+
+    fixture.send(*client, transport, request_transaction_data{work.template_id});
+    fixture.finish_writing(*client);
+    REQUIRE(fixture.receive<request_transaction_data_success>(*client, transport).template_id
+        == work.template_id);
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener never downgrades and ends handshakes at the setup timeout", "[sv2 noise]") {
+    noise_listener_fixture fixture;
+    auto const port = fixture.start();
+    SECTION("a plaintext setup shorter than a first flight gets nothing and is closed") {
+        auto client = fixture.connect(port);
+        auto const bytes = frame(setup());
+        REQUIRE(bytes.size() < noise_initiator::flight_size);
+        fixture.write(*client, byte_span(bytes).first(3));
+        fixture.write(*client, byte_span(bytes).subspan(3));
+        fixture.finish_writing(*client);
+        fixture.require_closed(*client);
+    }
+    SECTION("a plaintext setup of a first flight or more gets the handshake flight, never a setup answer") {
+        // Any 64 bytes are a first flight: the provider answers with its
+        // 234-byte flight. The bytes after them are read as an encrypted
+        // frame, which fails, and the connection is closed without the client
+        // having to stop writing.
+        auto message = setup();
+        message.endpoint_host = "a plaintext client of the Template Distribution Protocol";
+        auto const bytes = frame(message);
+        REQUIRE(bytes.size() >= noise_initiator::flight_size);
+        auto twice = bytes;
+        twice.insert(twice.end(), bytes.begin(), bytes.end());
+        REQUIRE(twice.size() >= noise_initiator::flight_size + noise_transport::encrypted_header_size);
+        auto client = fixture.connect(port);
+        fixture.write(*client, twice);
+        auto const answer = fixture.read(*client, noise_responder::flight_size);
+        REQUIRE_FALSE(answer->error);
+        CHECK(answer->size == noise_responder::flight_size);
+        fixture.require_closed(*client);
+    }
+    SECTION("idle and incomplete first flights end at the setup timeout") {
+        auto idle = fixture.connect(port);
+        auto partial = fixture.connect(port);
+        fixture.write(*partial, data_chunk(63, 1));
+        auto const idle_end = fixture.start_read(*idle, 1);
+        auto const partial_end = fixture.start_read(*partial, 1);
+        // Both accepted, each with its setup deadline running.
+        REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 2; }));
+        fixture.drain();
+        CHECK_FALSE(idle_end->done);
+        CHECK_FALSE(partial_end->done);
+        fixture.clock->advance(fixture.provider->setup_timeout);
+        REQUIRE(fixture.wait_until([&] { return idle_end->done && partial_end->done; }));
+        CHECK(idle_end->error == ::asio::error::eof);
+        CHECK(partial_end->error == ::asio::error::eof);
+    }
+    SECTION("stop joins an incomplete handshake") {
+        auto client = fixture.connect(port);
+        fixture.write(*client, data_chunk(13, 1));
+        fixture.stop();
+        fixture.require_closed(*client);
+    }
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener closes a client that completes the handshake and stays silent", "[sv2 noise]") {
+    // Noise NX does not authenticate the client, so anyone can complete a
+    // handshake. The setup timeout covers the whole setup, the handshake
+    // included: one that then sends nothing, or sets up and never sends its
+    // constraints, is closed and gives its place back. The test's clock says
+    // when the timeout has passed.
+    noise_listener_fixture fixture;
+    (void)seed_chain(fixture, 101);
+    auto const port = fixture.start();
+    auto const timeout = fixture.provider->setup_timeout;
+
+    SECTION("one that sends nothing after the handshake") {
+        auto client = fixture.connect(port);
+        (void)fixture.handshake(*client);
+        auto const end = fixture.start_read(*client, 1);
+        // A moment before the timeout it is still open.
+        fixture.clock->advance(timeout - 1s);
+        fixture.drain();
+        CHECK_FALSE(end->done);
+        fixture.clock->advance(1s);
+        REQUIRE(fixture.wait_until([&] { return end->done; }));
+        CHECK(end->error == ::asio::error::eof);
+    }
+    SECTION("one that sets up and never sends its constraints") {
+        auto client = fixture.connect(port);
+        auto transport = fixture.handshake(*client);
+        fixture.send(*client, transport, setup());
+        (void)fixture.receive<setup_connection_success>(*client, transport);
+        fixture.clock->advance(timeout);
+        fixture.require_closed(*client);
+    }
+    SECTION("a listener full of them serves the next client once they are closed") {
+        // 64 is the listener's limit of connections: all held by clients that
+        // completed the handshake and went silent. No time passes, so none
+        // of them is closed before the next client connects.
+        std::vector<std::shared_ptr<::asio::ip::tcp::socket>> silent;
+        for (int i = 0; i < 64; ++i) {
+            silent.push_back(fixture.connect(port));
+            (void)fixture.handshake(*silent.back());
+        }
+        REQUIRE(fixture.clock->waits == 64);
+
+        // The next one connects and sends its first flight, and is not
+        // served: the listener does not accept it while it is full.
+        auto next = fixture.connect(port);
+        noise_initiator initiator(noise_keypair::generate(), fixture.authority,
+            fixture.clock->unix_now);
+        fixture.write(*next, fixture.first_flight(initiator));
+        auto const answer = fixture.start_read(*next, noise_responder::flight_size);
+        fixture.drain();
+        CHECK(fixture.clock->waits == 64);
+        CHECK_FALSE(answer->done);
+
+        // At the setup timeout all 64 are closed, and the next one is served.
+        fixture.clock->advance(timeout);
+        for (auto const& socket : silent) fixture.require_closed(*socket);
+        REQUIRE(fixture.wait_until([&] { return answer->done; }));
+        REQUIRE_FALSE(answer->error);
+        auto const keys = initiator.finish(answer->bytes);
+        REQUIRE(keys.has_value());
+        noise_transport transport(*keys, true, u24_max);
+        fixture.send(*next, transport, setup());
+        REQUIRE(fixture.receive<setup_connection_success>(*next, transport).used_version == 2);
+    }
+    SECTION("one that has its work is kept past it") {
+        auto client = fixture.connect(port);
+        auto transport = fixture.handshake(*client);
+        fixture.send(*client, transport, setup());
+        (void)fixture.receive<setup_connection_success>(*client, transport);
+        fixture.send(*client, transport, coinbase_output_constraints{120, 3});
+        auto const work = fixture.receive<new_template>(*client, transport);
+        (void)fixture.receive<set_new_prev_hash>(*client, transport);
+        fixture.clock->advance(2 * timeout);
+        fixture.send(*client, transport, request_transaction_data{work.template_id});
+        REQUIRE(fixture.receive<request_transaction_data_success>(*client, transport).template_id
+            == work.template_id);
+    }
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener serves a client while another handshake is computed", "[sv2 noise]") {
+    // The key generation and the two ECDH of each handshake run on an
+    // executor of their own, which this case runs itself. While it holds one
+    // handshake there, a client already set up is served: the strand that
+    // serves every connection does not wait for the cryptography. A provider
+    // that computed it on that strand would answer the held handshake without
+    // this executor, and the case would see the answer before it lets it go.
+    ::asio::io_context handshakes;
+    noise_listener_fixture fixture(handshakes.get_executor());
+    fixture.computing = &handshakes;
+    (void)seed_chain(fixture, 101);
+    auto const port = fixture.start();
+
+    auto served = fixture.connect(port);
+    auto transport = fixture.handshake(*served);
+    fixture.send(*served, transport, setup());
+    (void)fixture.receive<setup_connection_success>(*served, transport);
+    fixture.send(*served, transport, coinbase_output_constraints{120, 3});
+    auto const work = fixture.receive<new_template>(*served, transport);
+    (void)fixture.receive<set_new_prev_hash>(*served, transport);
+
+    // Hold the handshakes. The provider reads the clock once it has the first
+    // flight, and in the same turn posts its cryptography.
+    fixture.computing = nullptr;
+    auto const reads = fixture.clock->unix_reads;
+    auto held = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*held, fixture.first_flight(initiator));
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->unix_reads == reads + 1; }));
+    auto const answer = fixture.start_read(*held, noise_responder::flight_size);
+
+    fixture.send(*served, transport, request_transaction_data{work.template_id});
+    REQUIRE(fixture.receive<request_transaction_data_success>(*served, transport).template_id
+        == work.template_id);
+    fixture.drain();
+    CHECK_FALSE(answer->done);
+
+    // Let go, the held handshake completes.
+    fixture.computing = &handshakes;
+    REQUIRE(fixture.wait_until([&] { return answer->done; }));
+    REQUIRE_FALSE(answer->error);
+    auto const keys = initiator.finish(answer->bytes);
+    REQUIRE(keys.has_value());
+    noise_transport held_transport(*keys, true, u24_max);
+    fixture.send(*held, held_transport, setup());
+    REQUIRE(fixture.receive<setup_connection_success>(*held, held_transport).used_version == 2);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener answers a valid frame that arrives with a bad one", "[sv2 noise]") {
+    // SetupConnection and a tampered frame in the same write: the setup is
+    // answered, then the connection is closed. The answer does not depend on
+    // whether both frames were read at once.
+    for (bool const together : {true, false}) {
+        CAPTURE(together);
+        noise_listener_fixture fixture;
+        auto client = fixture.connect(fixture.start());
+        auto transport = fixture.handshake(*client);
+        auto bytes = fixture.sealed(transport, setup());
+        auto bad = fixture.sealed(transport, coinbase_output_constraints{120, 3});
+        bad.back() ^= 1;
+        if (together) {
+            bytes.insert(bytes.end(), bad.begin(), bad.end());
+            fixture.write(*client, bytes);
+        } else {
+            fixture.write(*client, bytes);
+            fixture.write(*client, bad);
+        }
+        REQUIRE(fixture.receive<setup_connection_success>(*client, transport).used_version == 2);
+        fixture.require_closed(*client);
+        fixture.stop();
+    }
+}
+
+TEST_CASE("sv2 Noise listener closes on split encrypted tag failures", "[sv2 noise]") {
+    for (bool const payload_tag : {false, true}) {
+        CAPTURE(payload_tag);
+        noise_listener_fixture fixture;
+        auto client = fixture.connect(fixture.start());
+        auto transport = fixture.handshake(*client);
+        auto bytes = fixture.sealed(transport, setup());
+        bytes[payload_tag ? bytes.size() - 1 : noise_transport::encrypted_header_size - 1] ^= 1;
+        if ( ! payload_tag) bytes.resize(noise_transport::encrypted_header_size);
+        auto const split = payload_tag ? bytes.size() - 1 : noise_transport::encrypted_header_size - 1;
+        fixture.write(*client, byte_span(bytes).first(split));
+        fixture.write(*client, byte_span(bytes).subspan(split));
+        // Refused as it is, with the client still able to write: a provider
+        // that took the header would wait for its payload, and the read
+        // below would end at its limit instead.
+        fixture.require_closed(*client);
+        fixture.stop();
+    }
+}
+
+TEST_CASE("sv2 Noise listener refuses handshakes once an offline certificate expires", "[sv2 noise]") {
+    // The certificate's window is read against the provider's clock, which
+    // this case moves past its end.
+    noise_listener_fixture fixture;
+    auto const now = fixture.clock->unix_now;
+    auto const online = fixture.credentials();
+    REQUIRE(online.authority.has_value());
+    auto const certificate = noise_certificate::sign(online.authority->secret(),
+        online.static_key.public_key(), now - 10, now + 3);
+    REQUIRE(certificate.has_value());
+    fixture.noise_settings.certificate_file = (fixture.chain.dir() / "offline-certificate").string();
+    {
+        auto const bytes = certificate->bytes();
+        std::ofstream output(fixture.noise_settings.certificate_file, std::ios::binary);
+        std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
+        REQUIRE(output.good());
+    }
+    fixture.noise_settings.authority_public_key = noise_authority_key(fixture.authority);
+    auto offline = fixture.credentials();
+    REQUIRE_FALSE(offline.authority.has_value());
+    fixture.configure(std::move(offline));
+    auto const port = fixture.start();
+
+    // Inside its window, to its last second, handshakes complete.
+    auto served = fixture.connect(port);
+    (void)fixture.handshake(*served);
+    fixture.clock->unix_now = now + 3;
+    auto last = fixture.connect(port);
+    (void)fixture.handshake(*last);
+
+    fixture.clock->unix_now = now + 4;
+    auto client = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*client, fixture.first_flight(initiator));
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener does not send an offline certificate that ends while it computes the answer", "[sv2 noise]") {
+    // The client checks the window when the answer reaches it, so it is
+    // checked again before the answer is sent. The handshake is computed on
+    // an executor this case holds while the certificate ends.
+    captured_log log;
+    ::asio::io_context handshakes;
+    noise_listener_fixture fixture(handshakes.get_executor());
+    fixture.computing = &handshakes;
+    auto const now = fixture.clock->unix_now;
+    fixture.configure(fixture.offline(now - 10, now + 3), handshakes.get_executor());
+    auto const port = fixture.start();
+    // The certificate's watch has read the clock and waits.
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 1; }));
+
+    // The first flight arrives in the certificate's last second, and its
+    // answer is held.
+    fixture.clock->unix_now = now + 3;
+    fixture.computing = nullptr;
+    auto const reads = fixture.clock->unix_reads;
+    auto client = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*client, fixture.first_flight(initiator));
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->unix_reads == reads + 1; }));
+
+    // The certificate ends before the answer is computed: nothing is sent.
+    fixture.clock->unix_now = now + 4;
+    fixture.computing = &handshakes;
+    fixture.require_closed(*client);
+    CHECK(log.count("Refusing every Noise handshake") == 1);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener notices a system clock set past an offline certificate's end", "[sv2 noise]") {
+    // The watch waits on a steady clock, at most certificate_recheck at a
+    // time, for moments on the system clock. One set past the certificate's
+    // end, as at boot, is noticed at the next recheck, not once the wait for
+    // the middle of the window, an hour away, would have ended.
+    captured_log log;
+    noise_listener_fixture fixture;
+    auto const now = fixture.clock->unix_now;
+    fixture.configure(fixture.offline(now - 10, now + 7200));
+    (void)fixture.start();
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 1; }));
+    fixture.drain();
+    CHECK(log.count("every Noise handshake is refused") == 0);
+
+    fixture.clock->unix_now = now + 7201;
+    fixture.clock->advance(template_provider::certificate_recheck);
+    REQUIRE(fixture.wait_until([&] { return log.count("every Noise handshake is refused") == 1; }));
+    // Ended already: there is nothing left to renew it before.
+    CHECK(log.count("sign a new one for the static public key") == 0);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise listener warns before an offline certificate ends and says when it has", "[sv2 noise]") {
+    // A certificate valid from 10 seconds before the start to 90 after: less
+    // than half of its window is left 40 seconds in. The provider waits for
+    // each moment on its clock, which this case moves.
+    captured_log log;
+    noise_listener_fixture fixture;
+    auto const now = fixture.clock->unix_now;
+    auto const online = fixture.credentials();
+    REQUIRE(online.authority.has_value());
+    auto const certificate = noise_certificate::sign(online.authority->secret(),
+        online.static_key.public_key(), now - 10, now + 90);
+    REQUIRE(certificate.has_value());
+    fixture.noise_settings.certificate_file = (fixture.chain.dir() / "offline-certificate").string();
+    {
+        auto const bytes = certificate->bytes();
+        std::ofstream output(fixture.noise_settings.certificate_file, std::ios::binary);
+        std::copy(bytes.begin(), bytes.end(), std::ostreambuf_iterator<char>(output));
+        REQUIRE(output.good());
+    }
+    fixture.noise_settings.authority_public_key = noise_authority_key(fixture.authority);
+    fixture.configure(fixture.credentials());
+    auto const port = fixture.start();
+    auto const warning = "sign a new one for the static public key";
+    auto const ended = "every Noise handshake is refused";
+
+    // The watch waits for the middle of the window; nothing is said before.
+    REQUIRE(fixture.wait_until([&] { return fixture.clock->waits == 1; }));
+    fixture.drain();
+    CHECK(log.count(warning) == 0);
+    fixture.clock->unix_now = now + 40;
+    fixture.clock->advance(40s);
+    REQUIRE(fixture.wait_until([&] { return log.count(warning) == 1; }));
+    CHECK(log.count(encode_base16(online.static_key.public_key())) >= 1);
+
+    // Handshakes complete until the end of the window.
+    fixture.clock->unix_now = now + 90;
+    auto served = fixture.connect(port);
+    (void)fixture.handshake(*served);
+    CHECK(log.count(ended) == 0);
+
+    fixture.clock->unix_now = now + 91;
+    fixture.clock->advance(51s);
+    REQUIRE(fixture.wait_until([&] { return log.count(ended) == 1; }));
+    // Refused from then on, and said once.
+    auto refused = fixture.connect(port);
+    noise_initiator initiator(noise_keypair::generate(), fixture.authority, fixture.clock->unix_now);
+    fixture.write(*refused, fixture.first_flight(initiator));
+    fixture.require_closed(*refused);
+    CHECK(log.count(ended) == 1);
+    CHECK(log.count("Refusing every Noise handshake") == 0);
+    CHECK(log.count(warning) == 1);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 Noise stop joins partial encrypted headers and payloads", "[sv2 noise]") {
+    noise_listener_fixture fixture;
+    (void)seed_chain(fixture, 5);
+    auto const port = fixture.start();
+    auto in_header = fixture.connect(port);
+    auto header_transport = fixture.handshake(*in_header);
+    auto const header_bytes = fixture.sealed(header_transport, setup());
+    fixture.write(*in_header, byte_span(header_bytes).first(3));
+
+    auto in_payload = fixture.connect(port);
+    auto payload_transport = fixture.handshake(*in_payload);
+    auto const payload_bytes = fixture.sealed(payload_transport, setup());
+    fixture.write(*in_payload,
+        byte_span(payload_bytes).first(noise_transport::encrypted_header_size + 1));
+
+    // One set up, with its constraints sent and its work received, waits for
+    // the next work: no setup deadline is left to end it.
+    auto ready = fixture.connect(port);
+    auto ready_transport = fixture.handshake(*ready);
+    fixture.send(*ready, ready_transport, setup());
+    REQUIRE(fixture.receive<setup_connection_success>(*ready, ready_transport).used_version == 2);
+    fixture.send(*ready, ready_transport, coinbase_output_constraints{120, 3});
+    auto const work = fixture.receive<new_template>(*ready, ready_transport);
+    REQUIRE(fixture.receive<set_new_prev_hash>(*ready, ready_transport).template_id
+        == work.template_id);
+    fixture.stop();
+    fixture.require_closed(*in_header);
+    fixture.require_closed(*in_payload);
+    fixture.require_closed(*ready);
+}
+
+TEST_CASE("sv2 Noise preserves setup and frame refusal across reads", "[sv2 noise]") {
+    // As in plaintext, only a frame the client stopped sending is refused at
+    // EOF. The others are refused as they are, with the client still able to
+    // write: a provider that waited for more would not close, and the read
+    // at the end would fail at its limit.
+    noise_listener_fixture fixture;
+    auto client = fixture.connect(fixture.start());
+    auto transport = fixture.handshake(*client);
+    SECTION("unsupported setup receives an encrypted error") {
+        auto message = setup();
+        message.protocol = setup_connection::protocol_mining;
+        fixture.send(*client, transport, message);
+        REQUIRE(fixture.receive<setup_connection_error>(*client, transport).error_code
+            == "unsupported-protocol");
+    }
+    SECTION("channel messages remain invalid") {
+        fixture.send(*client, transport, setup());
+        (void)fixture.receive<setup_connection_success>(*client, transport);
+        auto const bytes = transport.encrypt_frame(frame(coinbase_output_constraints{120, 3},
+            message_header::channel_msg_flag));
+        REQUIRE(bytes.has_value());
+        fixture.write(*client, byte_span(*bytes).first(21));
+        fixture.write(*client, byte_span(*bytes).subspan(21));
+    }
+    SECTION("an oversized authenticated header is refused before its payload") {
+        auto plain = to_data_chunk(message_header{0, 0,
+            template_provider_session::max_payload_size + 1});
+        plain.resize(message_header::size + template_provider_session::max_payload_size + 1);
+        auto const bytes = transport.encrypt_frame(plain);
+        REQUIRE(bytes.has_value());
+        // The authenticated header alone: its payload is never sent.
+        fixture.write(*client, byte_span(*bytes).first(21));
+        fixture.write(*client, byte_span(*bytes).subspan(21, 1));
+    }
+    SECTION("an incomplete encrypted payload is refused at EOF") {
+        auto const bytes = fixture.sealed(transport, setup());
+        fixture.write(*client, byte_span(bytes).first(21));
+        fixture.write(*client, byte_span(bytes).subspan(21, bytes.size() - 22));
+        fixture.finish_writing(*client);
+    }
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+#endif
