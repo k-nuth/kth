@@ -1759,7 +1759,8 @@ void register_builtin_methods(dispatcher& d) {
     d.add("getnetworkinfo", get_network_info);
     d.add("getrawtransaction", get_raw_transaction);
     d.add("getblock", get_block);
-    d.add("sendrawtransaction", send_raw_transaction);
+    // Admission runs to completion independently of the submitting socket.
+    d.add("sendrawtransaction", send_raw_transaction, disconnect_watch::unnecessary);
     d.add("testmempoolaccept", test_mempool_accept);
     d.add("validateaddress", validate_address);
     d.add("getindexinfo", get_index_info);

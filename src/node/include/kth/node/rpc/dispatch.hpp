@@ -103,6 +103,10 @@ using handler_fn = std::function<
     ::asio::awaitable<std::expected<std::string, rpc_error>>(
         method_context&, request const&)>;
 
+// By default the server watches the socket for handlers that can wait for
+// work. An independent handler always finishes even if the client leaves.
+enum class disconnect_watch { required, unnecessary };
+
 // Routes a parsed JSON-RPC request to its registered handler and wraps the
 // outcome (or any error) in a JSON-RPC response envelope.
 struct dispatcher {
@@ -116,6 +120,7 @@ struct dispatcher {
     // Complete registration before concurrent handle() calls begin. Install
     // help last: its results capture the complete method catalog.
     void add(std::string method, handler_fn handler);
+    void add(std::string method, handler_fn handler, disconnect_watch watch);
     [[nodiscard]] bool has(std::string_view method) const;
 
     // The registered method names, sorted.
@@ -128,10 +133,22 @@ struct dispatcher {
     [[nodiscard]] ::asio::awaitable<std::string>
     handle(method_context& ctx, std::string_view body) const;
 
+    // Resolve the handler once so the HTTP session can decide whether to
+    // read ahead before starting it. Batches can include a long poll.
+    struct invocation {
+        disconnect_watch watch;
+        ::asio::awaitable<std::string> response;
+    };
+    [[nodiscard]] invocation prepare(method_context& ctx, std::string_view body) const;
+
 private:
-    // One request object: its handler's outcome in a response envelope.
+    struct method_entry {
+        handler_fn handler;
+        disconnect_watch watch;
+    };
+    [[nodiscard]] invocation prepare_single(method_context& ctx, std::string_view body) const;
     [[nodiscard]] ::asio::awaitable<std::string>
-    handle_request(method_context& ctx, std::string_view body) const;
+    handle_batch(method_context& ctx, std::string_view body) const;
 
     struct method_hash {
         using is_transparent = void;
@@ -139,7 +156,7 @@ private:
             return std::hash<std::string_view>{}(value);
         }
     };
-    boost::unordered_flat_map<std::string, handler_fn, method_hash, std::equal_to<>> methods_;
+    boost::unordered_flat_map<std::string, method_entry, method_hash, std::equal_to<>> methods_;
     std::vector<std::string> method_names_;
 };
 

@@ -45,6 +45,7 @@
 #include <kth/node/rpc/dispatch.hpp>
 #include <kth/node/rpc/server.hpp>
 #include <kth/node/settings.hpp>
+#include "../../blockchain/test/regtest_miner.hpp"
 #include "../../blockchain/test/reorg_chain_fixture.hpp"
 
 using namespace kth;
@@ -489,6 +490,31 @@ TEST_CASE("rpc server answers every request pipelined on one connection", "[rpc 
     CHECK(answers[1].find(R"("id":2)") != std::string::npos);
     CHECK(answers[2].find(R"("id":3)") != std::string::npos);
     CHECK_NOTHROW(fixture.finish());
+}
+
+TEST_CASE("rpc server admits a spend before a pipelined batch that waits for disconnect", "[rpc server][rpc held]") {
+    held_requests held("rpc_server_admission_pipeline");
+    REQUIRE(held.fixture.start());
+    auto& chain = held.fixture.chain.chain();
+    auto const flags = chain.chain_settings().enabled_flags();
+    auto const parent = std::make_shared<domain::message::transaction>(
+        test::spend_p2pkh(test::coinbase_tx(1, 0, 100000), 0, 99000, flags));
+    REQUIRE(chain.mempool_ref().add(blockchain::mempool_entry{
+        parent, 1000u, uint32_t(parent->serialized_size(true)), 0u, 0u}));
+    auto const tx = test::spend_p2pkh(*parent, 0, 98000, flags);
+    auto const submit = R"({"method":"sendrawtransaction","params":[")"
+        + encode_base16(to_data_chunk(tx, true)) + R"("],"id":1})";
+
+    // One write and a half-close. Admission must finish and leave the
+    // following batch intact. Only the batch needs to observe the EOF.
+    auto const answers = bodies(held.fixture.exchange(post(submit, "keep-alive")
+        + post(R"([{"method":"hold","id":2},{"method":"getblockcount","id":3}])", "close")));
+    REQUIRE(answers.size() == 2);
+    CHECK(answers[0] == node::rpc::build_success("1", '"' + encode_hash(tx.hash()) + '"') + "\n");
+    CHECK(chain.mempool_ref().contains(tx.hash()));
+    CHECK(answers[1] == "[" + node::rpc::build_success("2", R"("connection_closed")")
+        + "," + node::rpc::build_success("3", "0") + "]\n");
+    CHECK_NOTHROW(held.fixture.finish());
 }
 
 TEST_CASE("rpc server reports bind failure to its startup waiter", "[rpc server]") {
