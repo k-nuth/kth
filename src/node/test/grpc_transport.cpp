@@ -281,17 +281,17 @@ TEST_CASE("grpc transport cancels the handler when the client cancels", "[grpc t
     REQUIRE(port.has_value());
     client c(*port);
 
-    std::promise<grpc::ClientContext*> context_ready;
-    auto context_future = context_ready.get_future();
+    // The call can return while TryCancel is still using the context.
+    // Keep it alive until both have finished, including on early test exit.
+    grpc::ClientContext context;
     auto call = std::async(std::launch::async, [&] {
-        return c.call<v1::GetBlockResponse>(&v1::NodeService::Stub::GetBlock,
-            [] { v1::GetBlockRequest r; r.set_hash(hash_bytes(1)); return r; }(),
-            [&](grpc::ClientContext& context) { context_ready.set_value(&context); });
+        v1::GetBlockRequest request;
+        request.set_hash(hash_bytes(1));
+        return c.call<v1::GetBlockResponse>(&v1::NodeService::Stub::GetBlock, request, context);
     });
-    auto* context = context_future.get();
     REQUIRE(entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
 
-    context->TryCancel();
+    context.TryCancel();
     REQUIRE(call.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     CHECK(call.get().status.error_code() == grpc::StatusCode::CANCELLED);
 
