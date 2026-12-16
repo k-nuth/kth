@@ -1822,6 +1822,95 @@ TEST_CASE("getblocktemplate answers a long poll on a mempool change only after t
     }
 }
 
+TEST_CASE("getblocktemplate holds a long poll past its wait while a block is being connected", "[rpc dispatch][rpc longpoll]") {
+    test::chain_fixture fixture("rpc_longpoll_transition", 0);
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+
+    // 101 connected blocks, so a spend of block 1's coinbase is admitted and
+    // selected.
+    constexpr uint32_t tip_height = 101;
+    auto const base_time = uint32_t(zulu_time()) - (tip_height + 10) * test::block_spacing;
+    std::vector<domain::chain::block> trunk;
+    auto prev = domain::chain::block::genesis_regtest().hash();
+    for (uint32_t h = 1; h <= tip_height; ++h) {
+        trunk.push_back(test::mine_block(prev, h, base_time + h * test::block_spacing, 0, {}, 0));
+        prev = trunk.back().hash();
+    }
+    REQUIRE(fixture.organizer().add_headers(test::headers_of(trunk)).headers_added == trunk.size());
+    test::persist_headers(fixture, trunk, 1);
+    test::connect_bodies(fixture, trunk, 1);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == tip_height);
+
+    // In the mempool before the template, so the template is built on it.
+    auto const& funding = trunk.front().transactions().front();
+    auto const spend = test::spend_p2pkh(funding, 0, funding.outputs()[0].value() - 1000u,
+        fixture.chain().chain_settings().enabled_flags());
+    auto const tx = std::make_shared<domain::message::transaction>(spend);
+    REQUIRE(admit(fixture.chain(), tx) == error::success);
+
+    node::mining::job_store jobs(1, 60);
+    node::rpc::method_context context{fixture.chain(), jobs};
+    node::rpc::dispatcher dispatcher;
+    node::rpc::register_builtin_methods(dispatcher);
+    ::asio::io_context io;
+    auto first = ::asio::co_spawn(io, dispatcher.handle(context,
+        R"({"method":"getblocktemplate","params":[],"id":21})"), ::asio::use_future);
+    io.run();
+    auto const first_reply = first.get();
+    REQUIRE(first_reply.find(R"("txid":")" + encode_hash(tx->hash()) + '"') != std::string::npos);
+    auto const id = longpollid_of(first_reply);
+    REQUIRE_FALSE(id.empty());
+
+    held_template_request held(dispatcher, fixture.chain(), jobs, id,
+        std::chrono::milliseconds(200));
+    // The wait is over and the mempool has not changed: still held.
+    CHECK_FALSE(held.answered_within(std::chrono::seconds(1)));
+
+    // Connecting a block that confirms `tx` takes it out of the mempool before
+    // the new tip is published, and no template can be built until the
+    // connection ends. That change is not an answer yet: the ring that ends
+    // the connection is.
+    std::vector<domain::chain::block> const confirming{test::mine_block(prev, tip_height + 1,
+        base_time + (tip_height + 1) * test::block_spacing, 0, {spend}, 0)};
+    REQUIRE(fixture.chain().begin_transition());
+    fixture.chain().mempool_remove_for_block(confirming.front());
+    REQUIRE( ! fixture.chain().mempool_ref().contains(tx->hash()));
+    CHECK_FALSE(held.answered_within(std::chrono::seconds(1)));
+    fixture.chain().end_transition();
+
+    REQUIRE(held.answered_within(std::chrono::seconds(30)));
+    auto const reply = held.reply.get();
+    INFO(reply);
+    CHECK(reply.find(R"("error":null)") != std::string::npos);
+    CHECK(reply.find(R"("txid":")" + encode_hash(tx->hash()) + '"') == std::string::npos);
+    CHECK_FALSE(longpollid_of(reply).empty());
+    CHECK(longpollid_of(reply) != id);
+
+    // Without a server nothing rings when a connection ends, so there a block
+    // being connected does not hold a long poll past its wait.
+    node::rpc::doorbell closed{1};
+    node::rpc::method_context unwatched{.chain = fixture.chain(), .jobs = jobs, .closed = &closed,
+        .longpoll_wait = std::chrono::steady_clock::duration::zero()};
+    REQUIRE(fixture.chain().begin_transition());
+    std::string const late_body =
+        R"({"method":"getblocktemplate","params":[{"longpollid":")" + longpollid_of(reply) +
+        R"("}],"id":22})";
+    ::asio::io_context late_io;
+    auto late = ::asio::co_spawn(late_io, dispatcher.handle(unwatched, late_body),
+        ::asio::use_future);
+    std::thread late_runner([&late_io] { late_io.run(); });
+    bool const answered = late.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    fixture.chain().end_transition();
+    // Ends a hold the check above found, so the thread can be joined.
+    closed.close();
+    late_runner.join();
+    REQUIRE(answered);
+    auto const late_reply = late.get();
+    INFO(late_reply);
+    CHECK(late_reply.find(R"("code":-32603)") != std::string::npos);
+}
+
 TEST_CASE("getblockchaininfo disk size counts only block and undo files", "[rpc dispatch]") {
     test::chain_fixture fixture("rpc_disk_size");
     REQUIRE(fixture.created());

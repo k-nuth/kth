@@ -295,7 +295,9 @@ describes:
 - Otherwise it is held. A new tip answers it as soon as the block is connected.
   A mempool change answers it only once it has been held for 60 seconds, since
   transactions arrive all the time: then at once if the mempool has changed
-  since the template, or else at its next change.
+  since the template, or else at its next change. While a block is being
+  connected it stays held: the block takes its transactions out of the mempool
+  before its tip is published, and the answer comes once it is connected.
 - If the client closes the connection, or the node shuts down, the hold ends
   at once. A client that only closed its sending side still gets its template.
 
