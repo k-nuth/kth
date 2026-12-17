@@ -250,7 +250,7 @@ token_burn_params p{};
 p.token_utxo = existing_token_utxo;
 p.burn_ft_amount = 300;               // optional: partial FT burn
 p.burn_nft = false;                   // optional: also destroy the NFT
-p.message = std::string{"supply closed"};  // optional: OP_RETURN (≤ 220 B)
+p.message = std::string{"supply closed"};  // optional: OP_RETURN (≤ 80 B)
 p.destination = my_address;           // where remaining value / tokens go
 p.fee_utxos = { extra_bch_utxo };
 auto r = create_token_burn(p);
@@ -258,11 +258,13 @@ auto r = create_token_burn(p);
 
 - Partial burns re-emit the remainder (the output is clean: pure FT,
   pure NFT, or combined — whichever survives).
-- `message` is capped at the 220-byte OP_RETURN standardness limit; a
-  larger message is rejected (its TX would not relay).
+- `message` is capped at `max_null_data_size` (80 bytes), the most the
+  null-data encoder carries. The relay limit is 220 bytes, but a message
+  of 81 to 220 bytes would be attached as an empty script, so anything
+  above 80 bytes is rejected.
 - The OP_RETURN output's actual serialised size is used in the fee
   estimate — the P2PKH approximation understates OP_RETURN outputs by
-  up to ~200 sats at the 220-byte limit.
+  58 sats at the 80-byte limit (92 bytes against 34).
 
 
 ## `create_ft`
@@ -571,7 +573,7 @@ Errors returned from this API come from `kth::error::*`:
 | `insufficient_amount`         | Not enough BCH to cover outputs + fee                          |
 | `empty_utxo_list`             | Required `token_utxos` list is empty                           |
 | `invalid_change`              | Token change required but no `token_change_address` provided, or a resolved change address is default-constructed |
-| `operation_failed`            | Malformed request: missing/bad destination, invalid `capability` byte, missing payload, OP_RETURN > 220 B, etc. |
+| `operation_failed`            | Malformed request: missing/bad destination, invalid `capability` byte, missing payload, OP_RETURN > 80 B, etc. |
 | `token_invalid_category`      | Missing/mismatched token category, non-minting mint UTXO, token-carrying `fee_utxo`, or a token-carrying primary input of `prepare_genesis_utxo` / `create_token_genesis` |
 | `token_commitment_oversized`  | Commitment exceeds the cap for the active `script_flags`       |
 | `token_fungible_insufficient` | Requested FT move/burn exceeds the input FT total              |

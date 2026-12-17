@@ -958,11 +958,12 @@ create_token_burn(token_burn_params const& params) {
         return std::unexpected(kth::error::token_invalid_category);
     }
 
-    // Standard OP_RETURN relay policy caps the payload at 220 bytes;
-    // larger messages produce non-standard transactions that nodes will
-    // not relay, so reject them up front with a clear error instead of
-    // handing the caller an unrelayable TX.
-    if (params.message.has_value() && params.message->size() > max_op_return_payload_size) {
+    // The relay cap is 220 bytes. to_null_data_pattern encodes at most
+    // max_null_data_size (80) and returns an empty script above that, so
+    // a message of 81 to 220 bytes would be attached as an output that
+    // carries nothing. Refuse anything the encoder cannot carry.
+    size_t const message_limit = std::min(max_op_return_payload_size, max_null_data_size);
+    if (params.message.has_value() && params.message->size() > message_limit) {
         return std::unexpected(kth::error::operation_failed);
     }
 
@@ -1068,9 +1069,9 @@ create_token_burn(token_burn_params const& params) {
 
     // Compute the OP_RETURN output's actual serialised size. The P2PKH
     // approximation (34 bytes) understates it materially when the
-    // message is longer than ~23 bytes; at the 220-byte OP_RETURN limit
-    // the difference is ~200 sats per transaction, which can push the
-    // fee below the relay floor.
+    // message is longer than ~23 bytes; at the 80-byte limit above the
+    // difference is 58 sats per transaction, which can push the fee
+    // below the relay floor.
     //   serialized output = 8 (value) + varint(scriptlen) + scriptlen
     //   null-data script  = OP_RETURN (1) + push-prefix (1 for <=75 B,
     //                       2 for 76..255 B) + payload bytes
