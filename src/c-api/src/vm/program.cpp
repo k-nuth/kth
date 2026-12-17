@@ -189,6 +189,15 @@ kth_bool_t kth_vm_program_succeeded(kth_program_const_t self) {
 }
 
 
+// Setters
+
+void kth_vm_program_set_sighash_cache(kth_program_mut_t self, kth_sighash_cache_mut_t shared) {
+    KTH_PRECONDITION(self != nullptr);
+    auto const shared_cpp = (shared != nullptr ? &kth::cpp_ref<kth::domain::chain::sighash_cache>(shared) : nullptr);
+    kth::cpp_ref<cpp_t>(self).set_sighash_cache(shared_cpp);
+}
+
+
 // Predicates
 
 kth_bool_t kth_vm_program_is_valid(kth_program_const_t self) {

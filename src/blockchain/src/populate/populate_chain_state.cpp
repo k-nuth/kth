@@ -512,6 +512,7 @@ chain_state::ptr populate_chain_state::populate(size_t connected_top) const {
         // , galois_t(settings_.galois_activation_time)
         // , leibniz_t(settings_.leibniz_activation_time)
         , cantor_t(settings_.cantor_activation_time)
+        , peano_t(settings_.peano_activation_time)
 #endif //KTH_CURRENCY_BCH
     );
 
@@ -601,6 +602,7 @@ chain_state::ptr populate_chain_state::populate(chain_state::ptr pool, branch::c
         // , galois_t(settings_.galois_activation_time)
         // , leibniz_t(settings_.leibniz_activation_time)
         , cantor_t(settings_.cantor_activation_time)
+        , peano_t(settings_.peano_activation_time)
 #endif //KTH_CURRENCY_BCH
     );
 }

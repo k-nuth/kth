@@ -67,16 +67,30 @@ std::string render_blockchain_info(blockchain_info const& info) {
         w.field("chainwork", encode_hash(*info.chain_work));
     }
     w.field("size_on_disk", info.size_on_disk);
+    w.field("pruned", info.pruned);
+    if (info.prune_height) {
+        w.field("pruneheight", uint64_t(*info.prune_height));
+    }
     w.field("warnings", "");
     w.end_object();
     return w.str();
 }
 
+size_t lowest_stored_height(blockchain::header_index const& index,
+                            blockchain::header_index::index_t tip) {
+    auto lowest = tip;
+    for (auto parent = index.get_parent_index(lowest);
+         parent != blockchain::header_index::null_index && index.has_block_data(parent);
+         parent = index.get_parent_index(parent)) {
+        lowest = parent;
+    }
+    return size_t(index.get_height(lowest));
+}
+
 namespace {
 
 double fee_per_kb(float byte_fee_satoshis) {
-    auto const per_kb = std::llround(double(byte_fee_satoshis) * double(1_KB));
-    return double(std::max(per_kb, 0LL)) / double(kth::satoshi_per_bitcoin);
+    return double(relay_floor_per_kb(byte_fee_satoshis)) / double(kth::satoshi_per_bitcoin);
 }
 
 void write_hash_array(writer& w, hash_list const& hashes) {
@@ -95,12 +109,20 @@ std::string render_hash_list(hash_list const& hashes) {
     return w.str();
 }
 
-std::string render_mempool_info(blockchain::mempool_totals const& totals) {
+uint64_t relay_floor_per_kb(float byte_fee_satoshis) {
+    auto const per_kb = std::llround(double(byte_fee_satoshis) * double(1_KB));
+    return uint64_t(std::max(per_kb, 0LL));
+}
+
+std::string render_mempool_info(blockchain::mempool_totals const& totals,
+                                uint64_t minimum_fee_per_kb, uint64_t relay_floor) {
     writer w;
     w.begin_object();
     w.field("size", uint64_t(totals.size));
     w.field("bytes", uint64_t(totals.bytes));
     w.field("total_fee", uint64_t(totals.total_fee));
+    w.field_raw("mempoolminfee", satoshi_to_bitcoin(std::max(minimum_fee_per_kb, relay_floor)));
+    w.field_raw("minrelaytxfee", satoshi_to_bitcoin(relay_floor));
     w.end_object();
     return w.str();
 }

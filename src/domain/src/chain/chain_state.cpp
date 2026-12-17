@@ -82,6 +82,7 @@ chain_state::chain_state(data&& values, script_flags_t flags, checkpoints const&
     // , galois_t galois_activation_time
     // , leibniz_t leibniz_activation_time
     , cantor_t cantor_activation_time
+    , peano_t peano_activation_time
 #endif  //KTH_CURRENCY_BCH
 )
     : data_(std::move(values))
@@ -104,6 +105,7 @@ chain_state::chain_state(data&& values, script_flags_t flags, checkpoints const&
         // , galois_activation_time
         // , leibniz_activation_time
         , cantor_activation_time
+        , peano_activation_time
 #endif  //KTH_CURRENCY_BCH
         ))
     , median_time_past_(median_time_past(data_))
@@ -140,6 +142,7 @@ chain_state::chain_state(data&& values, script_flags_t flags, checkpoints const&
     // , galois_activation_time_(galois_activation_time)
     // , leibniz_activation_time_(leibniz_activation_time)
     , cantor_activation_time_(cantor_activation_time)
+    , peano_activation_time_(peano_activation_time)
 #endif  //KTH_CURRENCY_BCH
 {}
 
@@ -171,6 +174,7 @@ std::shared_ptr<chain_state> chain_state::from_pool_ptr(chain_state const& pool,
         // , pool.galois_activation_time_
         // , pool.leibniz_activation_time_
         , pool.cantor_activation_time_
+        , pool.peano_activation_time_
 #endif  //KTH_CURRENCY_BCH
     );
 }
@@ -429,6 +433,11 @@ bool chain_state::is_cantor_enabled() const {
     // return is_cantor_enabled(height(), network());
 }
 
+// 2028-May
+bool chain_state::is_peano_enabled() const {
+    return is_mtp_activated(median_time_past(), std::to_underlying(peano_activation_time()));
+}
+
 // 20xx-May
 // //static
 // bool chain_state::is_unnamed_enabled() const {
@@ -457,6 +466,7 @@ chain_state::activations chain_state::activation(data const& values, script_flag
         // , galois_t galois_activation_time
         // , leibniz_t leibniz_activation_time
         , cantor_t cantor_activation_time
+        , [[maybe_unused]] peano_t peano_activation_time
 #endif  //KTH_CURRENCY_BCH
 ) {
     auto const height = values.height;
@@ -655,6 +665,13 @@ chain_state::activations chain_state::activation(data const& values, script_flag
     if (is_mtp_activated(mtp, std::to_underlying(cantor_activation_time))) {
         result.flags |= to_flags(upgrade::bch_cantor);
     }
+
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+    // A draft: Peano carries it, and no network has a date for Peano by default.
+    if (is_mtp_activated(mtp, std::to_underlying(peano_activation_time))) {
+        result.flags |= script_flags::bch_hybrid_signatures;
+    }
+#endif
 
     // Old rules with Replay Protection
     // auto const mtp = median_time_past(values);
@@ -1573,6 +1590,10 @@ uint64_t chain_state::dynamic_max_block_sigchecks() const {
 
 cantor_t chain_state::cantor_activation_time() const {
     return cantor_activation_time_;
+}
+
+peano_t chain_state::peano_activation_time() const {
+    return peano_activation_time_;
 }
 
 #endif  //KTH_CURRENCY_BCH

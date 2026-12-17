@@ -5,6 +5,8 @@
 #include <kth/node/configuration.hpp>
 
 #include <cstddef>
+#include <string_view>
+#include <utility>
 
 #include <kth/blockchain.hpp>
 #if ! defined(__EMSCRIPTEN__)
@@ -31,5 +33,17 @@ configuration::configuration(domain::config::network net)
     , network(net)
 #endif
 {}
+
+std::string_view peano_date_refusal([[maybe_unused]] configuration const& cfg) {
+#if defined(KTH_CURRENCY_BCH)
+    [[maybe_unused]] auto const dated = cfg.chain.peano_activation_time != std::to_underlying(bch_peano_activation_time);
+#if ! defined(KTH_WITH_HYBRID_SIGNATURES)
+    if (dated) {
+        return "fork.peano_activation_time needs a build with the option hybrid_signatures.";
+    }
+#endif
+#endif
+    return {};
+}
 
 } // namespace kth::node

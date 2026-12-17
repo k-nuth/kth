@@ -6,6 +6,8 @@
 #define KTH_DATABASE_INTERNAL_DATABASE_IPP_
 
 // #include <kth/infrastructure.hpp>
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <kth/infrastructure/log/source.hpp>
 #include <kth/database/in_place_directory.hpp>
@@ -720,9 +722,15 @@ std::expected<domain::chain::header::list, result_code> internal_database_basis<
 
 // Rejection history belongs to consensus admission, not the active-height map.
 // Truncating or replacing that map must never erase these verdicts.
+//
+// A record is the hash of the block and, as its value, one of:
+//   - the byte 1: a rejection whose rules were not recorded, so one that is a
+//     verdict under no rules known here;
+//   - the byte 2 and the digest of the rules it was reached under.
+// Anything else is damage.
 template <typename Clock>
 std::expected<std::vector<hash_digest>, result_code>
-internal_database_basis<Clock>::rejected_blocks() const {
+internal_database_basis<Clock>::rejected_blocks(hash_digest const& rules) const {
     std::vector<hash_digest> hashes;
     if ( ! dbi_rejected_blocks_) {
         return hashes;
@@ -740,15 +748,20 @@ internal_database_basis<Clock>::rejected_blocks() const {
     KTH_DB_val value;
     auto rc = kth_db_cursor_get(cursor, &key, &value, KTH_DB_FIRST);
     while (rc == KTH_DB_SUCCESS) {
-        if (kth_db_get_size(key) != hash_size || kth_db_get_size(value) != 1 ||
-            *static_cast<uint8_t const*>(kth_db_get_data(value)) != 1) {
+        auto const size = kth_db_get_size(value);
+        auto const* bytes = static_cast<uint8_t const*>(kth_db_get_data(value));
+        auto const without_rules = size == 1 && bytes[0] == rejection_without_rules;
+        auto const with_rules = size == 1 + hash_size && bytes[0] == rejection_with_rules;
+        if (kth_db_get_size(key) != hash_size || ( ! without_rules && ! with_rules)) {
             kth_db_cursor_close(cursor);
             kth_db_txn_abort(txn);
             return kth::fail(result_code::other);
         }
-        hash_digest hash;
-        std::memcpy(hash.data(), kth_db_get_data(key), hash.size());
-        hashes.push_back(hash);
+        if (with_rules && std::memcmp(bytes + 1, rules.data(), rules.size()) == 0) {
+            hash_digest hash;
+            std::memcpy(hash.data(), kth_db_get_data(key), hash.size());
+            hashes.push_back(hash);
+        }
         rc = kth_db_cursor_get(cursor, &key, &value, KTH_DB_NEXT);
     }
     kth_db_cursor_close(cursor);
@@ -761,7 +774,7 @@ internal_database_basis<Clock>::rejected_blocks() const {
 
 #if ! defined(KTH_DB_READONLY)
 template <typename Clock>
-result_code internal_database_basis<Clock>::record_rejected_block(hash_digest const& hash) {
+result_code internal_database_basis<Clock>::record_rejected_block(hash_digest const& hash, hash_digest const& rules) {
     if ( ! dbi_rejected_blocks_) {
         return result_code::other;
     }
@@ -769,9 +782,11 @@ result_code internal_database_basis<Clock>::record_rejected_block(hash_digest co
     if (kth_db_txn_begin(env_, nullptr, 0, &txn) != KTH_DB_SUCCESS) {
         return result_code::other;
     }
-    uint8_t version = 1;
+    std::array<uint8_t, 1 + hash_size> record;
+    record[0] = rejection_with_rules;
+    std::copy(rules.begin(), rules.end(), record.begin() + 1);
     auto key = kth_db_make_value(hash.size(), const_cast<uint8_t*>(hash.data()));
-    auto value = kth_db_make_value(sizeof(version), &version);
+    auto value = kth_db_make_value(record.size(), record.data());
     auto const put = kth_db_put(txn, *dbi_rejected_blocks_, &key, &value, 0);
     if (put != KTH_DB_SUCCESS) {
         kth_db_txn_abort(txn);

@@ -27,7 +27,12 @@ enum class error_code : int {
     misc_error       = -1,
     invalid_parameter = -8,
     deserialization_error = -22,
+    // What a broadcaster is told about a transaction the node did not admit:
+    // its inputs are missing or spent, it is invalid or against policy, or a
+    // block already holds it.
     verify_error = -25,
+    verify_rejected = -26,
+    verify_already_in_chain = -27,
     in_warmup = -28,
     // A block or transaction the node does not have (RPC_INVALID_ADDRESS_OR_KEY);
     // clients such as Fulcrum treat this one as "not there", not as a failure.

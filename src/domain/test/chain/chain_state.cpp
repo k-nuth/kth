@@ -245,6 +245,18 @@ TEST_CASE("BCH CSV activation enables relative sequence locks and MTP finality t
 }
 #endif
 
+#if defined(KTH_CURRENCY_BCH) && ! defined(KTH_WITH_HYBRID_SIGNATURES)
+// The interpreter of a build without the option hybrid_signatures does not
+// know a compound key, so its chain state never says a block takes one.
+TEST_CASE("Peano activates no hybrid signatures in a build without them", "[chain_state][hybrid signatures]") {
+    constexpr uint32_t date = 1'900'000'000;
+    auto const result = chain_state_test_access::activation(make_data_with_mtp(date),
+        domain::to_flags(domain::machine::upgrade::bch_leibniz), domain::config::network::mainnet,
+        bch_cantor_activation_time, peano_t{date});
+    CHECK_FALSE(chain::script::is_enabled(result.flags, domain::machine::script_flags::bch_hybrid_signatures));
+}
+#endif
+
 #if defined(KTH_CURRENCY_BCH)
 TEST_CASE("Cantor never activation stays disabled at the largest header timestamp", "[chain_state][faster_blocks][cantor_never]") {
     auto values = make_data_with_mtp(0);

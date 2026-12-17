@@ -75,6 +75,7 @@ typedef uint64_t kth_script_flags_t;
 #define kth_script_flags_bch_bitwise_ops                   (1ULL << 29)   // 2026-May leibniz (1778846400) - OP_INVERT, shifts
 #define kth_script_flags_bch_p2s                           (1ULL << 30)   // 2026-May leibniz (1778846400) - Pay-to-Script
 #define kth_script_flags_bch_2027_may                      (1ULL << 31)   // 2027-May cantor (xxxxxxxxx)
+#define kth_script_flags_bch_hybrid_signatures             (1ULL << 32)   // CHIP-2026-06 hybrid signatures, a draft in no upgrade
 
 // Policy/standardness flags (grow from bit 61 downward, not enforced in block validation)
 #define kth_script_flags_bch_vm_limits_standard            (1ULL << 57)   // strict (relay) VM limit costing — 3x hash iter cost (BCHN: SCRIPT_VM_LIMITS_STANDARD). Only meaningful when bch_vm_limits is active.
