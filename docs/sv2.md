@@ -222,6 +222,10 @@ Key files need POSIX owner-only permissions. A build for Windows refuses
   requires.
 - Closes the connection on a malformed frame, a message only a server sends, a
   message type the protocol does not define, or a client payload over 1 MiB.
+  A text field (`STR0_255`, such as the vendor or device id of
+  `SetupConnection`) holds printable ASCII only, bytes `0x20` to `0x7E`
+  (specification section 3.1). Any other byte makes the frame malformed, and
+  the node never sends one.
 
 ## Mining Protocol
 
@@ -380,7 +384,8 @@ sv2.jd.response_timeout_seconds    = 10
 Addresses are `host:port` or `[IPv6]:port`, with an explicit port from 1 to
 65535. DNS labels are at most 63 bytes and the whole hostname at most 253;
 URLs, paths, credentials and whitespace are refused. Identities are 1 to 255
-UTF-8 bytes. Authority keys use the same Base58Check encoding described above.
+printable ASCII bytes, `0x20` to `0x7E`, as every `STR0_255` must be.
+Authority keys use the same Base58Check encoding described above.
 Each upstream always uses Noise, including when the local listener explicitly
 uses plaintext. A different signing authority, a certificate outside its
 validity window or an unauthenticated frame ends that attempt.
@@ -432,7 +437,16 @@ no new job and keeps its previous one.
 The identifier is `requested_payout_outputs_extension` (`0x5052`), an
 experimental identifier that is not in the SV2 extension registry. sv2-spec
 PR #249 proposed the extension as `0x0004` and was closed; changing the
-constant is the whole switch if it is ever registered.
+constant is the whole switch if it is ever registered. The extension, its
+messages and its error codes are those of CHIP-2026-12 (Stratum V2 for
+Bitcoin Cash, Requested Payout Outputs). The node reads the codes the CHIP
+defines (`invalid-mining-job-token`, `stale-payout-outputs`,
+`invalid-request`, `payout-outputs-too-large`, `payout-outputs-unavailable`,
+`unknown-anchor` and `verify-rate-limited`) as described below, and treats
+any other code on a payout reply as a refusal. `stale-chain-tip` and
+`template-unavailable` below are not payout codes: they come on
+`DeclareMiningJob.Error` and `SetCustomMiningJob.Error`, whose codes SV2
+leaves to each pool.
 
 BCH large templates (`large_templates_extension`, `0x4C54`) lift the two
 transaction-list limits standard Job Declaration has. Those limits fit Bitcoin
@@ -530,8 +544,10 @@ falls back to solo rather than retrying.
 a request in flight, the reply already owed is consumed, then the node
 allocates a new token and requests again. `stale-payout-outputs` on a token
 from before that notice is the same race. A notice on every reply cannot
-allocate forever: eight restarts are allowed and the next one falls back to
-solo.
+allocate forever: eight new tokens in a row are allowed, then the declaration
+waits as on any answer that says to try later, keeps the installed job, and is
+declared again with the next template. Staleness alone never falls back to
+solo or fails over to another pool.
 
 With a job installed, the notice means the pool's payouts have moved under
 that job, and a pool counts shares on a job only for as long as it keeps it.
@@ -558,6 +574,37 @@ A declared or custom job can meet the same difference one step later.
 were requested, with `stale-payout-outputs`, ends the attempt the same way:
 no fallback, and the tip is declared again after the wait. Every other code
 on those two messages is a refusal.
+
+`sv2.jd.verify_address` and `sv2.jd.verify_authority_public_key`, set
+together or not at all, name a second node of the pool, one that did not
+issue the tokens, pinned like the other two. With them set, the node opens a
+third connection: a Coinbase-Only Job Declaration `SetupConnection` (no
+`DECLARE_TX_DATA`), then `RequestExtensions` for Requested Payout Outputs,
+which that node must grant, and BCH large templates, which it may. Declarations
+start once the pool, the JDS and the verify node are all ready.
+
+Every `RequestPayoutOutputs.Success` that passes the checks above then goes
+to the verify node before anything is declared. `VerifyPayoutOutputs` carries
+the fields of the request, with the configured identity as `user_identifier`
+after the token, and only one is in flight at a time. The job is declared
+only when `VerifyPayoutOutputs.Success` equals the answer of the pool byte for
+byte: flags, version, input sequence, lock time, outputs and
+`coinbase_prefix`. Until then downstream miners keep the work they had, and a
+different answer falls back to solo. `VerifyPayoutOutputs.Error` with
+`verify-rate-limited`, `unknown-anchor` or `stale-payout-outputs` ends the
+attempt like a stale answer above: no fallback, and the tip is declared again
+after the same waits. Any other code, a malformed reply, no answer within
+`sv2.jd.response_timeout_seconds` or a closed verify connection falls back to
+solo. A `PayoutOutputsStale` from the JDS during verification is handled as
+for a request in flight.
+
+With `0x4C54` granted on the verify connection, outputs above 65,535 bytes
+may come first as `PayoutOutputs.Chunk` (`0x5052` `0x07`), as from the pool,
+and are rebuilt before the comparison. The same bounds apply: 17 chunks and
+1,000,000 bytes with the tail counted, and a chunk that is empty, names
+another request or comes after the answer ends the attempt. The grant of the
+JDS does not count for this connection: without its own, a chunk from the
+verify node falls back to solo, and its frames stay within 1 MiB.
 
 Either way, `full-template` then sends `DeclareMiningJob` with the coinbase
 prefix and suffix and the transaction list, answers `ProvideMissingTransactions`

@@ -4,6 +4,7 @@
 
 #include <test_helpers.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -45,6 +46,28 @@ TEST_CASE("sv2 SetupConnection round-trips all its fields", "[sv2 connection]") 
     REQUIRE(parsed->device_id == msg.device_id);
     REQUIRE(setup_connection::message_type == 0x00);
     REQUIRE(setup_connection::protocol_template_distribution == 2);
+}
+
+TEST_CASE("sv2 SetupConnection refuses a vendor byte outside printable ASCII", "[sv2 connection]") {
+    setup_connection message;
+    message.protocol = setup_connection::protocol_template_distribution;
+    message.min_version = 2;
+    message.max_version = 2;
+    message.vendor = "knuth~";
+    auto bytes = to_data_chunk(message);
+    REQUIRE(from_data_chunk<setup_connection>(bytes).has_value());
+
+    // The vendor is the third STR0_255, after an empty endpoint host and the
+    // port: its last byte is '~' (0x7E). One past it is DEL (0x7F).
+    auto const last = std::find(bytes.begin(), bytes.end(), uint8_t('~'));
+    REQUIRE(last != bytes.end());
+    *last = 0x7f;
+    REQUIRE_FALSE(from_data_chunk<setup_connection>(bytes).has_value());
+
+    message.vendor = std::string("knuth\x7f");
+    data_chunk buf(message.serialized_size());
+    byte_writer sink(buf);
+    REQUIRE_FALSE(message.to_data(sink).has_value());
 }
 
 TEST_CASE("sv2 SetupConnection.Success round-trips and matches the wire layout", "[sv2 connection]") {

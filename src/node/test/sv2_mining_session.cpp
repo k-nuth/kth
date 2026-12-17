@@ -360,8 +360,21 @@ TEST_CASE("sv2 mining keeps setup framing and message directions strict", "[sv2 
         auto session = ready();
         require_closed(process(session, 0, type, {}));
     }
+}
+
+TEST_CASE("sv2 mining CloseChannel reason holds printable ASCII only", "[sv2 mining]") {
+    // The reason is the last field, so its last byte is the payload's last.
+    auto const bytes = to_data_chunk(close_channel{1, "bye~"});
+    REQUIRE(bytes.back() == 0x7e);
     auto session = ready();
-    require_closed(process(session, close_channel{1, std::string{"bad\0reason", 10}}));
+    require_silent(process(session, extension<close_channel>(), close_channel::message_type, bytes));
+    for (uint8_t const byte : {uint8_t{0x00}, uint8_t{0x1f}, uint8_t{0x7f}}) {
+        CAPTURE(int(byte));
+        auto bad = bytes;
+        bad.back() = byte;
+        auto closing = ready();
+        require_closed(process(closing, extension<close_channel>(), close_channel::message_type, bad));
+    }
 }
 
 TEST_CASE("sv2 mining opens closes and bounds independent channels", "[sv2 mining]") {

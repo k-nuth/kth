@@ -21,8 +21,8 @@
 // Stratum V2 variable-length primitives (sv2-spec 03-Protocol-Overview). Each is
 // a byte payload behind a little-endian length prefix whose width bounds the
 // payload: B0_255 (U8), B0_64K (U16), B0_16M (U24). STR0_255 is a B0_255 carrying
-// UTF-8 text. The fixed-width integers (U8/U16/U32/U64) and U24 are already
-// covered by byte_reader / byte_writer and framing.hpp.
+// printable ASCII text. The fixed-width integers (U8/U16/U32/U64) and U24 are
+// already covered by byte_reader / byte_writer and framing.hpp.
 
 namespace kth::node::sv2 {
 
@@ -40,8 +40,15 @@ constexpr size_t b0_16m_max = 0xffffffu;
 [[nodiscard]] expect<byte_span> read_bytes_u16(byte_reader& source);
 [[nodiscard]] expect<byte_span> read_bytes_u24(byte_reader& source);
 
-// STR0_255: a U8-length-prefixed UTF-8 string. Unlike byte_reader::read_string,
-// interior and trailing NUL bytes are preserved (SV2 strings are not NUL-padded).
+// Whether every byte of `text` is printable ASCII, 0x20 (space) to 0x7E (~):
+// the only bytes a STR0_255 may hold (sv2-spec 3.1, since sv2-spec PR #252).
+[[nodiscard]] bool is_printable_ascii(std::string_view text);
+
+// STR0_255: a U8-length-prefixed string of printable ASCII, not NUL-terminated.
+// write_string_u8 fails (error::operation_failed) on a byte outside 0x20 to
+// 0x7E, as for a string over 255 bytes. read_string_u8 fails (error::bad_stream)
+// on such a byte: the specification makes it a protocol error, so the frame
+// that carries it does not parse.
 [[nodiscard]] expect<void> write_string_u8(byte_writer& sink, std::string_view value);
 [[nodiscard]] expect<std::string> read_string_u8(byte_reader& source);
 

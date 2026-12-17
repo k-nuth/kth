@@ -21,7 +21,9 @@ namespace kth::node::sv2 {
 
 namespace {
 
-// A stale notice on every reply must not allocate forever.
+// A stale notice on every reply must not allocate without end. After this
+// many new tokens in a row the declaration waits, as on any reply that says
+// to try later, and is declared again from the next start().
 constexpr uint32_t max_payout_restarts = 8;
 
 // Whether the chunks already held plus the tail of the ending message fit
@@ -68,7 +70,29 @@ std::optional<Message> parse(byte_span payload) {
 std::optional<uint32_t> reply_request_id(jd_peer peer, message_header const& header,
     byte_span payload) {
     if (header.extension() == requested_payout_outputs_extension) {
-        if (peer != jd_peer::declaration || header.channel_msg()) return std::nullopt;
+        if (header.channel_msg()) return std::nullopt;
+        if (peer == jd_peer::verify) {
+            switch (header.msg_type) {
+                case verify_payout_outputs_success::message_type:
+                    if (auto message = parse<verify_payout_outputs_success>(payload)) {
+                        return message->request_id;
+                    }
+                    return std::nullopt;
+                case verify_payout_outputs_error::message_type:
+                    if (auto message = parse<verify_payout_outputs_error>(payload)) {
+                        return message->request_id;
+                    }
+                    return std::nullopt;
+                case payout_outputs_chunk::message_type:
+                    if (auto message = parse<payout_outputs_chunk>(payload)) {
+                        return message->request_id;
+                    }
+                    return std::nullopt;
+                default:
+                    return std::nullopt;
+            }
+        }
+        if (peer != jd_peer::declaration) return std::nullopt;
         switch (header.msg_type) {
             case request_payout_outputs_success::message_type:
                 if (auto message = parse<request_payout_outputs_success>(payload)) {
@@ -191,6 +215,26 @@ std::optional<domain::chain::output::list> payout_outputs(byte_span bytes, uint6
     return outputs;
 }
 
+// RequestPayoutOutputs and VerifyPayoutOutputs name the same template, token
+// and script head, so the verify node recomputes what the pool answered.
+template <typename Request>
+Request payout_request(uint32_t request_id, data_chunk const& token,
+    blockchain::mining_template const& value, data_chunk const& script_head) {
+    Request message;
+    message.request_id = request_id;
+    message.mining_job_token = token;
+    message.available_payout_value = value.coinbase_value;
+    message.height = uint32_t(value.height);
+    message.prev_hash = value.previous_block_hash;
+    message.nbits = value.bits;
+    // The pool writes the coinbase tag after this head. This node has no
+    // setting that names its operator, so operator_name stays empty; the node
+    // line comes from the user agent its peers and getnetworkinfo see.
+    message.coinbase_script_head = script_head;
+    message.node_subversion = get_user_agent({});
+    return message;
+}
+
 } // namespace
 
 jd_declaration::jd_declaration(std::string identity, bool full_template)
@@ -200,12 +244,18 @@ jd_declaration::jd_declaration(std::string identity, bool full_template)
 
 bool jd_declaration::pending() const {
     return state_ == state::allocating || state_ == state::requesting
-        || state_ == state::declaring || state_ == state::installing;
+        || state_ == state::verifying || state_ == state::declaring
+        || state_ == state::installing;
 }
 
 void jd_declaration::use_payout_outputs(bool enabled) {
     if (pending()) return;
     payout_outputs_ = enabled;
+}
+
+void jd_declaration::use_verification(bool enabled) {
+    if (pending()) return;
+    verification_ = enabled;
 }
 
 void jd_declaration::use_large_templates(bool enabled) {
@@ -218,6 +268,11 @@ void jd_declaration::use_mining_large_templates(bool enabled) {
     mining_large_templates_ = enabled;
 }
 
+void jd_declaration::use_verify_large_templates(bool enabled) {
+    if (pending()) return;
+    verify_large_templates_ = enabled;
+}
+
 void jd_declaration::use_full_template() {
     if (pending()) return;
     full_template_ = true;
@@ -226,8 +281,10 @@ void jd_declaration::use_full_template() {
 void jd_declaration::clear_chunks() {
     allocation_chunks_.clear();
     payout_chunks_.clear();
+    verify_chunks_.clear();
     allocation_chunk_count_ = 0;
     payout_chunk_count_ = 0;
+    verify_chunk_count_ = 0;
 }
 
 jd_declaration::result jd_declaration::append_chunk(data_chunk& stored, size_t& count, data_chunk chunk) {
@@ -272,6 +329,8 @@ void jd_declaration::supersede() {
     retired_request_ids_.push_back(request_id_);
     state_ = state::idle;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     transactions_.clear();
     clear_chunks();
 }
@@ -296,6 +355,8 @@ void jd_declaration::note_target(hash_digest const& target) {
 jd_declaration::result jd_declaration::fail(std::string reason) {
     state_ = state::failed;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     transactions_.clear();
     clear_chunks();
     // template_ stays. Fallback republishes that selection with the solo payout.
@@ -363,6 +424,8 @@ jd_declaration::result jd_declaration::send_allocation() {
     clear_chunks();
     reservation_ = 0;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     state_ = state::allocating;
     result out;
     out.declaration = frame(allocate_mining_job_token{identity_, request_id_});
@@ -371,7 +434,10 @@ jd_declaration::result jd_declaration::send_allocation() {
 }
 
 jd_declaration::result jd_declaration::retry_allocation() {
-    if (restarts_ >= max_payout_restarts) return fail("payout output request was not settled");
+    // Staleness is a tip or anchor race, never a pool failure: the client
+    // keeps its installed job and does not fail over on it (CHIP-2026-12,
+    // 0x5052 PayoutOutputsStale).
+    if (restarts_ >= max_payout_restarts) return defer();
     ++restarts_;
     return send_allocation();
 }
@@ -394,6 +460,8 @@ jd_declaration::result jd_declaration::defer() {
     state_ = state::idle;
     restart_ = false;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     transactions_.clear();
     clear_chunks();
     // template_ stays, as after fail(): the solo payout keeps that selection.
@@ -455,18 +523,8 @@ jd_declaration::result jd_declaration::request_payout(data_chunk token, size_t r
     reservation_ = reservation;
     script_head_ = std::move(*head);
     token_epoch_ = notice_epoch_;
-    request_payout_outputs message;
-    message.request_id = request_id_;
-    message.mining_job_token = token_;
-    message.available_payout_value = template_.coinbase_value;
-    message.height = static_cast<uint32_t>(template_.height);
-    message.prev_hash = template_.previous_block_hash;
-    message.nbits = template_.bits;
-    // The pool writes the coinbase tag after this head. This node has no
-    // setting that names its operator, so operator_name stays empty; the node
-    // line comes from the user agent its peers and getnetworkinfo see.
-    message.coinbase_script_head = script_head_;
-    message.node_subversion = get_user_agent({});
+    auto const message = payout_request<request_payout_outputs>(request_id_, token_,
+        template_, script_head_);
     if (message.serialized_size() > jd_message_max_payload) {
         return fail("payout request exceeds the local frame limit");
     }
@@ -575,7 +633,80 @@ jd_declaration::result jd_declaration::accept_payout(request_payout_outputs_succ
     if ( ! work_) return fail("payout coinbase or template exceeds mining limits");
     work_->upstream_channel_id = channel_.channel_id;
     work_->upstream_target = channel_.target;
+    if (verification_) return verify_payout(success);
     return declare_work(token_);
+}
+
+jd_declaration::result jd_declaration::verify_payout(request_payout_outputs_success const& success) {
+    // A second node, which did not issue the token, recomputes the outputs
+    // (CHIP-2026-12 0x5052 VerifyPayoutOutputs). Downstream miners get none
+    // of them, and the pool gets no job, until both answers agree.
+    auto message = payout_request<verify_payout_outputs>(request_id_, token_,
+        template_, script_head_);
+    message.user_identifier = identity_;
+    if (message.serialized_size() > jd_message_max_payload) {
+        return fail("payout verification exceeds the local frame limit");
+    }
+    payout_ = success;
+    unverified_work_ = std::exchange(work_, std::nullopt);
+    state_ = state::verifying;
+    result out;
+    out.verify = frame(message);
+    out.progress = true;
+    return out;
+}
+
+jd_declaration::result jd_declaration::process_verify(message_header const& header, byte_span payload) {
+    if (header.channel_msg()) return fail("unexpected payout verification message or direction");
+    if (state_ != state::verifying) return fail("unexpected payout verification response");
+    // Outputs above one B0_64K field come first as PayoutOutputs.Chunk, as
+    // from the pool, once the verify node granted 0x4C54.
+    if (header.msg_type == payout_outputs_chunk::message_type) {
+        if ( ! verify_large_templates_) return fail("payout verification chunk without 0x4C54");
+        auto const message = parse<payout_outputs_chunk>(payload);
+        if ( ! message || message->request_id != request_id_) {
+            return fail("invalid payout verification chunk");
+        }
+        return append_chunk(verify_chunks_, verify_chunk_count_, message->chunk);
+    }
+    if (header.msg_type == verify_payout_outputs_success::message_type) {
+        auto message = parse<verify_payout_outputs_success>(payload);
+        if ( ! message || message->request_id != request_id_) {
+            return fail("invalid payout verification success");
+        }
+        if (restart_) return retry_allocation();
+        if ( ! fits_coinbase(verify_chunks_, message->coinbase_tx_outputs)) {
+            return fail("verified payout outputs exceed the consensus coinbase size");
+        }
+        message->coinbase_tx_outputs.insert(message->coinbase_tx_outputs.begin(),
+            verify_chunks_.begin(), verify_chunks_.end());
+        clear_chunks();
+        if ( ! message->same_outputs(*payout_)) {
+            return fail("the verify node computed other payout outputs than the pool");
+        }
+        payout_.reset();
+        work_ = std::exchange(unverified_work_, std::nullopt);
+        // A SetTarget that arrived while verifying applies to this job.
+        work_->upstream_target = channel_.target;
+        return declare_work(token_);
+    }
+    if (header.msg_type == verify_payout_outputs_error::message_type) {
+        auto const message = parse<verify_payout_outputs_error>(payload);
+        if ( ! message || message->request_id != request_id_) {
+            return fail("invalid payout verification error");
+        }
+        if (restart_) return retry_allocation();
+        // The node limits verify requests, does not hold the payout anchor of
+        // this token yet, or saw it move. None of these says the outputs are
+        // wrong, and each passes by itself: declare again after a wait.
+        auto const& code = message->error_code;
+        if (code == error_verify_rate_limited || code == error_unknown_anchor
+            || code == error_stale_payout_outputs) {
+            return defer();
+        }
+        return fail("payout outputs verification refused: " + code);
+    }
+    return fail("unexpected payout verification message");
 }
 
 jd_declaration::result jd_declaration::refuse_payout(request_payout_outputs_error const& error) {
@@ -672,7 +803,9 @@ jd_declaration::result jd_declaration::process(jd_peer peer,
     message_header const& header, byte_span payload) {
     // Without 0x4C54, received JD messages stay within 1 MiB. With it, a frame
     // may use the full U24 length. Outbound frames are checked when built.
-    size_t const inbound_cap = large_templates_ ? jd_frame_max_payload : jd_message_max_payload;
+    // The JDS and the verify node each grant it on their own connection.
+    bool const large = peer == jd_peer::verify ? verify_large_templates_ : large_templates_;
+    size_t const inbound_cap = large ? jd_frame_max_payload : jd_message_max_payload;
     if (header.msg_length != payload.size() || payload.size() > inbound_cap) {
         return fail("invalid declaration frame length");
     }
@@ -684,6 +817,7 @@ jd_declaration::result jd_declaration::process(jd_peer peer,
         return {};
     }
     if (header.extension() == requested_payout_outputs_extension) {
+        if (peer == jd_peer::verify) return process_verify(header, payload);
         if ( ! payout_outputs_) return {};
         if (header.channel_msg() || peer != jd_peer::declaration) {
             return fail("unexpected payout message or direction");

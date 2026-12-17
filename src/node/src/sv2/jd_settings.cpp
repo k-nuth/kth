@@ -11,33 +11,11 @@
 
 #include <kth/infrastructure/config/authority.hpp>
 #include <kth/node/sv2/noise.hpp>
+#include <kth/node/sv2/primitives.hpp>
 
 namespace kth::node::sv2 {
 
 namespace {
-
-bool utf8(std::string_view text) {
-    size_t position = 0;
-    while (position < text.size()) {
-        auto const first = static_cast<uint8_t>(text[position++]);
-        if (first < 0x80) continue;
-        size_t following = 0;
-        if (first >= 0xc2 && first <= 0xdf) following = 1;
-        else if (first >= 0xe0 && first <= 0xef) following = 2;
-        else if (first >= 0xf0 && first <= 0xf4) following = 3;
-        else return false;
-        if (following > text.size() - position) return false;
-        uint32_t point = first & ((1u << (6 - following)) - 1);
-        for (size_t i = 0; i < following; ++i) {
-            auto const next = static_cast<uint8_t>(text[position++]);
-            if ((next & 0xc0) != 0x80) return false;
-            point = (point << 6) | (next & 0x3f);
-        }
-        if ((following == 2 && point < 0x800) || (following == 3 && point < 0x10000)
-            || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return false;
-    }
-    return true;
-}
 
 bool dns_host(std::string_view host) {
     if (host.empty() || host.size() > 253) return false;
@@ -116,9 +94,26 @@ bool validate_jd_settings(sv2_settings const& settings, std::string& error) {
         error = "sv2.jd.jds_authority_public_key must be an SV2 Noise authority public key";
         return false;
     }
+    // The verify node is optional, and pinned like the others when it is set.
+    if (jd.verify_address.empty() != jd.verify_authority_public_key.empty()) {
+        error = "sv2.jd.verify_address and sv2.jd.verify_authority_public_key must be set together";
+        return false;
+    }
+    if ( ! jd.verify_address.empty() && ! parse_jd_endpoint(jd.verify_address)) {
+        error = "sv2.jd.verify_address must be a host:port or [IPv6]:port with a nonzero port";
+        return false;
+    }
+    if ( ! jd.verify_authority_public_key.empty()
+        && (jd.verify_authority_public_key.size() > 128
+            || ! noise_parse_authority_key(jd.verify_authority_public_key))) {
+        error = "sv2.jd.verify_authority_public_key must be an SV2 Noise authority public key";
+        return false;
+    }
+    // It goes out as a STR0_255 (OpenExtendedMiningChannel.user_identity and
+    // AllocateMiningJobToken.user_identifier): printable ASCII only.
     if (jd.user_identity.empty() || jd.user_identity.size() > 255
-        || ! utf8(jd.user_identity)) {
-        error = "sv2.jd.user_identity must contain 1 to 255 UTF-8 bytes";
+        || ! is_printable_ascii(jd.user_identity)) {
+        error = "sv2.jd.user_identity must contain 1 to 255 printable ASCII bytes (0x20 to 0x7E)";
         return false;
     }
     if (jd.mode != "full-template" && jd.mode != "coinbase-only") {

@@ -33,6 +33,8 @@ TEST_CASE("sv2 Job Declaration defaults to disabled without upstreams or a mode"
     CHECK(configuration.jd.mining_authority_public_key.empty());
     CHECK(configuration.jd.jds_address.empty());
     CHECK(configuration.jd.jds_authority_public_key.empty());
+    CHECK(configuration.jd.verify_address.empty());
+    CHECK(configuration.jd.verify_authority_public_key.empty());
     CHECK(configuration.jd.user_identity.empty());
     CHECK(configuration.jd.mode == "coinbase-only");
     CHECK(configuration.jd.response_timeout_seconds == 10u);

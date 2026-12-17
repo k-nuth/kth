@@ -53,13 +53,9 @@ bool nonzero(hash_digest const& target) {
 }
 
 std::string printable_error_code(std::string const& code) {
-    // Upstream text reaches the log. Keep it on one bounded ASCII line.
-    auto text = code.substr(0, 64);
-    for (auto& character : text) {
-        auto const byte = static_cast<unsigned char>(character);
-        if (byte < 0x20 || byte > 0x7e) character = '?';
-    }
-    return text;
+    // Upstream text reaches the log. The reader takes printable ASCII only
+    // (STR0_255), so it is one line already; keep it short.
+    return code.substr(0, 64);
 }
 
 } // namespace
@@ -90,9 +86,10 @@ data_chunk jd_session::start() {
     setup.max_version = 2;
     // The downstream engine permits version rolling, so a fixed-version pool
     // cannot account for the same work without changing its search space.
+    // The verify node declares nothing, so its connection is Coinbase-Only.
     setup.flags = peer_ == jd_peer::mining
         ? mining_flag_requires_work_selection | mining_flag_requires_version_rolling
-        : full_template_ ? jd_flag_declare_tx_data : 0;
+        : peer_ == jd_peer::declaration && full_template_ ? jd_flag_declare_tx_data : 0;
     setup.endpoint_host = host_;
     setup.endpoint_port = port_;
     // sv2-spec 3.6.1: vendor names the developer and its version, and
@@ -227,10 +224,11 @@ jd_session::result jd_session::process_setup(message_header const& header, byte_
     // for 0x4C54, so a coinbase above 65,535 bytes can be sent as 0x06.
     request_extensions request;
     request.request_id = extensions_request_id;
-    if (peer_ == jd_peer::declaration) {
+    if (peer_ != jd_peer::mining) {
         request.requested_extensions.push_back(requested_payout_outputs_extension);
         // Coinbase-only sends no transaction list. It still asks for 0x4C54 so
-        // a coinbase above 65,535 bytes can arrive as 0x0A and 0x5052 0x07.
+        // a coinbase above 65,535 bytes can arrive as 0x0A and 0x5052 0x07,
+        // from the JDS and from the verify node.
         request.requested_extensions.push_back(large_templates_extension);
     } else {
         request.requested_extensions.push_back(large_templates_extension);
@@ -274,9 +272,13 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
                 success->supported_extensions.end(), extension)
                 != success->supported_extensions.end();
         };
-        payout_outputs_ = peer_ == jd_peer::declaration
+        payout_outputs_ = peer_ != jd_peer::mining
             && supported(requested_payout_outputs_extension);
         large_templates_ = supported(large_templates_extension);
+        // VerifyPayoutOutputs is the only reason for this connection.
+        if (peer_ == jd_peer::verify && ! payout_outputs_) {
+            return fail("verify node did not grant Requested Payout Outputs");
+        }
         if (peer_ == jd_peer::mining) return open_channel();
         state_ = state::ready;
         return {{}, false, true, {}};
@@ -288,6 +290,7 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
         }
         // An extension this node does not implement, and the pool requires it.
         if ( ! error->required_extensions.empty()) return fail("upstream requires an unsupported extension");
+        if (peer_ == jd_peer::verify) return fail("verify node did not grant Requested Payout Outputs");
         payout_outputs_ = false;
         large_templates_ = false;
         if (peer_ == jd_peer::mining) return open_channel();
