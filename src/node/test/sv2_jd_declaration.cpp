@@ -1121,10 +1121,18 @@ TEST_CASE("sv2 JD stale payout outputs allocate again after a notice and wait wi
         REQUIRE(retried.error.empty());
         REQUIRE(decode<allocate_mining_job_token>(retried.declaration).request_id == i + 2);
     }
+    // The ninth stale notice in a row is not a failure either: the
+    // declaration waits, keeps nothing pending, and starts again as new.
     REQUIRE(process(capped, jd_peer::declaration, payout_outputs_stale{}).error.empty());
     auto const unsettled = process(capped, jd_peer::declaration, allocation(9));
-    require_failure(capped, unsettled);
-    REQUIRE(unsettled.error.find("not settled") != std::string::npos);
+    REQUIRE(unsettled.error.empty());
+    REQUIRE(unsettled.deferred);
+    REQUIRE(unsettled.declaration.empty());
+    REQUIRE_FALSE(capped.pending());
+    REQUIRE(capped.has_template());
+    auto const restarted = capped.start(mining_template(), channel());
+    REQUIRE(restarted.error.empty());
+    REQUIRE(decode<allocate_mining_job_token>(restarted.declaration).request_id == 10);
 }
 
 TEST_CASE("sv2 JD other payout refusals fall back and leave the base path alone", "[sv2 jd]") {

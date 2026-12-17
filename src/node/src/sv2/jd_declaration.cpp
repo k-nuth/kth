@@ -21,7 +21,9 @@ namespace kth::node::sv2 {
 
 namespace {
 
-// A stale notice on every reply must not allocate forever.
+// A stale notice on every reply must not allocate without end. After this
+// many new tokens in a row the declaration waits, as on any reply that says
+// to try later, and is declared again from the next start().
 constexpr uint32_t max_payout_restarts = 8;
 
 template <typename Message>
@@ -293,7 +295,10 @@ jd_declaration::result jd_declaration::send_allocation() {
 }
 
 jd_declaration::result jd_declaration::retry_allocation() {
-    if (restarts_ >= max_payout_restarts) return fail("payout output request was not settled");
+    // Staleness is a tip or anchor race, never a pool failure: the client
+    // keeps its installed job and does not fail over on it (CHIP-2026-12,
+    // 0x5052 PayoutOutputsStale).
+    if (restarts_ >= max_payout_restarts) return defer();
     ++restarts_;
     return send_allocation();
 }

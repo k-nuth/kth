@@ -477,8 +477,10 @@ falls back to solo rather than retrying.
 a request in flight, the reply already owed is consumed, then the node
 allocates a new token and requests again. `stale-payout-outputs` on a token
 from before that notice is the same race. A notice on every reply cannot
-allocate forever: eight restarts are allowed and the next one falls back to
-solo.
+allocate forever: eight new tokens in a row are allowed, then the declaration
+waits as on any answer that says to try later, keeps the installed job, and is
+declared again with the next template. Staleness alone never falls back to
+solo or fails over to another pool.
 
 With a job installed, the notice means the pool's payouts have moved under
 that job, and a pool counts shares on a job only for as long as it keeps it.
