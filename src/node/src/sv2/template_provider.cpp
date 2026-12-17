@@ -560,9 +560,17 @@ template_provider::template_provider(sv2_settings const& settings,
                     keys.error());
             }
         }
+        // A Mining connection that was granted BCH large templates takes
+        // frames of the whole U24 payload (CHIP-2026-12 frame size rule 1).
+        // Frames are read and dispatched on one strand, so a grant applies to
+        // the frames read after it.
+        auto const receive_cap = [&] {
+            return miner ? miner->max_payload() : template_provider_session::max_payload_size;
+        };
         // After a failed handshake nothing is read: the end is its only input.
         while ( ! credentials_ || transport) {
             if (transport) {
+                transport->set_max_receive_payload(receive_cap());
                 auto [read_error, size] = co_await socket.async_read_some(
                     ::asio::buffer(encrypted), ::asio::as_tuple(::asio::use_awaitable));
                 if (read_error) break;
@@ -600,7 +608,7 @@ template_provider::template_provider(sv2_settings const& settings,
                 ::asio::buffer(header_bytes), ::asio::as_tuple(::asio::use_awaitable));
             if (header_error) break;
             auto const header = from_data_chunk<message_header>(header_bytes);
-            if ( ! header || header->msg_length > template_provider_session::max_payload_size) break;
+            if ( ! header || header->msg_length > receive_cap()) break;
 
             data_chunk payload(header->msg_length);
             auto [payload_error, payload_size] = co_await ::asio::async_read(socket,

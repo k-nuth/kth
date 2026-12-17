@@ -56,6 +56,19 @@ constexpr size_t b0_16m_max = 0xffffffu;
 [[nodiscard]] expect<void> write_bytes_seq_u16(byte_writer& sink, std::vector<data_chunk> const& items);
 [[nodiscard]] expect<std::vector<data_chunk>> read_bytes_seq_u16(byte_reader& source);
 
+// A field split for the CHIP-2026-12 0x4C54 chunked messages (chunking rules
+// 2 to 4). `tail` is what the message that ends the sequence carries.
+struct field_chunks {
+    std::vector<data_chunk> chunks;
+    data_chunk tail;
+};
+
+// A field that fits one B0_64K goes whole in the tail, with no chunks. A
+// longer one is cut into chunks of `room` bytes, the most one frame of the
+// chunk message holds, so only the last chunk may be shorter. The tail keeps
+// what is left: 0 to 65,535 bytes. `room` must be above 65,535.
+[[nodiscard]] field_chunks chunk_field(byte_span field, size_t room);
+
 } // namespace kth::node::sv2
 
 #endif // KTH_NODE_SV2_PRIMITIVES_HPP

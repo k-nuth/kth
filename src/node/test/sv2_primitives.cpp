@@ -8,6 +8,7 @@
 #include <string>
 
 #include <kth/infrastructure.hpp>
+#include <kth/node/sv2/framing.hpp>
 #include <kth/node/sv2/primitives.hpp>
 
 using namespace kth;
@@ -161,4 +162,57 @@ TEST_CASE("sv2 SEQ0_64K[B0_16M] round-trips variable-size elements behind a U16 
     REQUIRE(got.has_value());
     REQUIRE(*got == items);
     REQUIRE(source.is_exhausted());
+}
+
+TEST_CASE("sv2 chunk_field keeps one B0_64K whole and cuts longer fields into full chunks", "[sv2 primitives]") {
+    auto const field = [](size_t size) {
+        data_chunk bytes(size);
+        for (size_t index = 0; index < size; ++index) bytes[index] = uint8_t(index * 7 + 1);
+        return bytes;
+    };
+    auto const rebuilt = [](field_chunks const& value) {
+        data_chunk bytes;
+        for (auto const& chunk : value.chunks) bytes.insert(bytes.end(), chunk.begin(), chunk.end());
+        bytes.insert(bytes.end(), value.tail.begin(), value.tail.end());
+        return bytes;
+    };
+    size_t const room = u24_max - 11;
+
+    // A field that fits one B0_64K is sent unchunked (chunking rule 3).
+    for (size_t const size : {size_t{0}, size_t{1}, b0_64k_max}) {
+        CAPTURE(size);
+        auto const bytes = field(size);
+        auto const split = chunk_field(bytes, room);
+        REQUIRE(split.chunks.empty());
+        REQUIRE(split.tail == bytes);
+    }
+
+    // One byte more is chunked. One frame holds all of it, so the tail is empty.
+    auto const over = field(b0_64k_max + 1);
+    auto const one = chunk_field(over, room);
+    REQUIRE(one.chunks.size() == 1);
+    REQUIRE(one.tail.empty());
+    REQUIRE(rebuilt(one) == over);
+
+    // A room of 65,536 bytes: every chunk but the last fills it (rule 4), and
+    // the tail is what is left once at most 65,535 bytes remain.
+    size_t const small_room = b0_64k_max + 1;
+    for (size_t const size : {2 * small_room - 1, 2 * small_room, 2 * small_room + b0_64k_max,
+            2 * small_room + b0_64k_max + 1}) {
+        CAPTURE(size);
+        auto const bytes = field(size);
+        auto const split = chunk_field(bytes, small_room);
+        REQUIRE(rebuilt(split) == bytes);
+        REQUIRE(split.tail.size() <= b0_64k_max);
+        REQUIRE_FALSE(split.chunks.empty());
+        for (size_t index = 0; index + 1 < split.chunks.size(); ++index) {
+            REQUIRE(split.chunks[index].size() == small_room);
+        }
+    }
+    REQUIRE(chunk_field(field(2 * small_room - 1), small_room).chunks.size() == 1);
+    REQUIRE(chunk_field(field(2 * small_room - 1), small_room).tail.size() == b0_64k_max);
+    REQUIRE(chunk_field(field(2 * small_room), small_room).chunks.size() == 2);
+    REQUIRE(chunk_field(field(2 * small_room), small_room).tail.empty());
+    REQUIRE(chunk_field(field(2 * small_room + b0_64k_max), small_room).chunks.size() == 2);
+    REQUIRE(chunk_field(field(2 * small_room + b0_64k_max + 1), small_room).chunks.size() == 3);
 }

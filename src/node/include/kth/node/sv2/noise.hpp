@@ -213,6 +213,12 @@ struct noise_transport {
     // Incomplete input is kept for the next call.
     [[nodiscard]] noise_received feed(byte_span ciphertext);
 
+    // The bound on the payload of the frame headers read from now on, at most
+    // the U24 maximum. A connection raises it once it negotiates an extension
+    // that carries larger frames. A frame whose header was already read keeps
+    // the bound it was read under.
+    void set_max_receive_payload(uint32_t max_receive_payload);
+
 private:
     noise_error fail_send(noise_error error);
     noise_error fail_receive(noise_error error);

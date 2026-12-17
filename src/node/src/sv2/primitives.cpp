@@ -4,6 +4,8 @@
 
 #include <kth/node/sv2/primitives.hpp>
 
+#include <algorithm>
+
 #include <kth/node/sv2/framing.hpp>
 
 namespace kth::node::sv2 {
@@ -107,6 +109,20 @@ expect<std::vector<data_chunk>> read_bytes_seq_u16(byte_reader& source) {
         items.emplace_back(bytes->begin(), bytes->end());
     }
     return items;
+}
+
+field_chunks chunk_field(byte_span field, size_t room) {
+    field_chunks out;
+    size_t offset = 0;
+    while (field.size() - offset > b0_64k_max) {
+        size_t const size = std::min(room, field.size() - offset);
+        auto const piece = field.subspan(offset, size);
+        out.chunks.emplace_back(piece.begin(), piece.end());
+        offset += size;
+    }
+    auto const rest = field.subspan(offset);
+    out.tail.assign(rest.begin(), rest.end());
+    return out;
 }
 
 } // namespace kth::node::sv2

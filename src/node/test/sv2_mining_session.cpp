@@ -4,6 +4,7 @@
 
 #include <test_helpers.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -19,6 +20,7 @@
 #include <kth/infrastructure/math/hash.hpp>
 #include <kth/node/mining/work.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_messages.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/mining_session.hpp>
 #include <kth/node/sv2/primitives.hpp>
@@ -29,13 +31,10 @@ using namespace kth::node::sv2;
 
 namespace {
 
+// The extension id and the channel bit, as the session frames the message.
 template <typename Message>
 constexpr uint16_t extension() {
-    if constexpr (requires { Message::channel_message; }) {
-        return Message::channel_message ? message_header::channel_msg_flag : 0;
-    } else {
-        return 0;
-    }
+    return framed_extension_type<Message>();
 }
 
 setup_connection setup(uint32_t flags = 0) {
@@ -751,4 +750,150 @@ TEST_CASE("sv2 mining sends no extended job whose coinbase suffix exceeds one B0
     REQUIRE(count(over, new_extended_mining_job::message_type, extension<new_extended_mining_job>()) == 0);
     // The standard channel still gets its job: it receives only the root.
     REQUIRE(count(over, new_mining_job::message_type, extension<new_mining_job>()) == 1);
+}
+
+TEST_CASE("sv2 mining answers RequestExtensions and grants BCH large templates only", "[sv2 mining]") {
+    auto const ask = [](mining_session& session, std::vector<uint16_t> ids) {
+        return process(session, extensions_negotiation_type, request_extensions::message_type,
+            to_data_chunk(request_extensions{3, std::move(ids)}));
+    };
+    SECTION("0x4C54 is granted with nothing else") {
+        auto session = ready();
+        REQUIRE(session.max_payload() == template_provider_session::max_payload_size);
+        auto const answer = single<request_extensions_success>(ask(session,
+            {requested_payout_outputs_extension, large_templates_extension, merge_mining_disclosure_extension}));
+        REQUIRE(answer.request_id == 3);
+        REQUIRE(answer.supported_extensions == std::vector<uint16_t>{large_templates_extension});
+        REQUIRE(session.max_payload() == u24_max);
+    }
+    SECTION("a request without 0x4C54 is refused in full and requires nothing") {
+        auto session = ready();
+        std::vector<uint16_t> const ids{requested_payout_outputs_extension, 0x0002};
+        auto const answer = single<request_extensions_error>(ask(session, ids));
+        REQUIRE(answer.request_id == 3);
+        REQUIRE(answer.unsupported_extensions == ids);
+        REQUIRE(answer.required_extensions.empty());
+        REQUIRE(session.max_payload() == template_provider_session::max_payload_size);
+    }
+    SECTION("a request after a channel opened, or malformed, closes") {
+        auto opened = ready();
+        REQUIRE_FALSE(process(opened, extended(1)).close);
+        require_closed(ask(opened, {large_templates_extension}));
+        auto malformed = ready();
+        require_closed(process(malformed, extensions_negotiation_type, request_extensions::message_type, {1}));
+        // Before SetupConnection.Success (handshake rule 4).
+        mining_session early(1, domain::chain::script(data_chunk{0x51}, false));
+        require_closed(ask(early, {large_templates_extension}));
+    }
+    SECTION("the extension's server messages are discarded") {
+        auto session = ready();
+        require_silent(process(session, extensions_negotiation_type, request_extensions_success::message_type,
+            to_data_chunk(request_extensions_success{3, {}})));
+        require_silent(process(session, static_cast<uint16_t>(extensions_negotiation_type
+            | message_header::channel_msg_flag), request_extensions::message_type,
+            to_data_chunk(request_extensions{3, {large_templates_extension}})));
+    }
+}
+
+TEST_CASE("sv2 mining closes on a BCH extension frame and takes U24 frames once granted", "[sv2 mining]") {
+    // CHIP-2026-12 handshake rule 5. Granted 0x4C54 has one client message on
+    // Mining, 0x06 for a custom job, which this server does not take.
+    for (bool const granted : {false, true}) {
+        for (uint16_t const wire : {uint16_t{0x4c54}, uint16_t{0xcc54}, uint16_t{0x5052}, uint16_t{0xd052},
+                uint16_t{0x4d4d}, uint16_t{0xcd4d}}) {
+            CAPTURE(granted, wire);
+            auto session = ready();
+            if (granted) {
+                (void)single<request_extensions_success>(process(session, extensions_negotiation_type,
+                    request_extensions::message_type, to_data_chunk(request_extensions{1, {large_templates_extension}})));
+            }
+            require_closed(process(session, wire, set_custom_mining_job_coinbase_outputs::message_type,
+                to_data_chunk(set_custom_mining_job_coinbase_outputs{1, 1, {1}})));
+        }
+    }
+    auto other = ready();
+    require_silent(process(other, 0x0002, 0x00, {1}));
+    require_silent(process(other, 0x4000, 0xff, {1}));
+
+    // Frame size rule 1: 1 MiB before the grant, the whole U24 after it.
+    data_chunk const above(template_provider_session::max_payload_size + 1, 0);
+    auto standard_cap = ready();
+    require_silent(process(standard_cap, 0x4000, 0xff,
+        data_chunk(template_provider_session::max_payload_size, 0)));
+    require_closed(process(standard_cap, 0x4000, 0xff, above));
+    auto large_cap = ready();
+    (void)single<request_extensions_success>(process(large_cap, extensions_negotiation_type,
+        request_extensions::message_type, to_data_chunk(request_extensions{1, {large_templates_extension}})));
+    require_silent(process(large_cap, 0x4000, 0xff, above));
+    require_silent(process(large_cap, 0x4000, 0xff, data_chunk(u24_max, 0)));
+}
+
+TEST_CASE("sv2 mining sends a coinbase suffix above one B0_64K field as 0x07 chunks once granted", "[sv2 mining]") {
+    struct sent {
+        std::vector<new_extended_mining_job_coinbase_suffix> chunks;
+        std::optional<new_extended_mining_job> job;
+        size_t standard_jobs = 0;
+    };
+    auto const pool_job = [](size_t script_size, bool granted) {
+        auto session = ready();
+        if (granted) {
+            (void)single<request_extensions_success>(process(session, extensions_negotiation_type,
+                request_extensions::message_type, to_data_chunk(request_extensions{1, {large_templates_extension}})));
+        }
+        REQUIRE_FALSE(process(session, extended(1)).close);
+        REQUIRE_FALSE(process(session, standard(2)).close);
+        auto const tmpl = work();
+        domain::chain::output::list const outputs{{tmpl.coinbase_value,
+            domain::chain::script(data_chunk(script_size, 0x51), false), std::nullopt}};
+        auto const declared = node::mining::make_declared_work(tmpl, outputs, 1, {}, 24);
+        REQUIRE(declared);
+        auto const result = session.apply_pool(*declared);
+        REQUIRE_FALSE(result.close);
+        sent out;
+        for (auto const& frame : packets(result.response)) {
+            if (frame.header.extension_type == extension<new_extended_mining_job_coinbase_suffix>()) {
+                REQUIRE(frame.header.extension_type == 0xcc54);
+                // Every chunk precedes the job that ends its sequence.
+                REQUIRE_FALSE(out.job);
+                out.chunks.push_back(parse<new_extended_mining_job_coinbase_suffix>(frame));
+            } else if (frame.header.extension_type == extension<new_extended_mining_job>()
+                && frame.header.msg_type == new_extended_mining_job::message_type) {
+                out.job = parse<new_extended_mining_job>(frame);
+            } else if (frame.header.msg_type == new_mining_job::message_type) {
+                ++out.standard_jobs;
+            }
+        }
+        return out;
+    };
+    // Measure the suffix for a 60,000-byte script, then step to the bound.
+    auto const measured = pool_job(60000, true);
+    REQUIRE(measured.job);
+    REQUIRE(measured.chunks.empty());
+    size_t const fits = 60000 + (b0_64k_max - measured.job->coinbase_tx_suffix.size());
+
+    auto const at_bound = pool_job(fits, true);
+    REQUIRE(at_bound.chunks.empty());
+    REQUIRE(at_bound.job);
+    REQUIRE(at_bound.job->coinbase_tx_suffix.size() == b0_64k_max);
+
+    // One byte more: the chunk carries the whole suffix and the job none of
+    // it (chunking rule 2); one frame holds it, so no chunk is short.
+    auto const over = pool_job(fits + 1, true);
+    REQUIRE(over.job);
+    REQUIRE(over.chunks.size() == 1);
+    REQUIRE(over.chunks.front().channel_id == over.job->channel_id);
+    REQUIRE(over.chunks.front().job_id == over.job->job_id);
+    REQUIRE(over.chunks.front().chunk.size() == b0_64k_max + 1);
+    REQUIRE(over.job->coinbase_tx_suffix.empty());
+    // The rebuilt suffix is the one that fit, with the script one byte longer.
+    auto const& below = at_bound.job->coinbase_tx_suffix;
+    auto const& rebuilt = over.chunks.front().chunk;
+    REQUIRE(std::equal(rebuilt.end() - 64, rebuilt.end(), below.end() - 64));
+    REQUIRE(over.standard_jobs == 1);
+
+    // Without the grant the extended job is withheld, as before.
+    auto const withheld = pool_job(fits + 1, false);
+    REQUIRE_FALSE(withheld.job);
+    REQUIRE(withheld.chunks.empty());
+    REQUIRE(withheld.standard_jobs == 1);
 }

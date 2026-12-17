@@ -198,6 +198,16 @@ inline constexpr uint16_t extensions_negotiation_type = 0x0001;
 // and was closed.
 inline constexpr uint16_t requested_payout_outputs_extension = 0x5052;
 
+// The Bitcoin Cash extensions a peer may use only once RequestExtensions.Success
+// granted them on the connection. A frame of one that was not granted closes
+// it (CHIP-2026-12 handshake rule 5). Other extension ids are outside that
+// rule. Takes the id without the channel bit, as message_header::extension().
+[[nodiscard]] constexpr bool needs_grant(uint16_t extension) {
+    return extension == large_templates_extension
+        || extension == requested_payout_outputs_extension
+        || extension == merge_mining_disclosure_extension;
+}
+
 // Bit 0 of RequestPayoutOutputs.Success.flags. Every other bit must be clear.
 inline constexpr uint32_t exact_outputs_flag = 1u;
 

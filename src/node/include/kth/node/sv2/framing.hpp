@@ -7,9 +7,11 @@
 
 #include <kth/node/sv2/feature.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
+#include <kth/domain/constants/bch.hpp>
 #include <kth/infrastructure/error.hpp>
 #include <kth/infrastructure/utility/byte_reader.hpp>
 #include <kth/infrastructure/utility/byte_writer.hpp>
@@ -28,6 +30,23 @@ constexpr uint32_t u24_max = 0xffffffu;
 // BCH large templates ("LT"). Experimental, not in the SV2 extension registry.
 // The channel bit is separate: Mining messages of this extension go out as 0xCC54.
 inline constexpr uint16_t large_templates_extension = 0x4C54;
+
+// CashTokens Merge-Mining Disclosure. This node grants and requests it on no
+// connection, so a frame of it always closes (CHIP-2026-12 handshake rule 5).
+// The channel bit is separate: Mining messages go out as 0xCD4D.
+inline constexpr uint16_t merge_mining_disclosure_extension = 0x4D4D;
+
+// The largest coinbase a block may hold: the consensus transaction size limit.
+// The CHIP calls it max_coinbase_size; kth::max_coinbase_size is the coinbase
+// script limit, so this one names the whole transaction. Chunked coinbase
+// bytes are bounded by it (CHIP-2026-12 0x4C54 chunking rule 6), checked
+// before they are kept.
+inline constexpr size_t max_coinbase_tx_size = max_tx_size;
+
+// Chunking rule 5 for a coinbase sequence: at most
+// max(16, ceil(max_coinbase_size / 65,535) + 1) chunks.
+inline constexpr size_t coinbase_chunk_cap = std::max(size_t{16}, (max_coinbase_tx_size + 65534) / 65535 + 1);
+static_assert(coinbase_chunk_cap == 17);
 
 [[nodiscard]]
 expect<void> write_u24(byte_writer& sink, uint32_t value);

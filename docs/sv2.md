@@ -294,8 +294,9 @@ Distribution; without `sv2.noise` its frames are plaintext too.
   misses a share target harder than the network's, which a device maximum can
   set: the share itself is still refused as `difficulty-too-low`.
 - Each connection allows 32 open channels and 1024 channel-open requests.
-  Client frames are limited to 1 MiB, and job and duplicate histories are
-  bounded. After 1024 accepted shares on one job, that channel receives fresh
+  Client frames are limited to 1 MiB, or the whole U24 payload once BCH large
+  templates are granted, and job and duplicate histories are bounded. After
+  1024 accepted shares on one job, that channel receives fresh
   work with a different coinbase, without waiting for the next tip. A slow
   connection has its own bounded input queue; found blocks are submitted
   before waiting for the miner to read their acknowledgements.
@@ -306,6 +307,20 @@ Distribution; without `sv2.noise` its frames are plaintext too.
   history of 1024 shares; a share that meets the network target is accepted
   and submitted even once that history is full. A share on an older job of
   the tip gets `stale-share`.
+
+- `RequestExtensions` (extension `0x0001`) is answered at once when it comes
+  after setup and before the first channel; later, or malformed, it closes the
+  connection. BCH large templates (`0x4C54`) is the one extension granted, and
+  none is required; a request without it gets `RequestExtensions.Error` with
+  every id it asked for. With `0x4C54` granted, an Extended Channel job whose
+  coinbase suffix is above 65,535 bytes is sent as
+  `NewExtendedMiningJob.CoinbaseSuffix` (`0xCC54` `0x07`) chunks, each filling
+  a frame, then `NewExtendedMiningJob` with the rest. Without it that job is
+  withheld and the channel keeps its previous one. Standard Channels receive
+  only the merkle root either way.
+- A frame of `0x4C54`, `0x5052` or `0x4D4D` from a client closes the
+  connection (CHIP-2026-12 handshake rule 5). This server takes no custom
+  jobs, so `0x4C54` `0x06` is never valid here, granted or not.
 
 Mining errors are printable strings (SV2 section 3.5 allows implementation
 specific codes):
