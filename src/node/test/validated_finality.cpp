@@ -189,7 +189,11 @@ TEST_CASE("connected publication delivers finality progress without a polling br
     auto const old_view = chain.chain_view();
     std::vector<domain::chain::block> fork;
     auto fork_previous = blocks[16].hash();
-    for (uint32_t height = 18; height <= 21; ++height) {
+    // Five blocks on the fork at 17. Rewinding the three validated blocks 18
+    // to 20 charges the work of blocks 18 and 19 halved, one block, on top of
+    // the tip (BCHN FindMostWorkChain), so four blocks would only tie the
+    // defending chain and be parked.
+    for (uint32_t height = 18; height <= 22; ++height) {
         fork.push_back(mine_block(fork_previous, height,
             base_time + height * block_spacing + 1, 0, {}, 0));
         fork_previous = fork.back().hash();

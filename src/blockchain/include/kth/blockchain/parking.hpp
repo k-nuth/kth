@@ -47,10 +47,12 @@ constexpr bool is_deep_reorg(int32_t fork_height, int32_t validated_tip_height) 
 // `requiredWork`): the validated tip's work plus, again, everything the
 // validated chain gained since the fork — twice the post-fork work.
 //
-// For forks one to three blocks deep the penalty is instead half a single
-// block's work. A near-tip race is ordinary network behaviour, not an attack,
-// and demanding a 2x lead there would leave the node stranded on a branch the
-// rest of the network has already abandoned.
+// For forks one to three blocks deep the penalty matches BCHN v29.2.0
+// (validation.cpp FindMostWorkChain):
+//   - depth 1: half of the tip block's work             (W_1 >> 1)
+//   - depth 2: half of the first block after the fork   (W_1 >> 1)
+//   - depth 3: half of the first two blocks after fork  ((W_1 + W_2) >> 1)
+//   - depth >= 4: all work gained since the fork        (D)
 //
 // `fork_idx` must be an ancestor of `validated_tip_idx`; both must be valid.
 [[nodiscard]]
@@ -59,9 +61,33 @@ uint256_t required_work(database::header_index const& index,
                         index_t validated_tip_idx);
 
 #if defined(KTH_CURRENCY_BCH)
-// After the defending branch connects its first shorter-interval block, the
-// penalty is D * clamp(tick_depth, 600, 2400)^2 / 5760000. The owner supplies
-// that branch's schedule; the competing branch never determines the penalty.
+// CHIP-2025-03 v1.3.0 tick-scaled parking constants.
+inline constexpr uint64_t lock_in_ticks = 2400;
+inline constexpr unsigned int sub_cap_shift = 3;
+
+// Post-activation parking penalty P for a defending span [fork_work, tip_work]
+// of `tick_depth` ticks:
+//   - tick_depth < 2400:  P = (tip_work - fork_work) >> 3  (floor(D / 8))
+//   - tick_depth >= 2400: P = tip_work - fork_work         (D)
+// Precondition: tip_work >= fork_work.
+[[nodiscard]]
+uint256_t penalty(uint256_t const& tip_work,
+                  uint256_t const& fork_work,
+                  uint64_t tick_depth);
+
+// Post-activation automatic-unparking threshold: tip_work + penalty(...).
+// A competing branch unparks iff branch_work > required_work(...).
+[[nodiscard]]
+uint256_t required_work(uint256_t const& tip_work,
+                        uint256_t const& fork_work,
+                        uint64_t tick_depth);
+
+// After the defending branch connects H_a + 1 (height(tip) > H_a), applies the
+// CHIP-2025-03 v1.3.0 two-arm tick-scaled ratio (D >> 3 for tick_depth < 2400,
+// D for tick_depth >= 2400). While the defending tip is at or below H_a (or
+// the schedule is uniform), retains the legacy count-keyed penalty above.
+// The owner supplies the defending branch's schedule; the competing branch
+// never determines the penalty.
 [[nodiscard]]
 uint256_t required_work(database::header_index const& index,
                         index_t fork_idx,

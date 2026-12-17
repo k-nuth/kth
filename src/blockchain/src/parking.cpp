@@ -39,12 +39,13 @@ uint256_t required_work(header_index const& index,
         return full;
     }
 
-    // Shallow fork: charge half of one block's work instead. Walking back to the
-    // fork's child makes the penalty one block wide at any of the three depths,
-    // which is how BCHN's fallthrough chain over `case 3: case 2: case 1:`
-    // reaches the same value.
+    // Shallow fork (BCHN v29.2.0 FindMostWorkChain, validation.cpp:2691):
+    //   case 3: case 2: pindexExtraPow = pindexExtraPow->pprev; [[fallthrough]];
+    //   case 1: requiredWork += (pindexExtraPow->nChainWork - fork_work) >> 1;
+    // Depth 1 charges W_1 >> 1, depth 2 charges W_1 >> 1, and depth 3 walks
+    // back only one block (tip->pprev), charging (W_1 + W_2) >> 1.
     auto extra_idx = validated_tip_idx;
-    for (int32_t i = 1; i < depth; ++i) {
+    if (depth == 2 || depth == 3) {
         extra_idx = index.get_parent_index(extra_idx);
         if (extra_idx == header_index::null_index) {
             // Broken ancestry: charge the full penalty rather than let a branch
@@ -57,6 +58,23 @@ uint256_t required_work(header_index const& index,
 }
 
 #if defined(KTH_CURRENCY_BCH)
+uint256_t penalty(uint256_t const& tip_work,
+                  uint256_t const& fork_work,
+                  uint64_t tick_depth) {
+    KTH_CONTRACT(tip_work >= fork_work);
+    uint256_t defending_work = tip_work - fork_work;
+    if (tick_depth < lock_in_ticks) {
+        defending_work >>= sub_cap_shift;
+    }
+    return defending_work;
+}
+
+uint256_t required_work(uint256_t const& tip_work,
+                        uint256_t const& fork_work,
+                        uint64_t tick_depth) {
+    return tip_work + penalty(tip_work, fork_work, tick_depth);
+}
+
 uint256_t required_work(header_index const& index,
                         index_t fork_idx,
                         index_t validated_tip_idx,
@@ -70,21 +88,18 @@ uint256_t required_work(header_index const& index,
     KTH_CONTRACT(fork_height <= tip_height);
     KTH_CONTRACT(index.get_ancestor(validated_tip_idx, fork_height) == fork_idx);
 
-    // H_a itself is still a 600-tick block and retains the old policy. Only
-    // its first shorter-interval successor switches to the continuous ramp.
-    if (schedule.block_interval(uint64_t(tip_height)) == 600) {
+    // CHIP-2025-03 v1.3.0: the tick-scaled ratio applies once H_a + 1 is part
+    // of the defending branch (height(def) >= H_a + 1). While the defending
+    // tip is still at or below H_a (or the schedule is uniform), retain the
+    // legacy count-keyed penalty.
+    if (schedule.schedule().empty() || uint64_t(tip_height) <= schedule.schedule().front().height) {
         return required_work(index, fork_idx, validated_tip_idx);
     }
     auto const tick_depth = schedule.height_to_tick(uint64_t(tip_height))
                           - schedule.height_to_tick(uint64_t(fork_height));
-    auto const x = std::clamp(tick_depth, uint64_t(600), uint64_t(2400));
     uint256_t const tip_work = index.get_chain_work(validated_tip_idx);
-    uint256_t const defending_work = tip_work - index.get_chain_work(fork_idx);
-    // The CHIP's chainwork domain D < 2^233 keeps this product below 2^256.
-    // Preserve multiply-then-divide rounding, and materialize expression
-    // templates before their operands go out of scope.
-    uint256_t const penalty = defending_work * x * x / 5'760'000;
-    return tip_work + penalty;
+    uint256_t const fork_work = index.get_chain_work(fork_idx);
+    return required_work(tip_work, fork_work, tick_depth);
 }
 #endif
 
