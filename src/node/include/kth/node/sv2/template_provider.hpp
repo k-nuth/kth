@@ -50,12 +50,25 @@ namespace kth::node::sv2 {
 // rules can be tested without one. process() takes one complete frame and
 // says what to send back and whether to close the connection.
 struct template_provider_session {
-    // The largest payload read from a client. The client's own messages are
-    // small (SubmitSolution, the largest, carries a coinbase transaction of at
-    // most 64 KiB); the rest of the room is for extension messages, which are
-    // read and discarded. A longer frame closes the connection unread.
+    // The largest payload read from a client that has not negotiated BCH
+    // large templates. The client's own messages are small (SubmitSolution,
+    // the largest, carries a coinbase transaction of at most 64 KiB); the rest
+    // of the room is for extension messages, which are read and discarded. A
+    // longer frame closes the connection unread. Once 0x4C54 is granted, a
+    // frame may take the whole U24 payload (max_payload()).
     static constexpr uint32_t max_payload_size = 1024 * 1024;
     static constexpr size_t max_templates = 8;
+
+    // The SubmitSolution.CoinbaseTx (0x08) sequences one connection may have
+    // open at once, one per template_id: the current templates and those of
+    // the tip just replaced (CHIP 0x4C54, chunking rules).
+    static constexpr size_t max_open_solutions = 4;
+
+    // `network` sets the consensus bounds sent in TemplateLimits.
+    explicit template_provider_session(
+        domain::config::network network = domain::config::network::mainnet)
+        : network_(network)
+    {}
 
     // Include the header and the widest CompactSize counts as well as the
     // fixed coinbase fields and a full 100-byte scriptSig. Outputs are extra.
@@ -95,6 +108,11 @@ struct template_provider_session {
         return work_current_ && previous_ == tip;
     }
 
+    // The largest frame payload this connection takes next: the whole U24
+    // payload once BCH large templates (0x4C54) is granted, max_payload_size
+    // before.
+    [[nodiscard]] uint32_t max_payload() const;
+
     // The latest CoinbaseOutputConstraints from this client, if any. Templates
     // for this connection must leave this room in the coinbase.
     [[nodiscard]]
@@ -130,6 +148,19 @@ private:
         bool refusal_logged;
     };
 
+    // The coinbase pieces received for one template's solution, before its
+    // SubmitSolution.
+    struct solution_pieces {
+        uint64_t template_id;
+        data_chunk coinbase;
+        size_t count;
+    };
+
+    [[nodiscard]] result add_coinbase_piece(byte_span payload);
+    [[nodiscard]] result submit(byte_span payload);
+    // The TemplateLimits of a template set on this connection.
+    [[nodiscard]] data_chunk limits_frame(uint64_t id, blockchain::mining_template const& value) const;
+
     // A current template, for any request. A solution may also name one of
     // the replaced tip's.
     [[nodiscard]] entry* find_template(uint64_t id);
@@ -156,6 +187,7 @@ private:
     [[nodiscard]] data_chunk kept_frame() const;
     [[nodiscard]] data_chunk page_frame(std::vector<transaction_const_ptr> const& txs);
 
+    domain::config::network network_;
     state state_ = state::awaiting_setup;
     std::optional<coinbase_output_constraints> constraints_;
     std::optional<hash_digest> previous_;
@@ -175,6 +207,12 @@ private:
     // base, and its transaction ids in block order. The client tracks it too.
     uint64_t base_id_ = 0;
     std::vector<hash_digest> base_txids_;
+
+    // The 0x08 sequences still open, at most max_open_solutions.
+    std::vector<solution_pieces> solving_;
+    // The latest template_ids whose SubmitSolution arrived, newest last: a
+    // piece for one of them closes the connection.
+    std::deque<uint64_t> submitted_;
 };
 
 // The node's wait: a steady timer on the awaiting coroutine's executor. It

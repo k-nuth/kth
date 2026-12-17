@@ -396,6 +396,42 @@ struct request_transaction_data_kept {
     [[nodiscard]] static expect<request_transaction_data_kept> from_data(byte_reader& source);
 };
 
+// SubmitSolution.CoinbaseTx. One non-empty piece of a winning coinbase longer
+// than SubmitSolution's B0_64K field, sent before the SubmitSolution with the
+// same template_id. The coinbase is every piece in order followed by
+// SubmitSolution's own coinbase_tx.
+struct submit_solution_coinbase_tx {
+    static constexpr uint8_t message_type = 0x08;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = large_templates_extension;
+
+    uint64_t template_id = 0;
+    data_chunk coinbase_tx_chunk;
+
+    [[nodiscard]] size_t serialized_size() const { return 8 + 3 + coinbase_tx_chunk.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<submit_solution_coinbase_tx> from_data(byte_reader& source);
+};
+
+// TemplateLimits. The consensus bounds of one template, sent after its
+// NewTemplate and SetNewPrevHash and before any of its transaction data, so
+// the client checks the template against the bounds of its own height.
+struct template_limits {
+    static constexpr uint8_t message_type = 0x09;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = large_templates_extension;
+
+    uint64_t template_id = 0;
+    uint64_t block_size_limit = 0;
+    uint64_t max_tx_size = 0;
+    uint64_t max_coinbase_size = 0;
+    uint32_t min_tx_size = 0;
+
+    [[nodiscard]] static constexpr size_t serialized_size() { return 8 + 8 + 8 + 8 + 4; }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<template_limits> from_data(byte_reader& source);
+};
+
 } // namespace kth::node::sv2
 
 #endif // KTH_NODE_SV2_JD_MESSAGES_HPP

@@ -176,8 +176,10 @@ struct listener_fixture {
     {
         REQUIRE(chain.created());
         REQUIRE(chain.start(submissions));
+        // The chain is regtest, so the bounds sent in TemplateLimits are too.
         provider = std::make_shared<template_provider>(settings, io.get_executor(), chain.chain(),
-            work_changes.subscribe());
+            work_changes.subscribe(), std::nullopt, template_provider_clock{},
+            ::asio::any_io_executor{}, domain::config::network::regtest);
         ::asio::co_spawn(io, work_changes.run(chain.chain()), ::asio::detached);
     }
 
@@ -403,13 +405,22 @@ struct submission_pipeline {
 struct template_pair {
     new_template work;
     set_new_prev_hash prev;
+    // Sent after them only to a client that negotiated BCH large templates.
+    std::optional<template_limits> limits;
 };
 
-template_pair receive_template(listener_fixture& fixture, ::asio::ip::tcp::socket& client) {
+// `large` reads the TemplateLimits a client of BCH large templates gets next.
+template_pair receive_template(listener_fixture& fixture, ::asio::ip::tcp::socket& client,
+    bool large = false) {
     auto work = fixture.receive<new_template>(client);
     auto prev = fixture.receive<set_new_prev_hash>(client);
     REQUIRE(work.template_id == prev.template_id);
-    return {std::move(work), std::move(prev)};
+    std::optional<template_limits> limits;
+    if (large) {
+        limits = fixture.receive<template_limits>(client);
+        REQUIRE(limits->template_id == work.template_id);
+    }
+    return {std::move(work), std::move(prev), limits};
 }
 
 template_pair template_messages(template_provider_session::result const& result) {
@@ -429,9 +440,21 @@ template_pair template_messages(template_provider_session::result const& result)
     REQUIRE(second_header->msg_type == set_new_prev_hash::message_type);
     auto prev = set_new_prev_hash::from_data(reader);
     REQUIRE(prev.has_value());
-    REQUIRE(reader.is_exhausted());
     REQUIRE(work->template_id == prev->template_id);
-    return {std::move(*work), std::move(*prev)};
+    std::optional<template_limits> limits;
+    if ( ! reader.is_exhausted()) {
+        auto const third_header = message_header::from_data(reader);
+        REQUIRE(third_header.has_value());
+        REQUIRE(third_header->extension_type == large_templates_extension);
+        REQUIRE(third_header->msg_type == template_limits::message_type);
+        REQUIRE(third_header->msg_length == template_limits::serialized_size());
+        auto read = template_limits::from_data(reader);
+        REQUIRE(read.has_value());
+        REQUIRE(read->template_id == work->template_id);
+        limits = *read;
+    }
+    REQUIRE(reader.is_exhausted());
+    return {std::move(*work), std::move(*prev), limits};
 }
 
 blockchain::mining_template empty_template() {
@@ -440,9 +463,9 @@ blockchain::mining_template empty_template() {
 }
 
 template_pair request_template(listener_fixture& fixture, ::asio::ip::tcp::socket& client,
-    coinbase_output_constraints constraints = {120, 3}) {
+    coinbase_output_constraints constraints = {120, 3}, bool large = false) {
     fixture.write(client, frame(constraints));
-    return receive_template(fixture, client);
+    return receive_template(fixture, client, large);
 }
 
 // Use the fields received on the wire, including the actual coinbase prefix.
@@ -1102,10 +1125,18 @@ TEST_CASE("sv2 session grants BCH large templates and only that extension", "[sv
         }
     }
 
-    // Without it they are an unknown extension's, discarded as before.
-    auto standard = ready_session();
-    require_silent(process(standard, large_templates_extension,
-        request_transaction_data_kept::message_type, data_chunk{1, 2, 3}));
+    // Without it, a frame of the extension closes the connection (CHIP
+    // handshake rule 5), as does one of 0x5052 or 0x4D4D, which Template
+    // Distribution never grants.
+    for (uint16_t const extension : {large_templates_extension, requested_payout_outputs_extension,
+            uint16_t{0x4d4d}, uint16_t{0xcd4d}}) {
+        for (uint8_t const type : {request_transaction_data_kept::message_type,
+                submit_solution_coinbase_tx::message_type}) {
+            CAPTURE(extension, type);
+            auto standard = ready_session();
+            require_closed(process(standard, extension, type, data_chunk{1, 2, 3}));
+        }
+    }
 
     // The latest answer decides: one without the extension leaves it off.
     auto changed = ready_session(false);
@@ -1117,6 +1148,150 @@ TEST_CASE("sv2 session grants BCH large templates and only that extension", "[sv
     require_silent(process(changed, coinbase_output_constraints{100, 2}));
     (void)template_messages(changed.set_template(empty_template()));
     REQUIRE_FALSE(changed.sending_data());
+}
+
+TEST_CASE("sv2 session sends TemplateLimits after each template to a client of BCH large templates", "[sv2 template_provider]") {
+    // Mainnet takes 100-byte transactions one block before Descartes and
+    // 65-byte ones from its activation height.
+    for (auto const height : {mainnet_descartes_activation_height - 1, mainnet_descartes_activation_height}) {
+        CAPTURE(height);
+        auto session = large_session();
+        auto value = empty_template();
+        value.height = height;
+        auto const job = template_messages(session.set_template(value));
+        REQUIRE(job.limits);
+        CHECK(job.limits->template_id == job.work.template_id);
+        CHECK(job.limits->block_size_limit == value.size_limit);
+        CHECK(job.limits->max_tx_size == 1000000);
+        CHECK(job.limits->max_coinbase_size == 1000000);
+        CHECK(job.limits->min_tx_size == (height >= mainnet_descartes_activation_height ? 65 : 100));
+        // The next template has its own.
+        auto const next = template_messages(session.set_template(value));
+        REQUIRE(next.limits);
+        CHECK(next.limits->template_id == next.work.template_id);
+        CHECK(next.limits->template_id != job.limits->template_id);
+    }
+    // Regtest takes 65-byte transactions from its first block.
+    template_provider_session regtest{domain::config::network::regtest};
+    REQUIRE_FALSE(process(regtest, setup()).close);
+    (void)response<request_extensions_success>(process(regtest,
+        request_extensions{1, {large_templates_extension}}).response);
+    require_silent(process(regtest, coinbase_output_constraints{100, 2}));
+    auto const job = template_messages(regtest.set_template(empty_template()));
+    REQUIRE(job.limits);
+    CHECK(job.limits->min_tx_size == 65);
+
+    // A standard client gets none.
+    auto standard = ready_session();
+    REQUIRE_FALSE(template_messages(standard.set_template(empty_template())).limits);
+}
+
+TEST_CASE("sv2 session takes the whole U24 payload once BCH large templates is granted", "[sv2 template_provider]") {
+    auto standard = ready_session();
+    REQUIRE(standard.max_payload() == template_provider_session::max_payload_size);
+    auto large = large_session();
+    REQUIRE(large.max_payload() == u24_max);
+    // A frame of 16,777,215 bytes, the largest a header announces, is read
+    // (and discarded, as an unknown extension's). 16,777,216 has no header.
+    require_silent(process(large, 0x7fff, 0, data_chunk(u24_max)));
+    require_silent(process(standard, 0x7fff, 0, data_chunk(template_provider_session::max_payload_size)));
+    require_closed(process(standard, 0x7fff, 0, data_chunk(template_provider_session::max_payload_size + 1)));
+}
+
+TEST_CASE("sv2 session rebuilds a solution coinbase from SubmitSolution.CoinbaseTx pieces", "[sv2 template_provider]") {
+    auto session = large_session();
+    auto const job = template_messages(session.set_template(empty_template()));
+    auto const block = domain::chain::block({}, {coinbase_for(job)});
+    auto const whole = solution_message(job, block);
+    auto const& coinbase = whole.coinbase_tx;
+    REQUIRE(coinbase.size() > 3);
+
+    // Three pieces with the tail in SubmitSolution, or with an empty tail.
+    for (bool const tail : {true, false}) {
+        CAPTURE(tail);
+        auto solving = large_session();
+        auto const same = template_messages(solving.set_template(empty_template()));
+        auto const end = tail ? coinbase.size() - 1 : coinbase.size();
+        size_t const cut[] = {0, 1, 2, end};
+        for (size_t piece = 0; piece < 3; ++piece) {
+            require_silent(process(solving, submit_solution_coinbase_tx{same.work.template_id,
+                data_chunk(coinbase.begin() + cut[piece], coinbase.begin() + cut[piece + 1])}));
+        }
+        auto solution = whole;
+        solution.template_id = same.work.template_id;
+        solution.coinbase_tx.assign(coinbase.begin() + end, coinbase.end());
+        auto const solved = process(solving, solution);
+        require_silent(solved);
+        REQUIRE(solved.solution);
+        REQUIRE(solved.solution->transactions().front().hash() == block.transactions().front().hash());
+    }
+}
+
+TEST_CASE("sv2 session bounds SubmitSolution.CoinbaseTx sequences", "[sv2 template_provider]") {
+    auto piece = [](uint64_t id, size_t size) {
+        return submit_solution_coinbase_tx{id, data_chunk(size, 0x01)};
+    };
+    auto submit = [](uint64_t id, size_t size) {
+        submit_solution solution;
+        solution.template_id = id;
+        solution.coinbase_tx = data_chunk(size, 0x01);
+        return solution;
+    };
+
+    SECTION("an empty piece closes the connection") {
+        auto session = large_session();
+        data_chunk const empty{7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        require_closed(process(session, large_templates_extension,
+            submit_solution_coinbase_tx::message_type, empty));
+    }
+    SECTION("17 pieces of one sequence are taken, an 18th closes") {
+        auto session = large_session();
+        for (int count = 0; count < 17; ++count) require_silent(process(session, piece(7, 1)));
+        require_closed(process(session, piece(7, 1)));
+    }
+    SECTION("pieces of 1,000,000 bytes are taken, one byte more closes") {
+        auto session = large_session();
+        require_silent(process(session, piece(7, 999999)));
+        require_silent(process(session, piece(7, 1)));
+        require_closed(process(session, piece(7, 1)));
+    }
+    SECTION("pieces and tail of 1,000,000 bytes are taken, one byte more closes") {
+        auto taken = large_session();
+        require_silent(process(taken, piece(7, 999990)));
+        // Template 7 is not known: the solution is ignored, not refused.
+        require_silent(process(taken, submit(7, 10)));
+        auto refused = large_session();
+        require_silent(process(refused, piece(7, 999990)));
+        require_closed(process(refused, submit(7, 11)));
+    }
+    SECTION("four open sequences are taken, a fifth closes") {
+        auto session = large_session();
+        for (uint64_t id = 1; id <= 4; ++id) require_silent(process(session, piece(id, 1)));
+        require_silent(process(session, piece(4, 1)));
+        require_closed(process(session, piece(5, 1)));
+    }
+    SECTION("a solution frees its sequence for another") {
+        auto session = large_session();
+        for (uint64_t id = 1; id <= 4; ++id) require_silent(process(session, piece(id, 1)));
+        require_silent(process(session, submit(1, 1)));
+        require_silent(process(session, piece(5, 1)));
+    }
+    SECTION("a piece after its SubmitSolution closes") {
+        auto session = large_session();
+        require_silent(process(session, piece(7, 1)));
+        require_silent(process(session, submit(7, 1)));
+        require_silent(process(session, piece(8, 1)));
+        require_closed(process(session, piece(7, 1)));
+    }
+    SECTION("a piece before the constraints, or with the channel bit, closes") {
+        auto early = ready_session(false);
+        (void)response<request_extensions_success>(process(early,
+            request_extensions{1, {large_templates_extension}}).response);
+        require_closed(process(early, piece(7, 1)));
+        auto channel = large_session();
+        require_closed(process(channel, static_cast<uint16_t>(large_templates_extension | message_header::channel_msg_flag),
+            submit_solution_coinbase_tx::message_type, to_data_chunk(piece(7, 1))));
+    }
 }
 
 TEST_CASE("sv2 session without BCH large templates sends no data it was not asked for", "[sv2 template_provider]") {
@@ -1877,9 +2052,13 @@ TEST_CASE("sv2 listener pushes chain templates to a client that negotiated BCH l
     REQUIRE(granted.request_id == 1);
     REQUIRE(granted.supported_extensions == std::vector<uint16_t>{large_templates_extension});
 
-    // The first push is full, without a request. Two transactions fit the
-    // core Success alone.
-    auto const job = request_template(fixture, *client);
+    // The first push is full, without a request, after the template's
+    // bounds. Two transactions fit the core Success alone.
+    auto const job = request_template(fixture, *client, {120, 3}, true);
+    REQUIRE(job.limits->block_size_limit == expected->size_limit);
+    REQUIRE(job.limits->max_tx_size == 1000000);
+    REQUIRE(job.limits->max_coinbase_size == 1000000);
+    REQUIRE(job.limits->min_tx_size == 65);
     auto const data = fixture.receive<request_transaction_data_success>(*client);
     REQUIRE(data.template_id == job.work.template_id);
     REQUIRE(data.transaction_list == raw);
@@ -1887,7 +2066,7 @@ TEST_CASE("sv2 listener pushes chain templates to a client that negotiated BCH l
     (void)solution_block(job, data.transaction_list);
 
     // A refresh on the same tip keeps both, and adds nothing.
-    auto const refreshed = request_template(fixture, *client, {200, 4});
+    auto const refreshed = request_template(fixture, *client, {200, 4}, true);
     REQUIRE(refreshed.prev.prev_hash == job.prev.prev_hash);
     auto const kept = fixture.receive<request_transaction_data_kept>(*client);
     REQUIRE(kept.template_id == refreshed.work.template_id);
@@ -1901,11 +2080,33 @@ TEST_CASE("sv2 listener pushes chain templates to a client that negotiated BCH l
     // The core request is answered with the whole list and leaves the base.
     fixture.write(*client, frame(request_transaction_data{job.work.template_id}));
     REQUIRE(fixture.receive<request_transaction_data_success>(*client).transaction_list == raw);
-    auto const third = request_template(fixture, *client, {300, 5});
+    auto const third = request_template(fixture, *client, {300, 5}, true);
     REQUIRE(fixture.receive<request_transaction_data_kept>(*client).base_template_id
         == refreshed.work.template_id);
     fixture.finish_writing(*client);
     REQUIRE(fixture.receive<request_transaction_data_success>(*client).template_id == third.work.template_id);
+    fixture.require_closed(*client);
+    fixture.stop();
+}
+
+TEST_CASE("sv2 listener reads a frame of the whole U24 payload once BCH large templates is granted", "[sv2 template_provider]") {
+    listener_fixture fixture(loopback_settings());
+    auto client = fixture.connect(fixture.start());
+    fixture.write(*client, frame(setup()));
+    (void)fixture.receive<setup_connection_success>(*client);
+    fixture.write(*client, frame(request_extensions{1, {large_templates_extension}}));
+    (void)fixture.receive<request_extensions_success>(*client);
+    // 16,777,215 bytes, the most a header announces, of an extension this
+    // server lacks: read whole and discarded. Before the grant, more than
+    // 1 MiB closes the connection on its header alone.
+    auto bytes = to_data_chunk(message_header{0x7fff, 0, u24_max});
+    bytes.resize(message_header::size + u24_max, 0xab);
+    fixture.write(*client, bytes);
+    auto const job = request_template(fixture, *client, {120, 3}, true);
+    REQUIRE(job.limits);
+    REQUIRE(job.limits->min_tx_size == 65);
+    REQUIRE(fixture.receive<request_transaction_data_success>(*client).template_id == job.work.template_id);
+    fixture.finish_writing(*client);
     fixture.require_closed(*client);
     fixture.stop();
 }

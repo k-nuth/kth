@@ -651,6 +651,36 @@ TEST_CASE("sv2 noise transport preserves payload bounds and exact frame lengths"
     require_receive_closed(strict);
 }
 
+TEST_CASE("sv2 noise transport raises its payload bound for later frames", "[sv2 noise]") {
+    auto const keys = handshake();
+    noise_transport sender(keys, true, u24_max);
+    noise_transport receiver(keys, false, 3);
+    receiver.set_max_receive_payload(4);
+    auto const at_bound = sender.encrypt_frame(frame(4));
+    REQUIRE(at_bound);
+    auto const taken = receiver.feed(*at_bound);
+    REQUIRE(taken.status);
+    REQUIRE(taken.frames.size() == 1);
+    CHECK(taken.frames.front() == frame(4));
+    auto const over = sender.encrypt_frame(frame(5));
+    REQUIRE(over);
+    auto const refused = receiver.feed(*over);
+    REQUIRE_FALSE(refused.status);
+    CHECK(refused.status.error() == noise_error::frame_too_large);
+
+    // The bound stops at the U24 maximum, the largest payload a header can
+    // announce: a frame of 16,777,215 bytes is taken.
+    noise_transport full_sender(keys, true, u24_max);
+    noise_transport full_receiver(keys, false, 3);
+    full_receiver.set_max_receive_payload(0xffffffffu);
+    auto const largest = full_sender.encrypt_frame(frame(u24_max));
+    REQUIRE(largest);
+    auto const received = full_receiver.feed(*largest);
+    REQUIRE(received.status);
+    REQUIRE(received.frames.size() == 1);
+    CHECK(received.frames.front().size() == message_header::size + u24_max);
+}
+
 TEST_CASE("sv2 noise cipher refuses exhausted nonces without wrapping", "[sv2 noise]") {
     // Counting cannot reach the end of the nonces, so a cipher is set there.
     // The transport takes every nonce from its two ciphers and asks

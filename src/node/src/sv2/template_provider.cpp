@@ -35,8 +35,10 @@
 #include <spdlog/spdlog.h>
 
 #include <kth/blockchain/interface/block_chain.hpp>
+#include <kth/domain/chain/chain_state.hpp>
 #include <kth/domain/chain/compact.hpp>
 #include <kth/domain/chain/output.hpp>
+#include <kth/domain/constants/bch.hpp>
 #include <kth/domain/machine/operation.hpp>
 #include <kth/infrastructure/formats/base_16.hpp>
 #include <kth/infrastructure/machine/number.hpp>
@@ -93,6 +95,24 @@ bool mining_setup(message_header const& header, byte_span payload) {
     return message && source.is_exhausted()
         && message->protocol == setup_connection::protocol_mining;
 }
+
+// Extension 0x4D4D, CashTokens merge-mining disclosure: a Mining Protocol
+// extension, never granted on Template Distribution.
+constexpr uint16_t merge_mining_disclosure_extension = 0x4D4D;
+
+// The largest coinbase a solution may rebuild from its pieces. Bitcoin Cash
+// bounds a coinbase as any transaction, by the consensus maximum.
+constexpr uint64_t max_coinbase_size = max_tx_size;
+
+// The most pieces one coinbase sequence may have (CHIP 0x4C54, chunking rule
+// 5): max(16, ceil(max_coinbase_size / 65535) + 1), 17 for 1,000,000 bytes.
+constexpr size_t coinbase_chunk_cap(uint64_t coinbase_size) {
+    return std::max(size_t(16), size_t((coinbase_size + 65534) / 65535) + 1);
+}
+
+// How many of the latest SubmitSolution template_ids a session remembers, so
+// that a piece sent after its solution closes the connection.
+constexpr size_t max_submitted = 2 * template_provider_session::max_templates;
 
 // The largest Kept bitmap one frame carries: two U64 ids and a U24 length
 // come first. A base with more transactions is followed by a full push.
@@ -193,6 +213,18 @@ bool template_provider_session::stale(uint64_t id) const {
     return id != 0 && id <= stale_through_;
 }
 
+uint32_t template_provider_session::max_payload() const {
+    return large_templates_ ? u24_max : max_payload_size;
+}
+
+data_chunk template_provider_session::limits_frame(uint64_t id,
+    blockchain::mining_template const& value) const {
+    auto const min_tx_size = domain::chain::chain_state::is_descartes_enabled(value.height, network_)
+        ? min_transaction_size_descartes : min_transaction_size_euclid;
+    return frame(template_limits{id, value.size_limit, max_tx_size, max_coinbase_size,
+        uint32_t(min_tx_size)});
+}
+
 template_provider_session::result
 template_provider_session::set_template(blockchain::mining_template value) {
     if (state_ != state::ready || ! constraints_) return close();
@@ -247,6 +279,11 @@ template_provider_session::set_template(blockchain::mining_template value) {
     auto const activation = frame(set_new_prev_hash{message.template_id,
         value.previous_block_hash, value.current_time, value.bits, target_bytes});
     bytes.insert(bytes.end(), activation.begin(), activation.end());
+    // The template's bounds go before any of its transaction data.
+    if (large_templates_) {
+        auto const limits = limits_frame(message.template_id, value);
+        bytes.insert(bytes.end(), limits.begin(), limits.end());
+    }
 
     set_tip(value.previous_block_hash, value.height == 0 ? 0 : size_t(value.height) - 1);
     auto const id = next_id_++;
@@ -373,7 +410,7 @@ template_provider_session::result template_provider_session::close() {
 
 template_provider_session::result template_provider_session::process(
     message_header const& header, byte_span payload) {
-    if (state_ == state::closed || header.msg_length > max_payload_size
+    if (state_ == state::closed || header.msg_length > max_payload()
         || header.msg_length != payload.size()) {
         return close();
     }
@@ -429,9 +466,19 @@ template_provider_session::result template_provider_session::process(
         return {frame(request_extensions_error{request->request_id, requested, {}}), false};
     }
 
-    // Every BCH large templates message on Template Distribution is one only a
-    // server sends.
-    if (large_templates_ && header.extension() == large_templates_extension) {
+    // A frame of a BCH extension this connection was not granted closes it
+    // (CHIP 0x4C54, handshake rule 5). Template Distribution grants only BCH
+    // large templates, whose one client message is SubmitSolution.CoinbaseTx;
+    // its other messages are a server's.
+    if (header.extension() == large_templates_extension) {
+        if ( ! large_templates_ || header.channel_msg()
+            || header.msg_type != submit_solution_coinbase_tx::message_type) {
+            return close();
+        }
+        return add_coinbase_piece(payload);
+    }
+    if (header.extension() == requested_payout_outputs_extension
+        || header.extension() == merge_mining_disclosure_extension) {
         return close();
     }
 
@@ -509,36 +556,81 @@ template_provider_session::result template_provider_session::process(
             }
             return {frame(reply), false};
         }
-        case submit_solution::message_type: {
-            auto const solution = parse<submit_solution>(payload);
-            if ( ! solution) {
-                return close();
-            }
-            auto const* item = find_solvable(solution->template_id);
-            if ( ! item) {
-                spdlog::debug("[sv2] Ignoring a solution for {} template {}",
-                    stale(solution->template_id) ? "stale" : "unknown", solution->template_id);
-                return {};
-            }
-            auto const coinbase = parse<domain::chain::transaction>(solution->coinbase_tx);
-            if ( ! coinbase) {
-                spdlog::debug("[sv2] Ignoring an undecodable coinbase for template {}", item->id);
-                return {};
-            }
-            auto root = coinbase->hash();
-            for (auto const& sibling : item->merkle_path) root = merkle_parent(root, sibling);
-            domain::chain::header const solved(solution->version,
-                item->value.previous_block_hash, root, solution->header_timestamp,
-                item->value.bits, solution->header_nonce);
-            result out;
-            out.solution = std::make_shared<domain::message::block>(
-                mining::assemble_block(solved, *coinbase, item->value.selection.txs));
-            return out;
-        }
+        case submit_solution::message_type:
+            return submit(payload);
         default:
             // A message only a server sends, or one the protocol does not define.
             return close();
     }
+}
+
+template_provider_session::result template_provider_session::add_coinbase_piece(byte_span payload) {
+    // A piece goes ahead of a solution, so only after the constraints.
+    if ( ! constraints_) return close();
+    // The reader refuses an empty piece (chunking rule 1).
+    auto const piece = parse<submit_solution_coinbase_tx>(payload);
+    if ( ! piece) return close();
+    auto const id = piece->template_id;
+    // A piece after the SubmitSolution that ended its sequence (rule 7).
+    if (std::find(submitted_.begin(), submitted_.end(), id) != submitted_.end()) return close();
+    auto open = std::find_if(solving_.begin(), solving_.end(),
+        [id](solution_pieces const& item) { return item.template_id == id; });
+    if (open == solving_.end()) {
+        // One sequence more than the open-sequence cap (rule 8).
+        if (solving_.size() == max_open_solutions) return close();
+        open = solving_.insert(solving_.end(), solution_pieces{id, {}, 0});
+    }
+    // The count cap (rule 5), and the rebuilt size before it grows (rule 6).
+    auto const& chunk = piece->coinbase_tx_chunk;
+    if (open->count == coinbase_chunk_cap(max_coinbase_size)
+        || open->coinbase.size() + chunk.size() > max_coinbase_size) {
+        return close();
+    }
+    open->coinbase.insert(open->coinbase.end(), chunk.begin(), chunk.end());
+    ++open->count;
+    return {};
+}
+
+template_provider_session::result template_provider_session::submit(byte_span payload) {
+    auto const solution = parse<submit_solution>(payload);
+    if ( ! solution) {
+        return close();
+    }
+    auto const id = solution->template_id;
+    // The coinbase is the pieces sent ahead of it, if any, then its own field.
+    data_chunk coinbase_bytes;
+    auto const open = std::find_if(solving_.begin(), solving_.end(),
+        [id](solution_pieces const& item) { return item.template_id == id; });
+    if (open != solving_.end()) {
+        coinbase_bytes = std::move(open->coinbase);
+        solving_.erase(open);
+    }
+    submitted_.push_back(id);
+    if (submitted_.size() > max_submitted) submitted_.pop_front();
+    if (coinbase_bytes.size() + solution->coinbase_tx.size() > max_coinbase_size) {
+        return close();
+    }
+    auto const* item = find_solvable(id);
+    if ( ! item) {
+        spdlog::debug("[sv2] Ignoring a solution for {} template {}",
+            stale(id) ? "stale" : "unknown", id);
+        return {};
+    }
+    coinbase_bytes.insert(coinbase_bytes.end(), solution->coinbase_tx.begin(), solution->coinbase_tx.end());
+    auto const coinbase = parse<domain::chain::transaction>(coinbase_bytes);
+    if ( ! coinbase) {
+        spdlog::debug("[sv2] Ignoring an undecodable coinbase for template {}", item->id);
+        return {};
+    }
+    auto root = coinbase->hash();
+    for (auto const& sibling : item->merkle_path) root = merkle_parent(root, sibling);
+    domain::chain::header const solved(solution->version,
+        item->value.previous_block_hash, root, solution->header_timestamp,
+        item->value.bits, solution->header_nonce);
+    result out;
+    out.solution = std::make_shared<domain::message::block>(
+        mining::assemble_block(solved, *coinbase, item->value.selection.txs));
+    return out;
 }
 
 ::asio::awaitable<void> steady_wait(std::chrono::steady_clock::duration duration) {
@@ -633,7 +725,7 @@ template_provider::template_provider(sv2_settings const& settings,
 
     // Taken before the first await so two connections cannot share a salt.
     auto const connection_salt = next_salt_++;
-    template_provider_session session;
+    template_provider_session session{network_};
     // Set by dispatch when the first frame is a Mining Protocol
     // SetupConnection and mining is on; the connection then never uses
     // `session`. Only dispatch changes either.
@@ -736,6 +828,9 @@ template_provider::template_provider(sv2_settings const& settings,
                 auto [read_error, size] = co_await socket.async_read_some(
                     ::asio::buffer(encrypted), ::asio::as_tuple(::asio::use_awaitable));
                 if (read_error) break;
+                // A connection that negotiated BCH large templates takes
+                // frames up to the whole U24 payload from then on.
+                transport->set_max_receive_payload(session.max_payload());
                 auto received = transport->feed(byte_span(encrypted).first(size));
                 // The frames that authenticated go to dispatch before a
                 // failure after them is acted on. One whose header does not
@@ -770,7 +865,7 @@ template_provider::template_provider(sv2_settings const& settings,
                 ::asio::buffer(header_bytes), ::asio::as_tuple(::asio::use_awaitable));
             if (header_error) break;
             auto const header = from_data_chunk<message_header>(header_bytes);
-            if ( ! header || header->msg_length > template_provider_session::max_payload_size) break;
+            if ( ! header || header->msg_length > session.max_payload()) break;
 
             data_chunk payload(header->msg_length);
             auto [payload_error, payload_size] = co_await ::asio::async_read(socket,

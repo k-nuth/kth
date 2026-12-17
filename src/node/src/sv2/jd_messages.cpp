@@ -584,6 +584,47 @@ expect<request_transaction_data_kept> request_transaction_data_kept::from_data(b
         data_chunk(kept->begin(), kept->end())});
 }
 
+expect<void> submit_solution_coinbase_tx::to_data(byte_writer& sink) const {
+    // An empty piece would close the connection (CHIP 0x4C54, chunking rule 1).
+    if (coinbase_tx_chunk.empty()) return std::unexpected(error::operation_failed);
+    if (serialized_size() > jd_frame_max_payload) return std::unexpected(error::operation_failed);
+    if (auto r = sink.write_little_endian<uint64_t>(template_id); ! r) return r;
+    return write_bytes_u24(sink, coinbase_tx_chunk);
+}
+
+expect<submit_solution_coinbase_tx> submit_solution_coinbase_tx::from_data(byte_reader& source) {
+    auto const template_id = source.read_little_endian<uint64_t>();
+    if ( ! template_id) return std::unexpected(template_id.error());
+    auto const chunk = read_bytes_u24(source);
+    if ( ! chunk) return std::unexpected(chunk.error());
+    if (chunk->empty()) return std::unexpected(error::bad_stream);
+    return complete(source, submit_solution_coinbase_tx{*template_id,
+        data_chunk(chunk->begin(), chunk->end())});
+}
+
+expect<void> template_limits::to_data(byte_writer& sink) const {
+    if (auto r = sink.write_little_endian<uint64_t>(template_id); ! r) return r;
+    if (auto r = sink.write_little_endian<uint64_t>(block_size_limit); ! r) return r;
+    if (auto r = sink.write_little_endian<uint64_t>(max_tx_size); ! r) return r;
+    if (auto r = sink.write_little_endian<uint64_t>(max_coinbase_size); ! r) return r;
+    return sink.write_little_endian<uint32_t>(min_tx_size);
+}
+
+expect<template_limits> template_limits::from_data(byte_reader& source) {
+    auto const template_id = source.read_little_endian<uint64_t>();
+    if ( ! template_id) return std::unexpected(template_id.error());
+    auto const block_size_limit = source.read_little_endian<uint64_t>();
+    if ( ! block_size_limit) return std::unexpected(block_size_limit.error());
+    auto const max_tx_size = source.read_little_endian<uint64_t>();
+    if ( ! max_tx_size) return std::unexpected(max_tx_size.error());
+    auto const max_coinbase_size = source.read_little_endian<uint64_t>();
+    if ( ! max_coinbase_size) return std::unexpected(max_coinbase_size.error());
+    auto const min_tx_size = source.read_little_endian<uint32_t>();
+    if ( ! min_tx_size) return std::unexpected(min_tx_size.error());
+    return complete(source, template_limits{*template_id, *block_size_limit, *max_tx_size,
+        *max_coinbase_size, *min_tx_size});
+}
+
 expect<void> set_custom_mining_job_error::to_data(byte_writer& sink) const {
     if (auto r = sink.write_little_endian<uint32_t>(channel_id); ! r) return r;
     if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;

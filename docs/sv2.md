@@ -226,9 +226,13 @@ Key files need POSIX owner-only permissions. A build for Windows refuses
   as the new tip, and the chain decides which one it keeps. Solutions for
   unknown IDs, or for templates of an older tip, are logged and ignored.
 - Discards messages of extensions it does not implement, as the specification
-  requires.
+  requires. A frame of BCH large templates (`0x4C54`) on a connection that was
+  not granted it, or of `0x5052` or `0x4D4D`, which Template Distribution never
+  grants, closes the connection instead (CHIP-2026-12 handshake rule 5).
 - Closes the connection on a malformed frame, a message only a server sends, a
   message type the protocol does not define, or a client payload over 1 MiB.
+  Once BCH large templates is granted, payloads up to the whole `U24` length of
+  16,777,215 bytes are read, plus the Noise tag on an encrypted connection.
 
 BCH large templates (`large_templates_extension`, `0x4C54`), the extension Job
 Declaration uses below, also lift the limits of `RequestTransactionData.Success`
@@ -238,8 +242,15 @@ is sent once per connection. A `RequestExtensions` that lists `0x4C54` is
 answered with `RequestExtensions.Success` listing only `0x4C54`. With the
 extension on:
 
-- Each template's transactions follow its `NewTemplate` and `SetNewPrevHash`
-  without a request, before the next `NewTemplate`. The first push on the
+- `TemplateLimits` (`0x09`: template id, `block_size_limit`, `max_tx_size`
+  and `max_coinbase_size` as `U64`, then `min_tx_size` as `U32`, 36 bytes)
+  follows each template's `SetNewPrevHash`, before any of its transaction
+  data. They are the bounds of that template's height: its size limit, the
+  consensus transaction limit of 1,000,000 bytes for both transaction sizes,
+  and 65 bytes as the smallest transaction from the 2023 upgrade (Descartes),
+  100 before it.
+- Each template's transactions follow its `NewTemplate`, `SetNewPrevHash` and
+  `TemplateLimits` without a request, before the next `NewTemplate`. The first push on the
   connection is full: `RequestTransactionData.Transactions` pages (`0x03`:
   template id, then `SEQ0_64K[B0_16M]`) followed by the core
   `RequestTransactionData.Success` with the last transactions and empty
@@ -269,9 +280,18 @@ extension on:
   an abandoned one, or when it comes back after leaving a template. A base
   whose bitmap would not fit one frame, over 134 million transactions, is
   followed by a full push.
-- A client that half-closes still receives the push under way. The
-  extension's messages from a client close the connection once it is on;
-  before that they are discarded like any other unknown extension's.
+- A winning coinbase over 65,535 bytes, too long for `SubmitSolution`, comes
+  as `SubmitSolution.CoinbaseTx` pieces (`0x08`: template id, then a non-empty
+  `B0_16M`) before the `SubmitSolution` of that template, whose `coinbase_tx`
+  holds the rest, possibly nothing. The coinbase is every piece in order, then
+  that rest. A connection holds pieces for at most 4 template ids at once and
+  at most 17 pieces for one, max(16, ceil(1,000,000 / 65,535) + 1). An empty
+  piece, a fifth template id, an 18th piece, a coinbase over 1,000,000 bytes
+  (checked before it grows), or a piece after the `SubmitSolution` of its
+  template closes the connection.
+- A client that half-closes still receives the push under way. Any other
+  message of the extension from a client, or one with the channel bit, closes
+  the connection.
 
 ## Mining Protocol
 

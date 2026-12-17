@@ -494,3 +494,46 @@ TEST_CASE("sv2 tdp BCH large template messages keep their field order and one fr
     REQUIRE_FALSE(from_data_chunk<request_transaction_data_kept>(
         data_chunk(jd_frame_max_payload + 1)).has_value());
 }
+
+TEST_CASE("sv2 tdp BCH solution pieces and template limits keep their field order", "[sv2 jd]") {
+    REQUIRE(submit_solution_coinbase_tx::extension_id == large_templates_extension);
+    REQUIRE(submit_solution_coinbase_tx::message_type == 0x08);
+    REQUIRE_FALSE(submit_solution_coinbase_tx::channel_message);
+    REQUIRE(template_limits::extension_id == large_templates_extension);
+    REQUIRE(template_limits::message_type == 0x09);
+    REQUIRE_FALSE(template_limits::channel_message);
+
+    // U64 template id, then the B0_16M piece.
+    submit_solution_coinbase_tx const piece{0x0807060504030201u, data_chunk{0xaa, 0xbb}};
+    REQUIRE(to_data_chunk(piece) == data_chunk{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x02, 0x00, 0x00, 0xaa, 0xbb});
+    REQUIRE(require_codec(piece).coinbase_tx_chunk == piece.coinbase_tx_chunk);
+    // A piece is never empty: one byte is the least written or read.
+    REQUIRE(require_codec(submit_solution_coinbase_tx{1, data_chunk{0x01}}).coinbase_tx_chunk.size() == 1);
+    require_refused(submit_solution_coinbase_tx{1, {}});
+    REQUIRE_FALSE(from_data_chunk<submit_solution_coinbase_tx>(
+        data_chunk{0x01, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x00}).has_value());
+    // A piece fills at most one frame: the id and the length are 11 bytes.
+    submit_solution_coinbase_tx full{1, data_chunk(jd_frame_max_payload - 11, 0xab)};
+    REQUIRE(full.serialized_size() == jd_frame_max_payload);
+    auto const parsed_full = from_data_chunk<submit_solution_coinbase_tx>(to_data_chunk(full));
+    REQUIRE(parsed_full.has_value());
+    REQUIRE(parsed_full->coinbase_tx_chunk.size() == jd_frame_max_payload - 11);
+    full.coinbase_tx_chunk.push_back(0);
+    require_refused(full);
+
+    // The U64 template id and three U64 bounds, then the U32 minimum: 36 bytes.
+    template_limits const limits{0x0807060504030201u, 32000000, 1000000, 1000000, 65};
+    REQUIRE(template_limits::serialized_size() == 36);
+    REQUIRE(to_data_chunk(limits) == data_chunk{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x00, 0x48, 0xe8, 0x01, 0, 0, 0, 0,
+        0x40, 0x42, 0x0f, 0x00, 0, 0, 0, 0,
+        0x40, 0x42, 0x0f, 0x00, 0, 0, 0, 0,
+        0x41, 0x00, 0x00, 0x00});
+    auto const parsed = require_codec(limits);
+    REQUIRE(parsed.template_id == limits.template_id);
+    REQUIRE(parsed.block_size_limit == 32000000);
+    REQUIRE(parsed.max_tx_size == 1000000);
+    REQUIRE(parsed.max_coinbase_size == 1000000);
+    REQUIRE(parsed.min_tx_size == 65);
+}

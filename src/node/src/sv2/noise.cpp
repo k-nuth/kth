@@ -434,6 +434,10 @@ noise_transport::noise_transport(noise_transport&& other) noexcept
     pseudo_random::wipe(other.receive_.key);
 }
 
+void noise_transport::set_max_receive_payload(uint32_t max_receive_payload) {
+    max_payload_ = std::min(max_receive_payload, u24_max);
+}
+
 noise_error noise_transport::fail_send(noise_error error) {
     // Nothing further is sealed, so the key is not kept.
     send_failed_ = true;
