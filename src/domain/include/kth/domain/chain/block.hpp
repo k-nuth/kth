@@ -227,6 +227,12 @@ struct KD_API block {
     [[nodiscard]]
     bool has_forbidden_coinbase_shape(config::network network, size_t height) const;
 
+    // Collision protection gated on the branch's tick schedule (height > H_a):
+    // mainnet's fixed heights (1,983,702 and 3,708,179) are lower bounds and
+    // never apply at or below H_a.
+    [[nodiscard]]
+    bool has_forbidden_coinbase_shape(config::network network, block_ticks const& ticks, size_t height) const;
+
     [[nodiscard]]
     bool is_valid_coinbase_script(size_t height) const;
 

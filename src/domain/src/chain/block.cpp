@@ -635,6 +635,13 @@ bool block::has_forbidden_coinbase_shape(config::network network, size_t height)
     return height == 1'983'702 && transactions_.front().hash() == first_collision;
 }
 
+bool block::has_forbidden_coinbase_shape(config::network network, block_ticks const& ticks, size_t height) const {
+    if (ticks.schedule().empty() || height <= ticks.schedule().front().height) {
+        return false;
+    }
+    return has_forbidden_coinbase_shape(network, height);
+}
+
 bool block::is_valid_coinbase_script(size_t height) const {
     if (transactions_.empty() || transactions_.front().inputs().empty()) {
         return false;
