@@ -245,7 +245,8 @@ void add_settings(CLI::App& app, configuration& cfg) {
         "On btrfs, create the UTXO and LMDB stores without copy-on-write (default true).");
     app.add_option("--db.cache_capacity",   cfg.database.cache_capacity);
     app.add_option("--db.prune_keep_blocks", cfg.database.prune_keep_blocks,
-        "Keep the block and undo data of this many blocks below the tip and remove older "
+        "Keep the block and undo data of at least this many blocks (and at least "
+        "172,800 ticks for NODE_NETWORK_LIMITED) below the tip and remove older "
         "block files. 0 keeps every block (default); otherwise at least 288.")
         ->check(CLI::Validator([](std::string& text) -> std::string {
             uint32_t value = 0;

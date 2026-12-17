@@ -241,3 +241,50 @@ TEST_CASE("prune: with no block above the window nothing is removed", "[prune]")
     CHECK(pruned->files_removed == 0u);
     for (int32_t file = 0; file < 10; ++file) CHECK(c.has_file(file));
 }
+
+#if defined(KTH_CURRENCY_BCH)
+TEST_CASE("prune: CHIP-2025-03 NODE_NETWORK_LIMITED retains at least 172,800 ticks",
+          "[prune][faster_blocks]") {
+    using domain::chain::block_ticks;
+
+    // Pre-activation (uniform 600 ticks/block): matches legacy 288 blocks.
+    auto const uniform = block_ticks{};
+    CHECK(prune_height(1000, 0, uniform) == 0u);
+    CHECK(prune_height(288, 288, uniform) == 0u);
+    CHECK(prune_height(289, 288, uniform) == 1u);
+    CHECK(prune_height(1000, 288, uniform) == 712u);
+
+    // Post-activation (60 ticks/block): 172,800 ticks == 2,880 one-minute blocks.
+    auto const active = block_ticks::activated_at(100);
+    // At height 5000: T(5000) = 100*600 + 4900*60 = 354,000; 354,000 - 172,800 = 181,200 -> height 2120.
+    // Kept heights 2121..5000 = 2,880 blocks = 172,800 ticks.
+    CHECK(prune_height(5000, 288, active) == 2120u);
+    CHECK(first_height_with_undo(500, 5000, 288, active) == 2121u);
+
+    // User-configured retention larger than 2,880 blocks is honored.
+    CHECK(prune_height(8000, 5000, active) == 3000u);
+
+    // Straddling H_a = 1000:
+    //   built = 1100 -> 100 short blocks (6,000 ticks) + 278 legacy blocks (166,800 ticks) = 172,800 ticks
+    //   -> limit = 722, kept = 723..1100.
+    auto const seam = block_ticks::activated_at(1000);
+    CHECK(prune_height(1100, 288, seam) == 722u);
+    CHECK(seam.height_to_tick(1100) - seam.height_to_tick(722) == network_limited_keep_ticks);
+
+    // Non-multiple of 600 straddling H_a = 1000:
+    //   built = 1001 -> T(1001) = 600,060; 600,060 - 172,800 = 427,260 -> floor height 712.
+    //   Kept heights 713..1001 = 172,860 ticks (>= 172,800; never short by even 1 tick).
+    CHECK(prune_height(1001, 288, seam) == 712u);
+    CHECK(seam.height_to_tick(1001) - seam.height_to_tick(712) >= network_limited_keep_ticks);
+    CHECK(seam.height_to_tick(1001) - seam.height_to_tick(713) < network_limited_keep_ticks);
+
+    // File pruning with a post-activation schedule: on a 1,000-block chain
+    // activated at H_a = 100, T(999) = 100*600 + 899*60 = 113,940 < 172,800,
+    // so NOTHING may be pruned even though 999 > 288 blocks!
+    prune_chain c("ticks_floor");
+    auto const pruned = prune_block_files(c.index, c.store, 999, keep, active);
+    REQUIRE(pruned);
+    CHECK(pruned->files_removed == 0u);
+    for (int32_t file = 0; file < 10; ++file) CHECK(c.has_file(file));
+}
+#endif
