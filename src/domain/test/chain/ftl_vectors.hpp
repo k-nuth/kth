@@ -3,7 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 // Generated verbatim from CHIP-2025-03 v1.3.0:
-// tests/ftl/ftl.json (20 vectors, 82 probes).
+// tests/ftl/ftl.json (20 vectors, 81 probes).
 
 #ifndef KTH_DOMAIN_TEST_CHAIN_FTL_VECTORS_HPP
 #define KTH_DOMAIN_TEST_CHAIN_FTL_VECTORS_HPP
