@@ -19,6 +19,35 @@ TEST_CASE("sv2 settings default to disabled localhost listener", "[settings test
     REQUIRE(configuration.port == 8442u);
 }
 
+TEST_CASE("sv2 mining defaults to disabled without a payout address", "[settings tests][sv2 mining]") {
+    node::sv2_settings const configuration;
+    CHECK_FALSE(configuration.mining.enabled);
+    CHECK(configuration.mining.address.empty());
+    CHECK(configuration.mining.open_channel_timeout_seconds == 60u);
+}
+
+TEST_CASE("sv2 Job Declaration defaults to disabled without upstreams or a mode", "[settings tests][sv2 jd]") {
+    node::sv2_settings const configuration;
+    CHECK_FALSE(configuration.jd.enabled);
+    CHECK(configuration.jd.mining_address.empty());
+    CHECK(configuration.jd.mining_authority_public_key.empty());
+    CHECK(configuration.jd.jds_address.empty());
+    CHECK(configuration.jd.jds_authority_public_key.empty());
+    CHECK(configuration.jd.user_identity.empty());
+    CHECK(configuration.jd.mode == "coinbase-only");
+    CHECK(configuration.jd.upstreams.empty());
+    CHECK(configuration.jd.response_timeout_seconds == 10u);
+    CHECK(configuration.jd.retry_initial_seconds == 5u);
+    CHECK(configuration.jd.retry_max_seconds == 300u);
+    CHECK(configuration.jd.authority_hold_seconds == 3600u);
+    CHECK(configuration.jd.recovery_hold_seconds == 60u);
+    CHECK(configuration.jd.probe_interval_seconds == 10u);
+    CHECK(configuration.jd.max_latency_milliseconds == 5000u);
+    CHECK(configuration.jd.max_stale_percent == 20u);
+    CHECK(configuration.jd.max_reject_percent == 10u);
+    CHECK(configuration.jd.health_window == 20u);
+}
+
 TEST_CASE("settings construct default context expected", "[settings tests]") {
     node::settings configuration;
     REQUIRE(configuration.sync_peers == 0u);

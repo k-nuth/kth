@@ -13,6 +13,56 @@ using namespace kth;
 using namespace kth::infrastructure;
 using namespace kth::infrastructure::config;
 
+TEST_CASE("authority parses and preserves I2P identities", "[authority][i2p]") {
+    std::string const name = std::string(52, 'a') + ".b32.i2p";
+    auto const address = authority::parse_from(name + ":0");
+    REQUIRE(address);
+    REQUIRE(address->is_i2p());
+    REQUIRE(address->is_overlay());
+    REQUIRE( ! address->is_tor_v3());
+    REQUIRE(address->port() == 0);
+    REQUIRE(address->to_hostname() == name);
+    REQUIRE(address->to_string() == name);
+    REQUIRE(address->to_network_address().is_routable());
+    REQUIRE(authority(address->to_network_address()) == *address);
+    auto const other_port = authority::parse_from(name, 1234);
+    REQUIRE(other_port);
+    REQUIRE(other_port->to_string() == name + ":1234");
+    REQUIRE( ! other_port->to_network_address().is_routable());
+}
+
+TEST_CASE("authority rejects malformed I2P encodings and ports", "[authority][i2p]") {
+    std::string const name = std::string(52, 'a') + ".b32.i2p";
+    for (auto const& value : {
+            std::string(51, 'a') + ".b32.i2p", std::string(53, 'a') + ".b32.i2p",
+            "A" + name.substr(1), "0" + name.substr(1),
+            std::string(51, 'a') + "b.b32.i2p", name + ":", name + ":65536",
+            name + ":1x", name + ":-1", name + ":1:2"}) {
+        INFO(value);
+        REQUIRE( ! authority::parse_from(value));
+    }
+}
+
+TEST_CASE("authority validates Tor v3 checksum and version", "[authority][onion]") {
+    std::string const name = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
+    auto const address = authority::parse_from(name, 8333);
+    REQUIRE(address);
+    REQUIRE(address->is_tor_v3());
+    REQUIRE( ! address->is_i2p());
+    REQUIRE(address->to_hostname() == name);
+    REQUIRE(address->to_network_address().is_routable());
+    REQUIRE(authority(address->to_network_address()) == *address);
+    REQUIRE( ! authority::parse_from(name.substr(1), 8333));
+    REQUIRE( ! authority::parse_from("0" + name.substr(1), 8333));
+    REQUIRE( ! authority::parse_from("e" + name.substr(1), 8333));
+    auto wrong_version = name;
+    wrong_version[55] = 'e';
+    REQUIRE( ! authority::parse_from(wrong_version, 8333));
+    auto const zero_port = authority::parse_from(name, 0);
+    REQUIRE(zero_port);
+    REQUIRE( ! zero_port->to_network_address().is_routable());
+}
+
 // tools.ietf.org/html/rfc4291#section-2.2
 #define KI_AUTHORITY_IPV4_ADDRESS                        "1.2.240.1"
 #define KI_AUTHORITY_IPV6_UNSPECIFIED_ADDRESS            "::"
@@ -145,6 +195,24 @@ TEST_CASE("authority::parse_from bracketed IPv6 host:port stores an IPv6 IP", "[
     auto const host = authority::parse_from("[" KI_AUTHORITY_IPV6_COMPRESSED_ADDRESS "]:42");
     REQUIRE(host.has_value());
     REQUIRE(ip_equal(host->ip(), test_ipv6_address));
+}
+
+TEST_CASE("authority::parse_from takes IPv6 hexadecimal digits in either case", "[authority]") {
+    // RFC 4291 section 2.2: the digits are case-insensitive. What is printed
+    // back is the canonical lowercase form.
+    auto const upper = authority::parse_from("[2001:DB8::2]:42");
+    REQUIRE(upper.has_value());
+    REQUIRE(ip_equal(upper->ip(), test_ipv6_address));
+    REQUIRE(upper->to_string() == "[" KI_AUTHORITY_IPV6_COMPRESSED_ADDRESS "]:42");
+    auto const mapped = authority::parse_from("[::FFFF:127.0.0.1]:7656");
+    auto const lower = authority::parse_from("[::ffff:127.0.0.1]:7656");
+    REQUIRE(mapped.has_value());
+    REQUIRE(lower.has_value());
+    REQUIRE(*mapped == *lower);
+    REQUIRE(mapped->to_string() == "127.0.0.1:7656");
+    // Still only hexadecimal digits.
+    REQUIRE( ! authority::parse_from("[::GGGG]:42"));
+    REQUIRE( ! authority::parse_from("[2001:DB8::2x]:42"));
 }
 
 TEST_CASE("authority::parse_from IPv6 compatible-notation address matches the alternative form", "[authority]") {

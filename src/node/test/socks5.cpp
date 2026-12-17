@@ -29,6 +29,7 @@
 
 #include <catch2/generators/catch_generators.hpp>
 
+#include <kth/infrastructure/utility/timer.hpp>
 #include <kth/network.hpp>
 #include <kth/node.hpp>
 #include <kth/node/p2p_node.hpp>
@@ -587,6 +588,62 @@ TEST_CASE("a node behind a proxy does not listen for inbound connections", "[p2p
     CHECK(stopped_cleanly);
     CHECK(listens == ! behind_proxy);
     CHECK(reachable == ! behind_proxy);
+}
+
+// An address the node could not reach leaves the peer database, an onion one as
+// an IP one: nothing listens on the port of the proxy, so both attempts fail.
+TEST_CASE("an onion address that cannot be reached leaves the peer database as an IP one does", "[p2p_node][socks5][onion]") {
+    auto settings = proxy_connect_settings("127.0.0.1:" + std::to_string(free_port()));
+    settings.outbound_connections = 1;
+    auto const onion = infrastructure::config::authority::parse_from(
+        "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", 8333);
+    auto const ip = infrastructure::config::authority::parse_from("8.8.8.8", 8333);
+    REQUIRE(onion);
+    REQUIRE(ip);
+
+    bool stored = true;
+    bool removed = false;
+    bool stopped_cleanly = false;
+    {
+        p2p_node node(settings);
+        auto started = ::asio::co_spawn(node.thread_pool().get_executor(),
+            [&node]() -> ::asio::awaitable<int> {
+                auto const ec = co_await node.start();
+                co_return ec.value();
+            }, ::asio::use_future);
+        REQUIRE(started.wait_for(30s) == std::future_status::ready);
+        REQUIRE(started.get() == 0);
+
+        for (auto const& address : {*onion, *ip}) {
+            auto announced = address.to_network_address();
+            announced.set_services(domain::message::version::service::node_network);
+            announced.set_timestamp(uint32_t(zulu_time()));
+            stored = node.peer_db().store_address(announced) && stored;
+        }
+
+        auto running = ::asio::co_spawn(node.thread_pool().get_executor(),
+            [&node]() -> ::asio::awaitable<int> {
+                auto const ec = co_await node.run();
+                co_return ec.value();
+            }, ::asio::use_future);
+
+        // Bounded: the outbound loop tries both at once, and each fails at
+        // the port of the proxy.
+        auto const deadline = std::chrono::steady_clock::now() + 30s;
+        while ( ! removed && std::chrono::steady_clock::now() < deadline) {
+            removed = ! node.peer_db().exists(*onion) && ! node.peer_db().exists(*ip);
+            if ( ! removed) {
+                std::this_thread::sleep_for(10ms);
+            }
+        }
+
+        node.stop();
+        stopped_cleanly = running.wait_for(60s) == std::future_status::ready;
+    }
+
+    CHECK(stored);
+    CHECK(removed);
+    CHECK(stopped_cleanly);
 }
 
 // The parser refuses the pair, and settings built without it reach run().

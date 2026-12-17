@@ -151,6 +151,47 @@ TEST_CASE("p2p_node bans a numeric proxy destination under its own address", "[p
     ctx.poll();
 }
 
+TEST_CASE("p2p_node keys overlay bans and misbehavior by the peer address", "[p2p_node][i2p][onion]") {
+    auto settings = make_test_settings_p2p();
+    settings.peers_file.clear();
+    p2p_node node(settings);
+    ::asio::io_context ctx;
+    auto make = [&](infrastructure::message::address_network network, uint8_t value, uint16_t port) {
+        infrastructure::message::overlay_address bytes{};
+        bytes[0] = value;
+        infrastructure::config::authority const address(
+            infrastructure::message::network_address(0, 0, network, bytes, port));
+        return std::make_shared<peer_session>(::asio::ip::tcp::socket(ctx), settings, true,
+            infrastructure::config::endpoint(address));
+    };
+    for (auto const network : {infrastructure::message::address_network::i2p,
+                              infrastructure::message::address_network::torv3}) {
+        auto const port = network == infrastructure::message::address_network::i2p ? uint16_t(0) : uint16_t(8333);
+        auto first = make(network, 1, port);
+        auto second = make(network, 2, port);
+        REQUIRE(first->has_peer_address());
+        REQUIRE( ! first->has_numeric_authority());
+        REQUIRE(first->authority().is_overlay());
+        CHECK( ! node.report_misbehavior(first, 40));
+        CHECK( ! first->stopped());
+        CHECK( ! node.report_misbehavior(second, 60));
+        CHECK(node.report_misbehavior(first, 60, "invalid block"));
+        CHECK(first->stopped());
+        CHECK(node.is_banned(first->authority()));
+        CHECK( ! node.is_banned(second->authority()));
+        REQUIRE(node.peer_db().get(first->authority()));
+        CHECK(node.peer_db().get(first->authority())->reputation_score == 100);
+        REQUIRE(node.peer_db().get(second->authority()));
+        CHECK(node.peer_db().get(second->authority())->reputation_score == 60);
+        node.ban_peer(second, 60s);
+        CHECK(second->stopped());
+        CHECK(node.is_banned(second->authority()));
+    }
+    CHECK( ! node.peer_db().get(infrastructure::config::authority::any()));
+    CHECK(node.peer_db().size() == 4);
+    ctx.poll();
+}
+
 // =============================================================================
 // Top Block Tests
 // =============================================================================
