@@ -1829,9 +1829,9 @@ TEST_CASE("sv2 JD falls back when the pool rejects a share on the accepted decla
 
     captured_log log;
     fixture.pool.send(submit_shares_error{forwarded.channel_id, forwarded.sequence_number,
-        std::string("valid\nshare")});
+        std::string("valid share")});
     require_solo_again(miner, declared.pooled, payout->script);
-    REQUIRE(log.count("pool refused a valid share on an accepted job (valid?share)") >= 1);
+    REQUIRE(log.count("pool refused a valid share on an accepted job (valid share)") >= 1);
     fixture.eof(fixture.pool.socket);
     fixture.eof(fixture.jds.socket);
     require_no_reconnect(fixture);

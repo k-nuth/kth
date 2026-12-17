@@ -369,7 +369,8 @@ sv2.jd.response_timeout_seconds    = 10
 Addresses are `host:port` or `[IPv6]:port`, with an explicit port from 1 to
 65535. DNS labels are at most 63 bytes and the whole hostname at most 253;
 URLs, paths, credentials and whitespace are refused. Identities are 1 to 255
-UTF-8 bytes. Authority keys use the same Base58Check encoding described above.
+printable ASCII bytes, `0x20` to `0x7E`, as every `STR0_255` must be.
+Authority keys use the same Base58Check encoding described above.
 Each upstream always uses Noise, including when the local listener explicitly
 uses plaintext. A different signing authority, a certificate outside its
 validity window or an unauthenticated frame ends that attempt.
