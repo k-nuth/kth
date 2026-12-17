@@ -52,6 +52,23 @@ private:
 void record_ecdsa(std::uint8_t const* sig64, std::uint8_t const* msg32, std::uint8_t const* pubkey, std::size_t pubkey_size);
 void record_schnorr(std::uint8_t const* sig64, std::uint8_t const* msg32, std::uint8_t const* pubkey, std::size_t pubkey_size);
 
+// An SLH-DSA-SHA2-128s signature over a message of 32 bytes: the second
+// signature of a compound key, which under the same rule may be assumed valid
+// where a failure is final. The three parts are of the sizes in
+// gpu_slhdsa128s.hpp.
+//
+// These are collected for the GPU, which verifies them a batch at a time
+// (gpu_slhdsa128s::verify). This library has no verifier of its own for the
+// CPU, so the caller hands in its own: `verify` is called for each signature
+// of a collection too small for the device, or when the device fails.
+//
+// False when the check was not recorded, and the caller verifies it now: no
+// collection is allowed here, or the device is not to be used
+// (gpu_slhdsa128s::min_batch() is 0).
+using slhdsa128s_verifier = bool (*)(std::uint8_t const* public_key, std::uint8_t const* message, std::uint8_t const* signature);
+bool record_slhdsa128s(std::uint8_t const* public_key, std::uint8_t const* message, std::uint8_t const* signature,
+                       slhdsa128s_verifier verify);
+
 struct result {
     std::size_t total = 0;    // checks recorded
     std::size_t invalid = 0;  // checks that failed verification

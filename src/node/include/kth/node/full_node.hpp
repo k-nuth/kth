@@ -270,6 +270,9 @@ private:
     // When this node was built, which uptime counts from: the node starts
     // here, before the database is opened and the network comes up.
     std::chrono::steady_clock::time_point const started_ = std::chrono::steady_clock::now();
+    // JSON-RPC is already serialized. Give its strand one thread so hot
+    // sessions do not migrate between peer workers on every reply.
+    std::unique_ptr<threadpool> rpc_pool_;
     std::unique_ptr<rpc::server> rpc_server_;
 #endif
 #if defined(KTH_WITH_GRPC) && ! defined(__EMSCRIPTEN__)

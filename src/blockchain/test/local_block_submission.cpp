@@ -220,7 +220,7 @@ code record_rejection(blockchain::block_chain& chain, hash_digest const& hash) {
 
 // With every production handle closed, modify the on-disk table like an older
 // writer or damaged record would. RAII closes all handles even on assertion failure.
-void change_rejection_table(std::filesystem::path const& directory, bool remove_table) {
+void change_rejection_table(std::filesystem::path const& directory, bool remove_table, hash_digest const* without_rules = nullptr) {
     MDB_env* raw;
     REQUIRE(mdb_env_create(&raw) == MDB_SUCCESS);
     std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env(raw, mdb_env_close);
@@ -233,6 +233,12 @@ void change_rejection_table(std::filesystem::path const& directory, bool remove_
     REQUIRE(mdb_dbi_open(txn_raw, "rejected_blocks", 0, &dbi) == MDB_SUCCESS);
     if (remove_table) {
         REQUIRE(mdb_drop(txn_raw, dbi, 1) == MDB_SUCCESS);
+    } else if (without_rules != nullptr) {
+        // What a version that did not record the rules wrote.
+        uint8_t version = 1;
+        auto key = kth_db_make_value(without_rules->size(), const_cast<uint8_t*>(without_rules->data()));
+        auto value = kth_db_make_value(1, &version);
+        REQUIRE(mdb_put(txn_raw, dbi, &key, &value, 0) == MDB_SUCCESS);
     } else {
         hash_digest hash{};
         uint8_t unsupported_version = 2;
@@ -260,6 +266,123 @@ TEST_CASE("rejection history survives reopen and recording is idempotent", "[blo
     REQUIRE(restored);
     REQUIRE(restored->size() == 1);
     CHECK(restored->front() == rejected);
+}
+
+TEST_CASE("a rejection is a verdict only under the rules it was reached with", "[block_submission][rejection_store]") {
+    chain_fixture fixture("rejection_store_rules");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    auto const original = fixture.settings();
+    hash_digest rejected{};
+    rejected.front() = 19;
+    REQUIRE(record_rejection(fixture.chain(), rejected) == error::success);
+
+    // A date of an upgrade set to another value: the block may be valid now.
+    auto changed = original;
+#if defined(KTH_CURRENCY_BCH)
+    changed.cantor_activation_time = original.cantor_activation_time - 1;
+#else
+    changed.bip65 = ! original.bip65;
+#endif
+    REQUIRE(fixture.restart_with(changed));
+    auto const under_other_rules = read_rejections(fixture.chain());
+    REQUIRE(under_other_rules);
+    CHECK(under_other_rules->empty());
+
+    // It is rejected again under these, and both verdicts are kept apart.
+    hash_digest another{};
+    another.front() = 23;
+    REQUIRE(record_rejection(fixture.chain(), another) == error::success);
+    auto const recorded = read_rejections(fixture.chain());
+    REQUIRE(recorded);
+    REQUIRE(recorded->size() == 1);
+    CHECK(recorded->front() == another);
+
+    // Back on the first rules the first verdict holds, and only that one.
+    REQUIRE(fixture.restart_with(original));
+    auto const restored = read_rejections(fixture.chain());
+    REQUIRE(restored);
+    REQUIRE(restored->size() == 1);
+    CHECK(restored->front() == rejected);
+}
+
+TEST_CASE("a setting that is not a consensus rule keeps the rejections", "[block_submission][rejection_store]") {
+    chain_fixture fixture("rejection_store_policy");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+    hash_digest rejected{};
+    rejected.front() = 19;
+    REQUIRE(record_rejection(fixture.chain(), rejected) == error::success);
+
+    auto changed = fixture.settings();
+    changed.mempool_max_mb = 17;
+    changed.accept_non_standard_transactions = ! changed.accept_non_standard_transactions;
+    changed.notify_limit_hours += 1;
+    REQUIRE(fixture.restart_with(changed));
+    auto const restored = read_rejections(fixture.chain());
+    REQUIRE(restored);
+    REQUIRE(restored->size() == 1);
+    CHECK(restored->front() == rejected);
+}
+
+TEST_CASE("a rejection stored without its rules is kept and is a verdict under none", "[block_submission][rejection_store]") {
+    chain_fixture fixture("rejection_store_without_rules");
+    REQUIRE(fixture.created());
+    fixture.close();
+    hash_digest old{};
+    old.front() = 7;
+    change_rejection_table(fixture.dir(), false, &old);
+    REQUIRE(fixture.start());
+    auto const restored = read_rejections(fixture.chain());
+    REQUIRE(restored);
+    CHECK(restored->empty());
+
+    // Rejected again by this version, it is a verdict.
+    REQUIRE(record_rejection(fixture.chain(), old) == error::success);
+    REQUIRE(fixture.restart());
+    auto const judged = read_rejections(fixture.chain());
+    REQUIRE(judged);
+    REQUIRE(judged->size() == 1);
+    CHECK(judged->front() == old);
+}
+
+TEST_CASE("the digest of the consensus rules follows them and nothing else", "[block_submission][rejection_store]") {
+    using domain::config::network;
+    blockchain::settings const base(network::regtest);
+    auto const digest = base.consensus_rules_digest(network::regtest);
+    CHECK(digest == blockchain::settings(network::regtest).consensus_rules_digest(network::regtest));
+    CHECK(digest != base.consensus_rules_digest(network::mainnet));
+
+    auto const differs = [&](auto change) {
+        auto changed = base;
+        change(changed);
+        return changed.consensus_rules_digest(network::regtest) != digest;
+    };
+    CHECK(differs([](auto& s) { s.easy_blocks = ! s.easy_blocks; }));
+    CHECK(differs([](auto& s) { s.retarget = ! s.retarget; }));
+    CHECK(differs([](auto& s) { s.bip65 = ! s.bip65; }));
+    CHECK(differs([](auto& s) { s.allow_collisions = ! s.allow_collisions; }));
+#if defined(KTH_CURRENCY_BCH)
+    CHECK(differs([](auto& s) { s.bch_leibniz = ! s.bch_leibniz; }));
+    CHECK(differs([](auto& s) { s.leibniz_activation_time -= 1; }));
+    CHECK(differs([](auto& s) { s.cantor_activation_time -= 1; }));
+    CHECK(differs([](auto& s) { s.peano_activation_time -= 1; }));
+    CHECK(differs([](auto& s) { s.asert_half_life += 1; }));
+    CHECK(differs([](auto& s) { s.default_consensus_block_size += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.epsilon0 += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.beta0 += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.n0 += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.gamma_reciprocal += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.zeta_xB7 += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.theta_reciprocal += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.delta += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.epsilon_max += 1; }));
+    CHECK(differs([](auto& s) { s.abla_config.beta_max += 1; }));
+#endif
+    CHECK_FALSE(differs([](auto& s) { s.mempool_max_mb = 17; }));
+    CHECK_FALSE(differs([](auto& s) { s.full_validation = ! s.full_validation; }));
+    CHECK_FALSE(differs([](auto& s) { s.reorganization_limit += 1; }));
+    CHECK_FALSE(differs([](auto& s) { s.cores += 1; }));
 }
 
 TEST_CASE("an older database without rejection history opens with an empty history", "[block_submission][rejection_store]") {

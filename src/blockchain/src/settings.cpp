@@ -7,6 +7,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <ranges>
+#include <string_view>
+#include <utility>
+
+#include <kth/infrastructure/math/hash.hpp>
 
 //TODO(fernando): Avoid this dependency
 
@@ -102,6 +106,41 @@ void settings::derive_checkpoints() {
     max_checkpoint_height = checkpoints_sorted.empty()
         ? 0
         : checkpoints_sorted.back().height();
+}
+
+hash_digest settings::consensus_rules_digest(domain::config::network network) const {
+    data_chunk rules;
+    auto const add = [&rules](uint64_t value) {
+        for (size_t byte = 0; byte < sizeof(value); ++byte) {
+            rules.push_back(uint8_t(value >> (8 * byte)));
+        }
+    };
+    auto const add_text = [&rules, &add](std::string_view text) {
+        add(text.size());
+        rules.insert(rules.end(), text.begin(), text.end());
+    };
+
+    add_text("kth consensus rules");
+    add(uint64_t(std::to_underlying(network)));
+    add(enabled_flags());
+    add(allow_collisions ? 1 : 0);
+#if defined(KTH_CURRENCY_BCH)
+    add(leibniz_activation_time);
+    add(cantor_activation_time);
+    add(peano_activation_time);
+    add(asert_half_life);
+    add(default_consensus_block_size);
+    add(abla_config.epsilon0);
+    add(abla_config.beta0);
+    add(abla_config.n0);
+    add(abla_config.gamma_reciprocal);
+    add(abla_config.zeta_xB7);
+    add(abla_config.theta_reciprocal);
+    add(abla_config.delta);
+    add(abla_config.epsilon_max);
+    add(abla_config.beta_max);
+#endif
+    return sha256_hash(rules);
 }
 
 domain::script_flags_t settings::enabled_flags() const {

@@ -76,8 +76,14 @@ struct KD_API heading {
     static
     size_t maximum_size();
 
+    // For a caller that has only the wire identifier: the network is the one
+    // the identifier is the default of, which a node told to use another
+    // identifier is not on. Such a node knows its network; see below.
     static
     size_t maximum_payload_size(uint32_t version, uint32_t magic, bool is_chipnet);
+
+    static
+    size_t maximum_payload_size(uint32_t version, domain::config::network network);
 
     static
     size_t satoshi_fixed_size();

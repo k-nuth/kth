@@ -14,7 +14,7 @@ Date            Knuth name          BCHN name            Timestamp
 2026-May-15     Leibniz             Upgrade12           1778846400
 2027-May-15     Cantor              Upgrade13           1810382400
 
-????-???-??     Peano               ?                            ?
+2028-May-15     Peano               ?                   1842004800 (proposed, not scheduled) - Hybrid Signatures (draft)
 ????-???-??     Hilbert             ?                            ?
 ????-???-??     Noether             ?                            ?
 ????-???-??     Poincaré            ?                            ?

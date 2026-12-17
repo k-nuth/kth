@@ -113,10 +113,18 @@ public:
 
 private:
     struct impl;
+
+    // A value that fits in an int64_t is kept in small_, with p_ null: the
+    // numbers a script works with are nearly all of that size, and they then
+    // cost no allocation and no call into the library. Any other value is in
+    // p_. The form follows the value alone: every operation leaves a result
+    // that fits in small_.
     impl* p_ = nullptr;
+    int64_t small_ = 0;
 
     explicit big_number_gmp(impl* p);
-    void ensure_init();
+    void promote();
+    void normalize();
     void destroy();
 };
 

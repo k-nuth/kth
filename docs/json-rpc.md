@@ -79,6 +79,25 @@ curl --user myuser:mypass -H 'content-type: application/json' \
 Responses use the Bitcoin envelope `{"result":..., "error":..., "id":...}`. Error
 codes follow Bitcoin Core (`-32700` parse error, `-32601` method not found, ...).
 
+### Batches
+
+A body that is a JSON array of request objects is a batch. Every member runs, in
+order, and the reply is an array of their responses in the same order, each the
+one the member would get on its own: an error stays in its member's response,
+with its `id`, and the members after it still run. Clients such as Rostrum send
+batches and match the responses to their requests by `id`. A member without a
+string `method` gets `-32600` with its own `id`, as a single request does, and a
+member that is not an object gets `-32600` `Invalid Request object` with a null
+`id`. An empty array gets an empty array, and a body that is not valid JSON
+gets a single `-32700` error, as a single request does.
+
+```bash
+curl --user myuser:mypass -H 'content-type: application/json' \
+     -d '[{"id":1,"method":"getblockcount"},{"id":2,"method":"nosuchmethod"}]' \
+     http://127.0.0.1:8332/
+# => [{"result":0,"error":null,"id":1},{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":2}]
+```
+
 ## Method equivalences
 
 Each row maps a JSON-RPC method to its C-API function and the underlying C++
@@ -91,14 +110,14 @@ counterpart.
 | `getbestblockhash` | `kth_chain_sync_block_hash` | `chain_view().tip_hash` |
 | `getblockhash` (connected blocks only: a stored header past the connected tip is out of range) | `kth_chain_sync_block_hash` | `chain_view()` + `headers()` (the connected tip's ancestor) |
 | `getdifficulty` | `kth_chain_sync_mining_info` | `fetch_mining_info().difficulty` |
-| `getblockchaininfo` | `kth_chain_sync_mining_info` + `kth_chain_sync_block_hash` | `chain_view()` + `synchronization(view, header_tip)` + `headers()` |
+| `getblockchaininfo` | `kth_chain_sync_mining_info` + `kth_chain_sync_block_hash` | `chain_view()` + `synchronization(view, header_tip)` + `headers()` + `prune_keep_blocks()` |
 | `getnetworkhashps` | `kth_chain_sync_block_header_by_height` | `chain_view()` + `headers()` (chain work, timestamps) |
 | `getchaintips` | — (the C-API does not expose the header index) | `chain_view()` + `headers()` |
 | `getnetworkinfo` | `kth_network_settings` + `kth_blockchain_settings.byte_fee_satoshis` | `p2p_node::network_settings()` + `connection_count()` + `stopped()` |
 | `uptime` | — (it describes this server's process) | — (`full_node`'s start, on the steady clock) |
 | `getrawtransaction` | `kth_chain_sync_transaction` (+ `kth_chain_sync_block_by_hash`) | `fetch_transaction(hash)` (mempool), or `fetch_block(blockhash)` |
 | `getblock` | `kth_chain_sync_block_by_hash` | `fetch_block(hash)` (flat-file block store) |
-| `getblockheader` (`verbose=false`: raw 80-byte header hex; verbose: `confirmations`, -1 off the connected chain) | `kth_chain_sync_block_header_by_hash` | `fetch_block_header(hash)` + `chain_view()` |
+| `getblockheader` (a hash, or as a number the height of a connected block as `getblockhash` names it: a negative height or one past the connected tip is `-8`, and a hash the node does not have `-5`; `verbose=false`: raw 80-byte header hex; verbose: `confirmations`, -1 off the connected chain) | `kth_chain_sync_block_header_by_hash` | `fetch_block_header(hash)` + `chain_view()` (+ `headers()` for a height) |
 | `sendrawtransaction` | `kth_chain_sync_organize_transaction` | `submit_transaction(tx)` |
 | `testmempoolaccept` | — (`kth_chain_transaction_validate` does not apply the pool's first-seen rule) | `test_accept(tx)` |
 | `validateaddress` | `kth_wallet_payment_address_parse_from` | `wallet::payment_address::parse_from(address, network)` |
@@ -108,7 +127,7 @@ counterpart.
 | `getrawmempool` | `kth_chain_get_mempool_txids` | `get_mempool_txids()` |
 
 | `getrawmempool` (`verbose=true`: entries keyed by txid) | `kth_chain_get_mempool_txids` (+ `kth_chain_get_mempool_entry`) | `get_mempool_txids()` (+ `get_mempool_entry()`) |
-| `getmempoolinfo` | `kth_chain_get_mempool_info` | `get_mempool_info()` |
+| `getmempoolinfo` | `kth_chain_get_mempool_info` (+ `kth_blockchain_settings.byte_fee_satoshis`) | `get_mempool_info()` + `mempool_minimum_fee()` + `chain_settings().byte_fee_satoshis` |
 | `estimatefee` | `kth_blockchain_settings.byte_fee_satoshis` | `chain_settings().byte_fee_satoshis` |
 | `getmempoolentry` | `kth_chain_get_mempool_entry` | `get_mempool_entry()` (+ depends/spentby) |
 | `getmempoolancestors` | `kth_chain_get_mempool_ancestors` | `get_mempool_ancestors()` |
@@ -201,7 +220,12 @@ view, so they always describe the same tip.
   files grow in 128 MiB chunks). Only `blk`/`rev` files with numbered `.dat`
   names count, symlinked ones included. A file that cannot be read is skipped;
   it never turns the whole call into an error.
-- `pruned` is not reported.
+- `pruned` is `true` on a node that removes old block files
+  (`db.prune_keep_blocks` is not zero) and `false` on one that keeps every
+  block. A pruning node also reports `pruneheight`, the lowest height from which
+  it holds every block up to the connected tip. It keeps a number of blocks, not
+  a size on disk, so `automatic_pruning` and `prune_target_size` are not
+  reported.
 
 ## getchaintips
 
@@ -303,6 +327,19 @@ an empty array is a `-32602` error.
 It reads the steady clock, so changing the system clock does not change the
 answer. The method takes no arguments: anything other than omitted params or an
 empty array is a `-32602` error.
+
+## getmempoolinfo
+
+`getmempoolinfo` returns the mempool's `size`, `bytes` and `total_fee`
+(satoshis), and in BCH per kB `mempoolminfee`, the lowest fee rate the mempool
+accepts now, and `minrelaytxfee`, the relay floor. The floor is the size part
+of the node's transaction price, `node.byte_fee_satoshis` per byte, rounded to
+whole satoshis per kB (`0.00001` with the default `1`). The mempool asks more
+only once it has been full: the rate it last evicted plus the increment,
+decaying as blocks come. `mempoolminfee` is never below the floor. Electrum
+servers such as Rostrum answer `blockchain.estimatefee` with it. `loaded`,
+`usage`, `maxmempool`, `permitbaremultisig` and `maxdatacarriersize` are not
+reported.
 
 ## Blocks and transactions
 

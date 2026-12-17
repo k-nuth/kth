@@ -133,10 +133,23 @@ struct KD_API script {
                                         uint8_t sighash_type,
                                         script_flags_t active_flags,
 #if ! defined(KTH_CURRENCY_BCH)
-                                        script_version version = script_version::unversioned,
+                                        script_version version,
 #endif // ! KTH_CURRENCY_BCH
-                                        uint64_t value = max_uint64,
-                                        sighash_cache* shared = nullptr);
+                                        uint64_t value);
+
+    /// As above, keeping in `shared` the hashes every input of `tx` has in
+    /// common. A null `shared` computes them for this call alone.
+    static
+    std::pair<hash_digest, size_t> generate_signature_hash(transaction const& tx,
+                                        uint32_t input_index,
+                                        script const& script_code,
+                                        uint8_t sighash_type,
+                                        script_flags_t active_flags,
+#if ! defined(KTH_CURRENCY_BCH)
+                                        script_version version,
+#endif // ! KTH_CURRENCY_BCH
+                                        uint64_t value,
+                                        sighash_cache* shared);
 
     static
     std::pair<bool, size_t> check_signature(ec_signature const& signature,
@@ -147,10 +160,25 @@ struct KD_API script {
                             uint32_t input_index,
                             script_flags_t active_flags,
 #if ! defined(KTH_CURRENCY_BCH)
-                            script_version version = script_version::unversioned,
+                            script_version version,
 #endif // ! KTH_CURRENCY_BCH
-                            uint64_t value = max_uint64,
-                            sighash_cache* shared = nullptr);
+                            uint64_t value);
+
+    /// As above, keeping in `shared` the hashes every input of `tx` has in
+    /// common. A null `shared` computes them for this call alone.
+    static
+    std::pair<bool, size_t> check_signature(ec_signature const& signature,
+                            uint8_t sighash_type,
+                            data_chunk const& public_key,
+                            script const& script_code,
+                            transaction const& tx,
+                            uint32_t input_index,
+                            script_flags_t active_flags,
+#if ! defined(KTH_CURRENCY_BCH)
+                            script_version version,
+#endif // ! KTH_CURRENCY_BCH
+                            uint64_t value,
+                            sighash_cache* shared);
 
     static
     std::expected<endorsement, std::error_code> create_endorsement(
