@@ -356,7 +356,9 @@ full_node::~full_node() {
 
 #if defined(KTH_WITH_RPC) && ! defined(__EMSCRIPTEN__)
     if (rpc_settings_.enabled) {
-        auto rpc_executor = network_.thread_pool().get_executor();
+        rpc_server_.reset();
+        rpc_pool_ = std::make_unique<threadpool>("json-rpc", 1);
+        auto rpc_executor = rpc_pool_->get_executor();
         std::function<void(rpc::dispatcher&)> methods;
 #if defined(KTH_WITH_ZMQ)
         methods = [this](rpc::dispatcher& dispatcher) {
@@ -679,6 +681,13 @@ void full_node::join() {
 #endif
 #if ! defined(__EMSCRIPTEN__)
     network_.join();
+#if defined(KTH_WITH_RPC)
+    // run_rpc() has drained its sessions before run() completes.
+    if (rpc_pool_) {
+        rpc_pool_->stop();
+        rpc_pool_->join();
+    }
+#endif
 #endif
 
     // Now that run() has exited (all coroutines done), it's safe to stop the chain.

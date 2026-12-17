@@ -44,9 +44,9 @@ struct block_chain;
 /// organize(), transaction_validate() and test_accept() only queue a request
 /// for the admission line (see transaction_admission.hpp) and suspend until
 /// its owner answers. A caller cancelled while it waits gets operation_aborted
-/// and its request, if the owner has not put it in a lot yet, is dropped; a
-/// request that has been in a lot is finished, also when it goes back for a
-/// new block. stop() answers every waiter service_stopped.
+/// and its request is dropped if sequencing has not started. The owner
+/// finishes a request it has started, including any retry after a block.
+/// stop() answers every waiter service_stopped.
 struct KB_API transaction_organizer {
     using executor_type = ::asio::any_io_executor;
     using ptr = std::shared_ptr<transaction_organizer>;
@@ -141,8 +141,8 @@ private:
     size_t threads_;
     validate_transaction validator_;
 
-    // The admission line. Callers send on requests_; the owner lends parts of
-    // a lot to the verifiers on parts_ and they hand them back on parts_done_.
+    // The admission line. Callers send on requests_; the owner lends parts on
+    // parts_ and the verifiers return each one on parts_done_.
     // stop_ wakes every caller that is waiting for a place or for its answer.
     bool line_started_{false};
     std::stop_source stop_;

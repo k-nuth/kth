@@ -7,7 +7,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -46,18 +45,17 @@ public:
         , authorization_(std::move(authorization))
     {}
 
-    // `cancel` receives the context so a test can TryCancel it from another thread.
     template <typename Response, typename Request, typename Method>
-    reply<Response> call(Method method, Request const& request,
-        std::function<void(grpc::ClientContext&)> const& configure = {}) const
-    {
+    reply<Response> call(Method method, Request const& request) const {
         grpc::ClientContext context;
+        return call<Response>(method, request, context);
+    }
+
+    template <typename Response, typename Request, typename Method>
+    reply<Response> call(Method method, Request const& request, grpc::ClientContext& context) const {
         context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(20));
         if ( ! authorization_.empty()) {
             context.AddMetadata("authorization", authorization_);
-        }
-        if (configure) {
-            configure(context);
         }
         reply<Response> out;
         out.status = (stub_.get()->*method)(&context, request, &out.response);
