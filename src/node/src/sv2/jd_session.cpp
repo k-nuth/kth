@@ -115,8 +115,31 @@ bool jd_session::large_templates() const {
     return large_templates_;
 }
 
+bool jd_session::ungranted(uint16_t extension) const {
+    if ( ! needs_grant(extension)) return false;
+    if (extension == large_templates_extension) return ! large_templates_;
+    if (extension == requested_payout_outputs_extension) return ! payout_outputs_;
+    return true;
+}
+
 bool jd_session::awaiting_extensions() const {
     return state_ == state::awaiting_extensions;
+}
+
+bool jd_session::full_template_required() const {
+    return full_template_required_;
+}
+
+bool jd_session::restart_full_template() {
+    if (state_ != state::closed || ! full_template_required_) return false;
+    full_template_ = true;
+    full_template_required_ = false;
+    payout_outputs_ = false;
+    large_templates_ = false;
+    negotiate_extensions_ = true;
+    error_.clear();
+    state_ = state::idle;
+    return true;
 }
 
 bool jd_session::restart_without_extensions() {
@@ -156,6 +179,7 @@ std::optional<update_channel> jd_session::hash_rate_update() {
 jd_session::result jd_session::fail(std::string error) {
     state_ = state::closed;
     channel_.reset();
+    suffix_.reset();
     error_ = std::move(error);
     return {{}, true, false, error_};
 }
@@ -167,10 +191,15 @@ jd_session::result jd_session::process_setup(message_header const& header, byte_
         if ( ! error) return fail("malformed upstream setup error");
         auto reason = "upstream refused setup (" + printable_error_code(error->error_code) + ")";
         // SetupConnection.Error names the flags behind the refusal. A JDS that
-        // wants DECLARE_TX_DATA accepts only full-template declarations.
+        // wants DECLARE_TX_DATA accepts only full-template declarations. The
+        // owner may set a new connection up that way; never this one.
         if (peer_ == jd_peer::declaration && ! full_template_
+            && error->error_code == "unsupported-feature-flags"
             && (error->flags & jd_flag_declare_tx_data) != 0) {
-            reason += "; this JDS requires full-template (sv2.jd.mode = full-template)";
+            reason += "; this JDS requires full-template declarations";
+            auto out = fail(std::move(reason));
+            full_template_required_ = true;
+            return out;
         }
         return fail(std::move(reason));
     }
@@ -301,6 +330,30 @@ bool jd_session::matches_channel(uint32_t id) const {
     return id == channel_->channel_id || id == channel_->group_channel_id;
 }
 
+jd_session::result jd_session::process_suffix_chunk(message_header const& header, byte_span payload) {
+    // On Mining, 0x07 is the one server message of BCH large templates.
+    if ( ! header.channel_msg() || header.msg_type != new_extended_mining_job_coinbase_suffix::message_type) {
+        return fail("unexpected upstream large template message");
+    }
+    // The reader refuses an empty chunk (CHIP-2026-12 chunking rule 1).
+    auto const message = parse<new_extended_mining_job_coinbase_suffix>(payload);
+    if ( ! message || ! matches_channel(message->channel_id)) {
+        return fail("invalid upstream coinbase suffix chunk");
+    }
+    // Chunks of another job drop the unfinished sequence (rule 9).
+    if ( ! suffix_ || suffix_->channel_id != message->channel_id || suffix_->job_id != message->job_id) {
+        suffix_ = suffix_sequence{message->channel_id, message->job_id, 0, 0};
+    }
+    // Rules 5 and 6, checked before the chunk counts.
+    if (suffix_->count >= coinbase_chunk_cap) return fail("too many upstream coinbase suffix chunks");
+    if (message->chunk.size() > max_coinbase_tx_size - suffix_->bytes) {
+        return fail("upstream coinbase suffix exceeds the consensus coinbase size");
+    }
+    ++suffix_->count;
+    suffix_->bytes += message->chunk.size();
+    return {{}, false, true, {}};
+}
+
 jd_session::result jd_session::process_mining(message_header const& header, byte_span payload) {
     // SetGroupChannel (type 0x25) has the channel bit clear. The check below
     // would close a regrouping of this extended channel (sv2-spec 5.3.22).
@@ -341,6 +394,18 @@ jd_session::result jd_session::process_mining(message_header const& header, byte
             if ( ! message || ! matches_channel(message->channel_id)) {
                 return fail("invalid upstream job");
             }
+            // The whole coinbase, with the chunks of this job before it, stays
+            // within the consensus size (CHIP-2026-12 chunking rule 6).
+            size_t chunked = 0;
+            if (suffix_ && suffix_->channel_id == message->channel_id && suffix_->job_id == message->job_id) {
+                chunked = suffix_->bytes;
+            }
+            suffix_.reset();
+            size_t const fixed = message->coinbase_tx_prefix.size() + message->coinbase_tx_suffix.size()
+                + channel_->extranonce_prefix.size() + size_t{channel_->extranonce_size};
+            if (fixed > max_coinbase_tx_size || chunked > max_coinbase_tx_size - fixed) {
+                return fail("upstream job coinbase exceeds the consensus coinbase size");
+            }
             // Work selection always uses the node's own template. Pool jobs
             // carry no selection or activation state into our custom work.
             break;
@@ -350,6 +415,8 @@ jd_session::result jd_session::process_mining(message_header const& header, byte
             if ( ! message || ! matches_channel(message->channel_id)) {
                 return fail("invalid upstream previous hash");
             }
+            // Partial 0x07 chunks of an unfinished job are dropped (rule 9).
+            suffix_.reset();
             break;
         }
         case close_channel::message_type: {
@@ -385,7 +452,12 @@ jd_session::result jd_session::process(message_header const& header, byte_span p
     if (header.msg_length != payload.size() || payload.size() > cap) {
         return fail("invalid upstream frame length");
     }
+    // Before the grant as after it (CHIP-2026-12 handshake rule 5).
+    if (ungranted(header.extension())) return fail("upstream sent a frame of an extension it did not grant");
     if (state_ == state::awaiting_extensions) return process_extensions(header, payload);
+    if (header.extension() == large_templates_extension && peer_ == jd_peer::mining && ready()) {
+        return process_suffix_chunk(header, payload);
+    }
     if (header.extension() != 0) return {{}, false, ready(), {}};
     if (state_ == state::awaiting_setup) return process_setup(header, payload);
     if (state_ == state::awaiting_channel) return process_channel(header, payload);

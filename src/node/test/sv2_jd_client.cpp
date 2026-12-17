@@ -1835,6 +1835,71 @@ TEST_CASE("sv2 JD extension silence closes that JDS connection and asks for a ba
     CHECK_FALSE(fixture.wait_until([&] { return pool_quiet->done; }, 300ms));
 }
 
+TEST_CASE("sv2 JD sets a new JDS connection up in full-template after a coinbase-only refusal", "[sv2 jd]") {
+    client_fixture fixture;
+    auto configuration = settings(fixture.pool, fixture.jds);
+    configuration.jd.mode = "coinbase-only";
+    fixture.start(configuration);
+    fixture.setup();
+    auto const first = fixture.jds.receive<setup_connection>();
+    REQUIRE(first.flags == 0u);
+    ::asio::ip::tcp::socket again(fixture.io);
+    auto accepted = std::make_shared<operation>();
+    fixture.jds.acceptor.async_accept(again, [accepted](std::error_code error) {
+        accepted->error = error;
+        accepted->done = true;
+    });
+    // CHIP-2026-12 Refusal and Fallback. The refused socket is closed and
+    // never set up a second time.
+    fixture.jds.send(setup_connection_error{1, "unsupported-feature-flags"});
+    fixture.eof(fixture.jds.socket);
+    REQUIRE(fixture.wait_until([&] { return accepted->done; }));
+    REQUIRE_FALSE(accepted->error);
+    auto transport = handshake_responder(fixture, again, fixture.jds.authority);
+    auto const setup = receive_encrypted<setup_connection>(fixture, again, transport);
+    REQUIRE(setup.protocol == setup_connection::protocol_job_declaration);
+    REQUIRE(setup.flags == 1u);
+    REQUIRE(setup.endpoint_port == fixture.jds.port);
+    send_encrypted(fixture, again, transport, frame(setup_connection_success{2, 0}));
+    auto const extensions = receive_encrypted<request_extensions>(fixture, again, transport);
+    REQUIRE(extensions.requested_extensions == requested_extensions(true));
+    send_encrypted(fixture, again, transport, frame(request_extensions_error{extensions.request_id, {}, {}}));
+    // The pool connection stayed up through the replacement.
+    auto const request = fixture.open();
+    fixture.accept(request);
+    fixture.await(fixture.ready);
+    REQUIRE_NOTHROW(fixture.ready.get());
+    fixture.pool.finish_writing();
+    fixture.await(fixture.result);
+    REQUIRE_NOTHROW(fixture.result.get());
+    fixture.eof(fixture.pool.socket);
+}
+
+TEST_CASE("sv2 JD closes both upstreams on a JDS frame of an extension it did not grant", "[sv2 jd]") {
+    // CHIP-2026-12 handshake rule 5. Payout and large template frames go to
+    // the declaration without the session, so the client checks them first.
+    client_fixture fixture;
+    fixture.start(settings(fixture.pool, fixture.jds));
+    fixture.setup();
+    (void)fixture.jds.receive<setup_connection>();
+    fixture.jds.send(setup_connection_success{2, 0});
+    answer_extensions(fixture, false);
+    auto const request = fixture.open();
+    fixture.accept(request);
+    fixture.await(fixture.ready);
+    REQUIRE_NOTHROW(fixture.ready.get());
+    SECTION("Requested Payout Outputs") {
+        fixture.jds.send(payout_outputs_stale{});
+    }
+    SECTION("BCH large templates") {
+        fixture.jds.send(allocate_mining_job_token_coinbase_outputs{1, {1}});
+    }
+    fixture.await(fixture.result);
+    REQUIRE_NOTHROW(fixture.result.get());
+    fixture.eof(fixture.pool.socket);
+    fixture.eof(fixture.jds.socket);
+}
+
 TEST_CASE("sv2 JD stale payout notice allocates a new token before declaring", "[sv2 jd]") {
     auto chain = started_chain("sv2_jd_pay_stale");
     client_fixture fixture;

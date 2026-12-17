@@ -24,6 +24,12 @@ namespace {
 // A stale notice on every reply must not allocate forever.
 constexpr uint32_t max_payout_restarts = 8;
 
+// Whether the chunks already held plus the tail of the ending message fit
+// one coinbase.
+[[nodiscard]] bool fits_coinbase(data_chunk const& chunks, data_chunk const& tail) {
+    return tail.size() <= max_coinbase_tx_size && chunks.size() <= max_coinbase_tx_size - tail.size();
+}
+
 template <typename Message>
 data_chunk frame(Message const& message) {
     auto const payload = to_data_chunk(message);
@@ -37,23 +43,14 @@ data_chunk frame(Message const& message) {
 // what the core message still carries, and it is at most 65,535 bytes.
 template <typename Message>
 data_chunk chunk_prefix(Message sample, data_chunk const& field, data_chunk& tail) {
-    if (field.size() <= b0_64k_max) {
-        tail = field;
-        return {};
-    }
-    size_t const room = u24_max - sample.serialized_size();
+    auto split = chunk_field(field, u24_max - sample.serialized_size());
     data_chunk frames;
-    size_t offset = 0;
-    while (field.size() - offset > b0_64k_max) {
-        size_t const n = std::min(room, field.size() - offset);
-        Message message = sample;
-        message.chunk.assign(field.begin() + static_cast<std::ptrdiff_t>(offset),
-            field.begin() + static_cast<std::ptrdiff_t>(offset + n));
-        auto const bytes = frame(message);
+    for (auto& piece : split.chunks) {
+        sample.chunk = std::move(piece);
+        auto const bytes = frame(sample);
         frames.insert(frames.end(), bytes.begin(), bytes.end());
-        offset += n;
     }
-    tail.assign(field.begin() + static_cast<std::ptrdiff_t>(offset), field.end());
+    tail = std::move(split.tail);
     return frames;
 }
 
@@ -221,6 +218,11 @@ void jd_declaration::use_mining_large_templates(bool enabled) {
     mining_large_templates_ = enabled;
 }
 
+void jd_declaration::use_full_template() {
+    if (pending()) return;
+    full_template_ = true;
+}
+
 void jd_declaration::clear_chunks() {
     allocation_chunks_.clear();
     payout_chunks_.clear();
@@ -228,17 +230,12 @@ void jd_declaration::clear_chunks() {
     payout_chunk_count_ = 0;
 }
 
-size_t jd_declaration::chunk_limit() const {
-    size_t const bytes = template_.size_limit == 0 ? size_t{1000000} : template_.size_limit;
-    size_t const pages = (bytes + 65535) / 65536;
-    return std::max(size_t{16}, pages + 1);
-}
-
 jd_declaration::result jd_declaration::append_chunk(data_chunk& stored, size_t& count, data_chunk chunk) {
-    if (count >= chunk_limit()) return fail("too many coinbase chunks");
-    size_t const bytes_limit = template_.size_limit == 0 ? size_t{1000000} : template_.size_limit;
-    if (chunk.size() > bytes_limit || stored.size() > bytes_limit - chunk.size()) {
-        return fail("coinbase chunks exceed the template size limit");
+    if (count >= coinbase_chunk_cap) return fail("too many coinbase chunks");
+    // The rebuilt outputs are part of a coinbase, so they are bounded by the
+    // consensus coinbase size, checked before they grow (chunking rule 6).
+    if (chunk.size() > max_coinbase_tx_size || stored.size() > max_coinbase_tx_size - chunk.size()) {
+        return fail("coinbase chunks exceed the consensus coinbase size");
     }
     stored.insert(stored.end(), chunk.begin(), chunk.end());
     ++count;
@@ -613,6 +610,9 @@ jd_declaration::result jd_declaration::process_payout(jd_peer peer,
         auto message = parse<request_payout_outputs_success>(payload);
         if ( ! message || message->request_id != request_id_) return fail("invalid payout outputs success");
         if (restart_) return retry_allocation();
+        if ( ! fits_coinbase(payout_chunks_, message->coinbase_tx_outputs)) {
+            return fail("payout outputs exceed the consensus coinbase size");
+        }
         message->coinbase_tx_outputs.insert(message->coinbase_tx_outputs.begin(),
             payout_chunks_.begin(), payout_chunks_.end());
         clear_chunks();
@@ -730,6 +730,9 @@ jd_declaration::result jd_declaration::process(jd_peer peer,
         // The notice arrived while this token was being allocated, so the token
         // is already stale. Ask for another before requesting outputs.
         if (restart_) return retry_allocation();
+        if ( ! fits_coinbase(allocation_chunks_, allocation->coinbase_tx_outputs)) {
+            return fail("coinbase outputs exceed the consensus coinbase size");
+        }
         data_chunk outputs_bytes = std::move(allocation_chunks_);
         outputs_bytes.insert(outputs_bytes.end(), allocation->coinbase_tx_outputs.begin(),
             allocation->coinbase_tx_outputs.end());

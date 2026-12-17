@@ -30,8 +30,10 @@ namespace kth::node::sv2 {
 // complete plaintext frames and consumes them on this connection's strand.
 // It must join run() before destroying the connection or its handlers.
 struct jd_connection {
-    // Received frames. 1 MiB holds a consensus-maximum coinbase chunk (1,000,000
-    // bytes plus the chunk header). A full U24 payload is the outbound cap.
+    // Received frames, until the upstream grants BCH large templates. 1 MiB
+    // holds a consensus-maximum coinbase chunk (1,000,000 bytes plus the chunk
+    // header). After the grant, allow_large_frames() raises it to the whole
+    // U24 payload. A full U24 payload is always the outbound cap.
     static constexpr uint32_t max_payload_size = 1024 * 1024;
     // Sent frames may fill the whole SV2 frame: ProvideMissingTransactions.Success
     // carries raw transactions, and a frame's msg_length is a U24 (sv2-spec 3.2).
@@ -57,6 +59,12 @@ struct jd_connection {
     [[nodiscard]] bool send(data_chunk frames);
     void stop();
 
+    // Take frames up to the whole U24 payload from the next frame header on, as
+    // a connection that negotiated BCH large templates must (CHIP-2026-12,
+    // 0x4C54 frame size rule 1). Called on this connection's strand, from the
+    // `received` handler of run().
+    void allow_large_frames();
+
 private:
     ::asio::awaitable<std::string> run_owned(
         std::function<bool()> ready, std::function<bool(data_chunk)> received);
@@ -67,6 +75,8 @@ private:
     uint16_t const port_;
     hash_digest const authority_;
     std::chrono::milliseconds const timeout_;
+    // The bound on received frame payloads. Only the owner strand uses it.
+    uint32_t receive_cap_ = max_payload_size;
     std::atomic_bool accepting_{true};
     std::atomic_bool started_{false};
     ::asio::experimental::concurrent_channel<void(std::error_code, data_chunk)> outgoing_;

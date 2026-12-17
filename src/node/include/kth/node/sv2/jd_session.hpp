@@ -46,7 +46,20 @@ struct jd_session {
     // Coinbase-only asks for it too: that grant covers coinbase chunks, not
     // the transaction-list pages.
     [[nodiscard]] bool large_templates() const;
+    // A frame of this extension closes the connection: it is 0x4C54, 0x5052
+    // or 0x4D4D and RequestExtensions.Success did not grant it here
+    // (CHIP-2026-12 handshake rule 5). Takes message_header::extension().
+    [[nodiscard]] bool ungranted(uint16_t extension) const;
     [[nodiscard]] bool awaiting_extensions() const;
+    // Job Declaration only. A coinbase-only SetupConnection was refused for
+    // DECLARE_TX_DATA, so this JDS takes full-template declarations only
+    // (CHIP-2026-12 Refusal and Fallback).
+    [[nodiscard]] bool full_template_required() const;
+    // After that refusal, return to idle in full-template mode, so start()
+    // sets the next connection up with DECLARE_TX_DATA and asks for the
+    // extensions again. The refused connection is never set up a second
+    // time. Returns false unless the session closed on that refusal.
+    bool restart_full_template();
     // RequestExtensions went unanswered. Return to idle so start() sends
     // SetupConnection again, and leave negotiation off: the next success is
     // ready and does not send RequestExtensions. Returns false unless that
@@ -76,6 +89,7 @@ private:
     [[nodiscard]] result process_extensions(message_header const& header, byte_span payload);
     [[nodiscard]] result process_channel(message_header const& header, byte_span payload);
     [[nodiscard]] result process_mining(message_header const& header, byte_span payload);
+    [[nodiscard]] result process_suffix_chunk(message_header const& header, byte_span payload);
     [[nodiscard]] result open_channel();
     [[nodiscard]] bool matches_channel(uint32_t id) const;
 
@@ -90,6 +104,17 @@ private:
     bool negotiate_extensions_ = true;
     bool payout_outputs_ = false;
     bool large_templates_ = false;
+    bool full_template_required_ = false;
+    // The open NewExtendedMiningJob.CoinbaseSuffix (0x07) sequence. Work
+    // selection never mines pool jobs, so only its size is kept, to hold it
+    // to the chunk count and coinbase size bounds.
+    struct suffix_sequence {
+        uint32_t channel_id;
+        uint32_t job_id;
+        size_t count;
+        size_t bytes;
+    };
+    std::optional<suffix_sequence> suffix_;
     std::string error_;
     std::optional<open_extended_mining_channel_success> channel_;
     float hash_rate_ = 0;

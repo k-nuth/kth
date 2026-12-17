@@ -158,7 +158,7 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
 {}
 
 ::asio::awaitable<void> jd_client::serve(jd_connection& connection,
-    jd_session& session, char const* name, bool* negotiation_timeout) {
+    jd_session& session, char const* name, jds_replacement* replacement) {
     using namespace ::asio::experimental::awaitable_operators;
 
     ::asio::steady_timer deadline(owner_);
@@ -180,6 +180,12 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         auto const payload = source.read_bytes(source.remaining_size());
         if ( ! payload) return false;
         auto const peer = &session == &mining_session_ ? jd_peer::mining : jd_peer::declaration;
+        // Before any routing: payout and large template frames below go to
+        // the declaration without the session (CHIP-2026-12 handshake rule 5).
+        if (session.ungranted(header->extension())) {
+            failure = "upstream sent a frame of an extension it did not grant";
+            return false;
+        }
         // Share replies name one submission. Success leaves the job in place.
         // An error falls back only for a share on the accepted declaration
         // (sv2-spec 6.2); a stale or unknown sequence must not end JD mining.
@@ -217,8 +223,17 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         if (peer == jd_peer::mining && session.ready()) {
             jobs_.use_mining_large_templates(session.large_templates());
         }
+        // Once the upstream granted BCH large templates, its frames may take
+        // the whole U24 payload.
+        if (session.large_templates()) connection.allow_large_frames();
         if (result.close) {
             failure = result.error;
+            // Never a second SetupConnection on the refused socket: the
+            // caller opens a new one.
+            if (replacement && peer == jd_peer::declaration && session.full_template_required()) {
+                replace_jds = true;
+                *replacement = jds_replacement::full_template;
+            }
             return false;
         }
         // The channel request carried the sum noted before it was built. One
@@ -274,9 +289,10 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
             // Declaration frame on this socket. Close only it. A null pointer
             // is the replacement connection, which never negotiates, or the
             // pool: both stay on the terminal path below.
-            if (negotiation_timeout && &session == &declaration_session_
+            if (replacement && &session == &declaration_session_
                 && session.awaiting_extensions()) {
                 replace_jds = true;
+                *replacement = jds_replacement::without_extensions;
                 connection.stop();
                 co_return;
             }
@@ -294,10 +310,7 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         }
     };
     co_await (exchange() && response_deadline());
-    if (replace_jds) {
-        *negotiation_timeout = true;
-        co_return;
-    }
+    if (replace_jds) co_return;
     if ( ! published_) {
         published_ = true;
         (void)ready_.try_send(std::make_error_code(std::errc::connection_aborted), 0);
@@ -307,14 +320,21 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
 }
 
 ::asio::awaitable<void> jd_client::serve_declaration() {
-    // The first connection negotiates. Silence returns here with the pool still
-    // up and that run() already joined, so the JDS has seen the close.
-    bool negotiation_timeout = false;
-    co_await serve(declaration_, declaration_session_, "JDS", &negotiation_timeout);
-    if ( ! negotiation_timeout || stopped_) co_return;
-    // serve() sets negotiation_timeout only after awaiting_extensions() was
-    // true, then returns without another session message. The restart holds.
-    KTH_CONTRACT(declaration_session_.restart_without_extensions());
+    // The first connection negotiates. Silence, or a refusal of coinbase-only,
+    // returns here with the pool still up and that run() already joined, so
+    // the JDS has seen the close.
+    auto replacement = jds_replacement::none;
+    co_await serve(declaration_, declaration_session_, "JDS", &replacement);
+    if (replacement == jds_replacement::none || stopped_) co_return;
+    // serve() names a replacement only after awaiting_extensions(), or after
+    // the setup refusal closed the session, then returns without another
+    // session message. The restart holds.
+    if (replacement == jds_replacement::without_extensions) {
+        KTH_CONTRACT(declaration_session_.restart_without_extensions());
+    } else {
+        KTH_CONTRACT(declaration_session_.restart_full_template());
+        jobs_.use_full_template();
+    }
     // Same endpoint as the connection that just closed. run() is one-shot, so
     // this is a new object rather than a second run of declaration_.
     jds_replacement_ = std::make_unique<jd_connection>(owner_, jds_host_, jds_port_,
@@ -326,7 +346,11 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         jds_replacement_->stop();
         co_return;
     }
-    spdlog::info("[sv2 jd] No RequestExtensions answer within sv2.jd.response_timeout_seconds; replacing the JDS connection");
+    if (replacement == jds_replacement::without_extensions) {
+        spdlog::info("[sv2 jd] No RequestExtensions answer within sv2.jd.response_timeout_seconds; replacing the JDS connection");
+    } else {
+        spdlog::info("[sv2 jd] The JDS requires full-template declarations; opening a new JDS connection with DECLARE_TX_DATA");
+    }
     co_await serve(*jds_replacement_, declaration_session_, "JDS");
 }
 

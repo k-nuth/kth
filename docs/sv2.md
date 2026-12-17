@@ -451,9 +451,16 @@ extension on:
   longest prefix that does, and the JDS asks again for the rest. A Bitcoin
   Cash transaction is at most 1,000,000 bytes, so every reply carries at
   least one.
+- Coinbase chunks received (`0x0A`, `0x5052` `0x07`) are held to the CHIP
+  bounds: at most 17 chunks, `max(16, ceil(1,000,000 / 65,535) + 1)`, and at
+  most 1,000,000 bytes, the consensus coinbase size, with the tail of the
+  ending message counted. The size is checked before the bytes are kept, and a
+  chunk or tail past either bound ends the attempt.
 
-The extension's frames have the channel bit clear and are ignored until it is
-negotiated. Coinbase-only asks for it as well, and still sends no transaction list.
+A frame of `0x4C54`, `0x5052` or `0x4D4D` that the upstream did not grant on
+that connection closes it (CHIP-2026-12 handshake rule 5), before the grant as
+after it; other extension ids stay ignored. Coinbase-only asks for `0x4C54` as
+well, and still sends no transaction list.
 
 `RequestExtensions.Success` that includes the identifier turns the extension
 on for every later declaration. `RequestExtensions.Error` with an empty
@@ -464,6 +471,22 @@ and one new connection completes `SetupConnection` without sending
 `RequestExtensions`. The pool connection stays up, and declarations use the
 base coinbase. A required extension this node does not implement closes the
 attempt and falls back to solo.
+
+A JDS that takes only full-template declarations refuses a coinbase-only
+`SetupConnection` with `SetupConnection.Error`, code
+`unsupported-feature-flags` and flag `DECLARE_TX_DATA` (CHIP-2026-12 Refusal
+and Fallback). That socket is closed and never set up a second time. One new
+connection sets up with `DECLARE_TX_DATA`, asks for the extensions again, and
+declares full templates from then on. The pool connection stays up. Any other
+setup refusal, or one on that new connection, falls back to solo.
+
+On the Mining connection, a pool with `0x4C54` granted may send a coinbase
+suffix above 65,535 bytes as `NewExtendedMiningJob.CoinbaseSuffix` (`0xCC54`
+`0x07`) chunks before the job. Work selection never mines pool jobs, so only
+their size is kept: a sequence of more than 17 chunks, an empty chunk, one for
+another channel, or a job whose whole coinbase passes 1,000,000 bytes closes
+the connection. `SetNewPrevHash`, or chunks of another job, drop an unfinished
+sequence.
 
 With the extension off, each new template asks the JDS for
 `AllocateMiningJobToken` and builds the coinbase from the allocation's
@@ -620,7 +643,9 @@ extended channel and each declaration step have deadlines using
 enabled. A healthy idle
 connection has no outstanding response deadline. OS DNS resolution
 cancellation still needs validation on Linux; numeric IP addresses avoid the
-resolver's OS lookup. Received payloads are at most 1 MiB. Sent messages may
+resolver's OS lookup. Received payloads are at most 1 MiB until the upstream
+grants `0x4C54`; from then on a frame may carry the whole U24 payload, 2^24 - 1
+bytes. Sent messages may
 fill a whole SV2 frame, whose U24 length allows 2^24 - 1 bytes. In
 `full-template` without BCH large templates, a template of more than 65,535
 transactions (the SEQ0_64K list in `DeclareMiningJob`), or a

@@ -102,12 +102,21 @@ struct jd_client {
 
 private:
     ::asio::awaitable<void> run_owned();
-    // negotiation_timeout is set only when this JDS socket was closed because
-    // RequestExtensions went unanswered. The caller then opens one replacement.
-    // A null pointer means a later deadline is terminal, so the replacement
+    // Why the first JDS socket closed without ending JD mining. The caller
+    // then opens one replacement connection.
+    enum class jds_replacement {
+        none,
+        // RequestExtensions went unanswered. The replacement does not ask.
+        without_extensions,
+        // SetupConnection.Error refused coinbase-only for DECLARE_TX_DATA. The
+        // replacement is set up for full-template declarations
+        // (CHIP-2026-12 Refusal and Fallback).
+        full_template
+    };
+    // A null `replacement` means every close is terminal, so the replacement
     // itself cannot open a third connection.
     ::asio::awaitable<void> serve(jd_connection& connection, jd_session& session,
-        char const* name, bool* negotiation_timeout = nullptr);
+        char const* name, jds_replacement* replacement = nullptr);
     ::asio::awaitable<void> serve_declaration();
     // Frames go to the socket declaration_io_ names: declaration_ until
     // negotiation silence publishes the replacement.

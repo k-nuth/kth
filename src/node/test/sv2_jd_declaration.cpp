@@ -1967,3 +1967,85 @@ TEST_CASE("sv2 JD rebuilds pool outputs sent as 0x0A chunks and refuses them pas
     auto [refused, result] = allocate(full_script + 1);
     require_failure(refused, result);
 }
+
+TEST_CASE("sv2 JD holds coinbase chunks to 17 pieces and the 1,000,000-byte coinbase", "[sv2 jd]") {
+    // CHIP-2026-12 0x4C54 chunking rules 5 and 6: at most
+    // max(16, ceil(max_coinbase_tx_size / 65535) + 1) = 17 chunks, and no more
+    // bytes than one coinbase may hold, checked before the bytes are kept.
+    auto const large = [](bool payout) {
+        jd_declaration state("account.worker", true);
+        state.use_payout_outputs(payout);
+        state.use_large_templates(true);
+        REQUIRE(state.start(mining_template(), channel()).error.empty());
+        if (payout) {
+            auto const allocated = process(state, jd_peer::declaration, allocation());
+            REQUIRE(allocated.error.empty());
+            REQUIRE(decode<request_payout_outputs>(allocated.declaration).request_id == 1);
+        }
+        return state;
+    };
+    auto const piece = [](bool payout, size_t size) {
+        data_chunk bytes(size, 0x51);
+        if (payout) return std::pair{payout_outputs_chunk::message_type,
+            to_data_chunk(payout_outputs_chunk{1, std::move(bytes)})};
+        return std::pair{allocate_mining_job_token_coinbase_outputs::message_type,
+            to_data_chunk(allocate_mining_job_token_coinbase_outputs{1, std::move(bytes)})};
+    };
+    auto const send = [&](jd_declaration& state, bool payout, size_t size) {
+        auto const [type, payload] = piece(payout, size);
+        auto const extension_type = payout ? requested_payout_outputs_extension : large_templates_extension;
+        return process(state, jd_peer::declaration, extension_type, type, payload);
+    };
+    for (bool const payout : {false, true}) {
+        CAPTURE(payout);
+        auto const too_large = payout ? "payout outputs exceed the consensus coinbase size"
+            : "coinbase outputs exceed the consensus coinbase size";
+        SECTION("seventeen chunks are kept, an eighteenth closes") {
+            auto state = large(payout);
+            for (size_t index = 0; index < 17; ++index) {
+                CAPTURE(index);
+                REQUIRE(send(state, payout, 1).error.empty());
+            }
+            auto const result = send(state, payout, 1);
+            REQUIRE(result.error == "too many coinbase chunks");
+            require_failure(state, result);
+        }
+        SECTION("chunks may fill the coinbase, one byte more closes") {
+            auto state = large(payout);
+            REQUIRE(send(state, payout, max_coinbase_tx_size - 1).error.empty());
+            REQUIRE(send(state, payout, 1).error.empty());
+            auto const result = send(state, payout, 1);
+            REQUIRE(result.error == "coinbase chunks exceed the consensus coinbase size");
+            require_failure(state, result);
+        }
+        SECTION("one chunk above the coinbase closes") {
+            auto state = large(payout);
+            auto const result = send(state, payout, max_coinbase_tx_size + 1);
+            REQUIRE(result.error == "coinbase chunks exceed the consensus coinbase size");
+            require_failure(state, result);
+        }
+        SECTION("the ending message's tail counts toward the coinbase") {
+            for (size_t const tail : {size_t{10}, size_t{11}}) {
+                CAPTURE(tail);
+                auto state = large(payout);
+                REQUIRE(send(state, payout, max_coinbase_tx_size - 10).error.empty());
+                jd_declaration::result result;
+                if (payout) {
+                    auto success = payout_success(1, paid_outputs(), false);
+                    success.coinbase_tx_outputs.assign(tail, 0x51);
+                    result = process(state, jd_peer::declaration, success);
+                } else {
+                    auto response = allocation();
+                    response.coinbase_tx_outputs.assign(tail, 0x51);
+                    result = process(state, jd_peer::declaration, response);
+                }
+                // At the bound the bytes pass the size check and fail later
+                // on what they hold; one byte more is refused for its size.
+                auto const later = payout ? "payout outputs exceed the token reservation"
+                    : "invalid pool coinbase outputs";
+                REQUIRE(result.error == (tail == 10 ? later : too_large));
+                require_failure(state, result);
+            }
+        }
+    }
+}

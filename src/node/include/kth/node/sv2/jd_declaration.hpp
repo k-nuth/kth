@@ -52,6 +52,9 @@ struct jd_declaration {
     void use_large_templates(bool enabled);
     // 0x4C54 on the upstream Mining connection. Required before 0x06 chunks.
     void use_mining_large_templates(bool enabled);
+    // The JDS refused coinbase-only, and the next JDS connection is set up for
+    // full-template declarations. Ignored once a declaration is in flight.
+    void use_full_template();
     [[nodiscard]] bool pending() const;
     [[nodiscard]] std::optional<mining::declared_work> const& work() const;
     // The template last given to start(), kept across a refusal so fallback
@@ -89,7 +92,6 @@ private:
     [[nodiscard]] result refuse_payout(request_payout_outputs_error const& error);
     [[nodiscard]] bool retired(uint32_t id) const;
     [[nodiscard]] result append_chunk(data_chunk& stored, size_t& count, data_chunk chunk);
-    [[nodiscard]] size_t chunk_limit() const;
     void clear_chunks();
 
     // One id per replaced declaration. A handful of tip changes can outrun a
