@@ -42,8 +42,9 @@ struct jd_session {
     [[nodiscard]] bool ready() const;
     // True only after RequestExtensions.Success lists Requested Payout Outputs.
     [[nodiscard]] bool payout_outputs() const;
-    // Full-template only, and only after RequestExtensions.Success lists
-    // BCH large templates (0x4C54).
+    // True after RequestExtensions.Success lists BCH large templates (0x4C54).
+    // Coinbase-only asks for it too: that grant covers coinbase chunks, not
+    // the transaction-list pages.
     [[nodiscard]] bool large_templates() const;
     [[nodiscard]] bool awaiting_extensions() const;
     // RequestExtensions went unanswered. Return to idle so start() sends
@@ -51,6 +52,11 @@ struct jd_session {
     // ready and does not send RequestExtensions. Returns false unless that
     // wait was still open, so a mining timeout is unchanged.
     bool restart_without_extensions();
+    // Mining connection only. The pool did not answer RequestExtensions, which
+    // core Stratum V2 allows (unknown extensions are discarded). Open the
+    // channel on this socket without 0x4C54. Returns the OpenExtendedMiningChannel
+    // frame, or nothing unless the mining wait was still open.
+    [[nodiscard]] std::optional<data_chunk> open_channel_without_extensions();
     [[nodiscard]] std::optional<open_extended_mining_channel_success> const& channel() const;
 
     // The downstream channels' summed nominal hash rate (sv2-spec 5.3.2), zero
@@ -70,6 +76,7 @@ private:
     [[nodiscard]] result process_extensions(message_header const& header, byte_span payload);
     [[nodiscard]] result process_channel(message_header const& header, byte_span payload);
     [[nodiscard]] result process_mining(message_header const& header, byte_span payload);
+    [[nodiscard]] result open_channel();
     [[nodiscard]] bool matches_channel(uint32_t id) const;
 
     jd_peer peer_;

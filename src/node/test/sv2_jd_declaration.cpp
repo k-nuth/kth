@@ -424,7 +424,7 @@ TEST_CASE("sv2 JD modes install the same local template and whole-revenue pool c
 }
 
 TEST_CASE("sv2 JD refuses unusable token outputs before any declaration or custom job", "[sv2 jd]") {
-    for (unsigned variant = 0; variant < 12; ++variant) {
+    for (unsigned variant = 0; variant < 11; ++variant) {
         CAPTURE(variant);
         auto state = allocating();
         auto response = allocation();
@@ -442,13 +442,9 @@ TEST_CASE("sv2 JD refuses unusable token outputs before any declaration or custo
             if (variant == 6) paid.front().set_value(1);
             if (variant == 7) paid.back().set_value(1);
             if (variant == 8) paid.front().set_token_data(domain::chain::make_fungible(null_hash, 1));
-            if (variant == 9) {
-                auto const first = paid.front();
-                paid.resize(257, first);
-            }
             response.coinbase_tx_outputs = output_bytes(paid);
-            if (variant == 10) response.coinbase_tx_outputs.pop_back();
-            if (variant == 11) response.coinbase_tx_outputs = {1, 0};
+            if (variant == 9) response.coinbase_tx_outputs.pop_back();
+            if (variant == 10) response.coinbase_tx_outputs = {1, 0};
         }
         require_failure(state, process(state, jd_peer::declaration, response));
         auto const repeated = state.start(mining_template(), channel());
@@ -1915,4 +1911,59 @@ TEST_CASE("sv2 JD stale notice after DeclareMiningJob.Success allocates again fo
         expect_next_allocation(process(state, jd_peer::mining,
             set_custom_mining_job_success{custom.channel_id, custom.request_id, 123}));
     }
+}
+
+TEST_CASE("sv2 JD rebuilds pool outputs sent as 0x0A chunks and refuses them past the coinbase bound", "[sv2 jd]") {
+    // Outputs past one B0_64K field arrive as 0x0A chunks and a core tail.
+    // 29,408 P2PKH outputs of 34 bytes, then a last output whose script
+    // brings the whole coinbase to max_tx_size, or one byte past it.
+    auto const allocate = [](size_t last_script_bytes) {
+        // 0x4C54 has to be set before start: it is ignored once pending.
+        jd_declaration state("account.worker", true);
+        state.use_large_templates(true);
+        REQUIRE(state.start(mining_template(), channel()).error.empty());
+        domain::chain::output::list paid(29408, outputs().front());
+        REQUIRE(paid.front().serialized_size(true) == 34);
+        // Its script length varint stays one byte.
+        REQUIRE(last_script_bytes < 253);
+        paid.push_back({0, domain::chain::script(data_chunk(last_script_bytes, 0x6a), false),
+            std::nullopt});
+        auto const bytes = output_bytes(paid);
+        REQUIRE(bytes.size() > b0_64k_max);
+        allocate_mining_job_token_coinbase_outputs chunk;
+        chunk.request_id = 1;
+        chunk.chunk.assign(bytes.begin(), bytes.end() - 100);
+        auto const appended = process(state, jd_peer::declaration, chunk);
+        REQUIRE(appended.error.empty());
+        auto response = allocation();
+        response.coinbase_tx_outputs.assign(bytes.end() - 100, bytes.end());
+        auto result = process(state, jd_peer::declaration, response);
+        return std::pair{std::move(state), std::move(result)};
+    };
+    auto const coinbase_size = [](jd_declaration const& state) {
+        REQUIRE(state.work());
+        return state.work()->coinbase_tx_prefix.size() + channel().extranonce_prefix.size()
+            + channel().extranonce_size + state.work()->coinbase_tx_suffix.size();
+    };
+
+    auto [probe, probed] = allocate(17);
+    REQUIRE(probed.error.empty());
+    auto const size = coinbase_size(probe);
+    REQUIRE(size < max_tx_size);
+    auto const full_script = 17 + (max_tx_size - size);
+
+    // A coinbase of exactly max_tx_size: rebuilt, then declared with 0x05 chunks.
+    auto [kept, declared] = allocate(full_script);
+    REQUIRE(declared.error.empty());
+    REQUIRE(kept.pending());
+    REQUIRE(coinbase_size(kept) == max_tx_size);
+    byte_reader frames(declared.declaration);
+    auto const first = message_header::from_data(frames);
+    REQUIRE(first);
+    REQUIRE(first->extension_type == large_templates_extension);
+    REQUIRE(first->msg_type == declare_mining_job_coinbase_suffix::message_type);
+
+    // One byte past it.
+    auto [refused, result] = allocate(full_script + 1);
+    require_failure(refused, result);
 }

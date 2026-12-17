@@ -130,6 +130,15 @@ bool jd_session::restart_without_extensions() {
     return true;
 }
 
+std::optional<data_chunk> jd_session::open_channel_without_extensions() {
+    if (peer_ != jd_peer::mining || state_ != state::awaiting_extensions) return std::nullopt;
+    // A late answer is ignored in process_channel. Large coinbases stay off on
+    // this connection: SetCustomMiningJob carries at most one B0_64K field.
+    large_templates_ = false;
+    negotiate_extensions_ = false;
+    return open_channel().response;
+}
+
 std::optional<open_extended_mining_channel_success> const& jd_session::channel() const {
     return channel_;
 }
@@ -180,20 +189,30 @@ jd_session::result jd_session::process_setup(message_header const& header, byte_
         state_ = state::ready;
         return {{}, false, true, {}};
     }
-    if (peer_ == jd_peer::declaration) {
-        // The response has to arrive before any Job Declaration message.
-        // Silence is not a refusal: the caller closes this socket and opens
-        // one that does not negotiate.
-        request_extensions request;
-        request.request_id = extensions_request_id;
-        request.requested_extensions.push_back(requested_payout_outputs_extension);
-        // Coinbase-only sends no transaction list, so it has nothing to page.
-        if (full_template_) request.requested_extensions.push_back(large_templates_extension);
-        state_ = state::awaiting_extensions;
-        payout_outputs_ = false;
-        large_templates_ = false;
-        return {frame(request), false, false, {}};
+    if ( ! negotiate_extensions_) {
+        if (peer_ == jd_peer::mining) return open_channel();
     }
+    // The response has to arrive before any further message. On Job
+    // Declaration, silence is not a refusal: the caller closes this socket
+    // and opens one that does not negotiate. The Mining connection asks only
+    // for 0x4C54, so a coinbase above 65,535 bytes can be sent as 0x06.
+    request_extensions request;
+    request.request_id = extensions_request_id;
+    if (peer_ == jd_peer::declaration) {
+        request.requested_extensions.push_back(requested_payout_outputs_extension);
+        // Coinbase-only sends no transaction list. It still asks for 0x4C54 so
+        // a coinbase above 65,535 bytes can arrive as 0x0A and 0x5052 0x07.
+        request.requested_extensions.push_back(large_templates_extension);
+    } else {
+        request.requested_extensions.push_back(large_templates_extension);
+    }
+    state_ = state::awaiting_extensions;
+    payout_outputs_ = false;
+    large_templates_ = false;
+    return {frame(request), false, false, {}};
+}
+
+jd_session::result jd_session::open_channel() {
     open_extended_mining_channel request;
     request.request_id = channel_request_id;
     request.user_identity = identity_;
@@ -226,8 +245,10 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
                 success->supported_extensions.end(), extension)
                 != success->supported_extensions.end();
         };
-        payout_outputs_ = supported(requested_payout_outputs_extension);
-        large_templates_ = full_template_ && supported(large_templates_extension);
+        payout_outputs_ = peer_ == jd_peer::declaration
+            && supported(requested_payout_outputs_extension);
+        large_templates_ = supported(large_templates_extension);
+        if (peer_ == jd_peer::mining) return open_channel();
         state_ = state::ready;
         return {{}, false, true, {}};
     }
@@ -240,6 +261,7 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
         if ( ! error->required_extensions.empty()) return fail("upstream requires an unsupported extension");
         payout_outputs_ = false;
         large_templates_ = false;
+        if (peer_ == jd_peer::mining) return open_channel();
         state_ = state::ready;
         return {{}, false, true, {}};
     }
@@ -247,6 +269,11 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
 }
 
 jd_session::result jd_session::process_channel(message_header const& header, byte_span payload) {
+    // An answer to the RequestExtensions this connection stopped waiting for.
+    if (header.extension() == extensions_negotiation_type && ! negotiate_extensions_
+        && peer_ == jd_peer::mining) {
+        return {{}, false, false, {}};
+    }
     if (header.channel_msg()) return fail("invalid upstream channel frame");
     if (header.msg_type == open_mining_channel_error::message_type) {
         auto const error = parse<open_mining_channel_error>(payload);
@@ -354,7 +381,8 @@ jd_session::result jd_session::process_mining(message_header const& header, byte
 jd_session::result jd_session::process(message_header const& header, byte_span payload) {
     if (state_ == state::closed) return {{}, true, false, error_};
     if (state_ == state::idle) return fail("upstream session has not started");
-    if (header.msg_length != payload.size() || payload.size() > max_payload_size) {
+    uint32_t const cap = large_templates_ ? u24_max : max_payload_size;
+    if (header.msg_length != payload.size() || payload.size() > cap) {
         return fail("invalid upstream frame length");
     }
     if (state_ == state::awaiting_extensions) return process_extensions(header, payload);

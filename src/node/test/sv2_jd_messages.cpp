@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <kth/node/sv2/jd_messages.hpp>
+#include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/primitives.hpp>
 
 using namespace kth;
@@ -445,4 +446,41 @@ TEST_CASE("sv2 jd BCH large template messages keep their field order", "[sv2 jd]
     provide_missing_transactions_positions over_ask;
     over_ask.unknown_tx_position_list.resize(b0_64k_max + 1);
     require_refused(over_ask);
+}
+
+TEST_CASE("sv2 jd coinbase chunks are non-empty B0_16M pieces", "[sv2 jd]") {
+    declare_mining_job_coinbase_suffix suffix;
+    suffix.request_id = 0x11;
+    suffix.chunk = {0xaa, 0xbb};
+    REQUIRE(suffix.message_type == 0x05);
+    REQUIRE(require_codec(suffix).chunk == suffix.chunk);
+    suffix.chunk.clear();
+    require_refused(suffix);
+
+    allocate_mining_job_token_coinbase_outputs outputs;
+    outputs.request_id = 0x22;
+    outputs.chunk = {1, 2, 3};
+    REQUIRE(outputs.message_type == 0x0a);
+    REQUIRE(require_codec(outputs).chunk == outputs.chunk);
+    outputs.chunk.clear();
+    require_refused(outputs);
+
+    payout_outputs_chunk payout;
+    payout.request_id = 0x33;
+    payout.chunk.assign(65536, 0x7e);
+    REQUIRE(payout.message_type == 0x07);
+    REQUIRE(payout.extension_id == requested_payout_outputs_extension);
+    REQUIRE(require_codec(payout).chunk.size() == 65536);
+    payout.chunk.clear();
+    require_refused(payout);
+
+    set_custom_mining_job_coinbase_outputs custom;
+    custom.channel_id = 7;
+    custom.request_id = 9;
+    custom.chunk = {0x01};
+    REQUIRE(custom.message_type == 0x06);
+    REQUIRE(custom.extension_id == large_templates_extension);
+    REQUIRE(require_codec(custom).chunk == custom.chunk);
+    custom.chunk.clear();
+    require_refused(custom);
 }

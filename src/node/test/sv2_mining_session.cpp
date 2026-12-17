@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -16,9 +17,11 @@
 #include <kth/domain/chain/header.hpp>
 #include <kth/domain/chain/script.hpp>
 #include <kth/infrastructure/math/hash.hpp>
+#include <kth/node/mining/work.hpp>
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/mining_session.hpp>
+#include <kth/node/sv2/primitives.hpp>
 #include <kth/node/sv2/template_provider.hpp>
 
 using namespace kth;
@@ -702,4 +705,50 @@ TEST_CASE("sv2 mining holds channel success until its first job is available", "
         auto const reopened = single<open_standard_mining_channel_success>(process(closed, standard(1)));
         REQUIRE(reopened.channel_id != 1);
     }
+}
+
+TEST_CASE("sv2 mining sends no extended job whose coinbase suffix exceeds one B0_64K field", "[sv2 mining]") {
+    auto const count = [](mining_session::result const& value, uint8_t type, uint16_t extension_type) {
+        size_t n = 0;
+        for (auto const& frame : packets(value.response)) {
+            // This server never negotiates 0x4C54, so no frame may carry it.
+            REQUIRE((frame.header.extension_type & 0x7fffu) == 0);
+            if (frame.header.msg_type == type && frame.header.extension_type == extension_type) ++n;
+        }
+        return n;
+    };
+    auto const suffix_of = [](mining_session::result const& value) -> std::optional<size_t> {
+        for (auto const& frame : packets(value.response)) {
+            if (frame.header.extension_type == extension<new_extended_mining_job>()
+                && frame.header.msg_type == new_extended_mining_job::message_type) {
+                return parse<new_extended_mining_job>(frame).coinbase_tx_suffix.size();
+            }
+        }
+        return std::nullopt;
+    };
+    auto const pool_job = [](size_t script_size) {
+        auto session = ready();
+        REQUIRE_FALSE(process(session, extended(1)).close);
+        REQUIRE_FALSE(process(session, standard(2)).close);
+        auto const tmpl = work();
+        domain::chain::output::list const outputs{{tmpl.coinbase_value,
+            domain::chain::script(data_chunk(script_size, 0x51), false), std::nullopt}};
+        auto const declared = node::mining::make_declared_work(tmpl, outputs, 1, {}, 24);
+        REQUIRE(declared);
+        auto result = session.apply_pool(*declared);
+        REQUIRE_FALSE(result.close);
+        return result;
+    };
+    // Measure the suffix for a 60,000-byte script, then step to the bound.
+    auto const measured = suffix_of(pool_job(60000));
+    REQUIRE(measured);
+    size_t const fits = 60000 + (b0_64k_max - *measured);
+    auto const at_bound = pool_job(fits);
+    REQUIRE(suffix_of(at_bound) == b0_64k_max);
+
+    auto const over = pool_job(fits + 1);
+    REQUIRE_FALSE(suffix_of(over));
+    REQUIRE(count(over, new_extended_mining_job::message_type, extension<new_extended_mining_job>()) == 0);
+    // The standard channel still gets its job: it receives only the root.
+    REQUIRE(count(over, new_mining_job::message_type, extension<new_mining_job>()) == 1);
 }

@@ -214,6 +214,9 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
             jobs_.use_payout_outputs(session.payout_outputs());
             jobs_.use_large_templates(session.large_templates());
         }
+        if (peer == jd_peer::mining && session.ready()) {
+            jobs_.use_mining_large_templates(session.large_templates());
+        }
         if (result.close) {
             failure = result.error;
             return false;
@@ -276,6 +279,14 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
                 replace_jds = true;
                 connection.stop();
                 co_return;
+            }
+            // The pool's Mining endpoint dropped RequestExtensions. Mine on it
+            // without 0x4C54 rather than falling back to solo.
+            if (&session == &mining_session_ && session.awaiting_extensions()) {
+                auto request = session.open_channel_without_extensions();
+                spdlog::info("[sv2 jd] Pool: no RequestExtensions answer; opening the channel without 0x4C54");
+                deadline.expires_after(response_timeout_);
+                if (request && connection.send(std::move(*request))) continue;
             }
             timed_out = true;
             connection.stop();

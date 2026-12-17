@@ -72,7 +72,11 @@ jd_session waiting(jd_peer peer = jd_peer::mining, bool full_template = true) {
 
 jd_session opening() {
     auto session = waiting();
-    auto const response = process(session, setup_connection_success{2, 0});
+    auto const asked = process(session, setup_connection_success{2, 0});
+    REQUIRE(session.awaiting_extensions());
+    auto const extensions = single<request_extensions>(asked.response);
+    REQUIRE(extensions.requested_extensions == std::vector<uint16_t>{large_templates_extension});
+    auto const response = process(session, request_extensions_success{1, {large_templates_extension}});
     REQUIRE_FALSE(response.close);
     REQUIRE_FALSE(response.ready);
     REQUIRE_FALSE(response.response.empty());
@@ -118,10 +122,11 @@ void finish_extensions(jd_session& session, bool grant, bool full_template = tru
     REQUIRE_FALSE(session.payout_outputs());
     auto const request = single<request_extensions>(asked.response);
     REQUIRE(request.request_id == 1);
-    // Full-template also asks for BCH large templates; coinbase-only has no list to page.
-    REQUIRE(request.requested_extensions == (full_template
-        ? std::vector<uint16_t>{requested_payout_outputs_extension, large_templates_extension}
-        : std::vector<uint16_t>{requested_payout_outputs_extension}));
+    // Both modes ask for payout outputs and 0x4C54. Coinbase-only uses the
+    // second id for coinbase chunks, not for transaction pages.
+    REQUIRE(request.requested_extensions == std::vector<uint16_t>{
+        requested_payout_outputs_extension, large_templates_extension});
+    (void)full_template;
     if (grant) {
         require_silent(process(session, request_extensions_success{1,
             {requested_payout_outputs_extension}}));
@@ -141,11 +146,10 @@ jd_session awaiting_extensions_in(bool full_template) {
     REQUIRE(session.awaiting_extensions());
     auto const request = single<request_extensions>(asked.response);
     REQUIRE(request.request_id == 1);
-    // Only full-template has a transaction list for BCH large templates to page.
-    auto const expected = full_template
-        ? std::vector<uint16_t>{requested_payout_outputs_extension, large_templates_extension}
-        : std::vector<uint16_t>{requested_payout_outputs_extension};
-    REQUIRE(request.requested_extensions == expected);
+    // Both modes ask for 0x4C54: full-template pages its transaction list,
+    // and either mode can receive a coinbase above one B0_64K field.
+    REQUIRE(request.requested_extensions == std::vector<uint16_t>{
+        requested_payout_outputs_extension, large_templates_extension});
     return session;
 }
 
@@ -199,10 +203,14 @@ TEST_CASE("sv2 jd setup selects the requested mode and opens one extended upstre
         REQUIRE_FALSE(result.close);
         REQUIRE_FALSE(result.ready);
         REQUIRE_FALSE(session.ready());
-        REQUIRE_FALSE(session.awaiting_extensions());
+        REQUIRE(session.awaiting_extensions());
         REQUIRE_FALSE(session.payout_outputs());
-        REQUIRE_FALSE(session.restart_without_extensions());
-        auto const request = single<open_extended_mining_channel>(result.response);
+        auto const extensions = single<request_extensions>(result.response);
+        REQUIRE(extensions.requested_extensions == std::vector<uint16_t>{large_templates_extension});
+        auto const channel = process(session, request_extensions_success{1, {large_templates_extension}});
+        REQUIRE_FALSE(channel.close);
+        REQUIRE_FALSE(session.ready());
+        auto const request = single<open_extended_mining_channel>(channel.response);
         REQUIRE(request.request_id == 1);
         REQUIRE(request.user_identity == "worker");
         REQUIRE(request.nominal_hash_rate == 0.f);
@@ -311,8 +319,10 @@ TEST_CASE("sv2 jd extended channel replies must match and leave bounded extranon
 
 TEST_CASE("sv2 jd upstream request fits eight bytes and accepts larger grants", "[sv2 jd]") {
     auto session = waiting();
-    auto const result = process(session, setup_connection_success{2, 0});
-    auto const request = single<open_extended_mining_channel>(result.response);
+    auto const asked = process(session, setup_connection_success{2, 0});
+    auto const channel = process(session, request_extensions_success{1, {large_templates_extension}});
+    (void)asked;
+    auto const request = single<open_extended_mining_channel>(channel.response);
     REQUIRE(request.min_extranonce_size == 8);
     for (uint16_t size = 8; size <= 32; ++size) {
         CAPTURE(size);
@@ -620,10 +630,38 @@ TEST_CASE("sv2 jd declaration negotiates BCH large templates in full-template on
     REQUIRE(restarted.ready());
     REQUIRE_FALSE(restarted.large_templates());
 
-    // Coinbase-only does not ask, and a pool that lists it anyway does not
-    // turn it on.
+    // Coinbase-only asks for 0x4C54 and a grant turns it on. The transaction
+    // pages stay unused: that mode never sends DeclareMiningJob.
     auto coinbase_only = awaiting_extensions_in(false);
     require_silent(process(coinbase_only, request_extensions_success{1, {large_templates_extension}}));
     REQUIRE(coinbase_only.ready());
-    REQUIRE_FALSE(coinbase_only.large_templates());
+    REQUIRE(coinbase_only.large_templates());
+}
+
+TEST_CASE("sv2 jd mining connection opens its channel without 0x4C54 when the pool is silent", "[sv2 jd]") {
+    jd_session session(jd_peer::mining, "pool.example", 8442, "worker", false);
+    (void)session.start();
+    auto const asked = process(session, setup_connection_success{2, 0});
+    REQUIRE(session.awaiting_extensions());
+    (void)single<request_extensions>(asked.response);
+
+    auto const request = session.open_channel_without_extensions();
+    REQUIRE(request);
+    REQUIRE(single<open_extended_mining_channel>(*request).request_id == 1);
+    REQUIRE_FALSE(session.awaiting_extensions());
+    REQUIRE_FALSE(session.large_templates());
+    // The wait is over, so a second call has nothing to open.
+    REQUIRE_FALSE(session.open_channel_without_extensions());
+
+    // A late grant does not turn 0x4C54 on and does not close the connection.
+    require_silent(process(session, request_extensions_success{1, {large_templates_extension}}), false);
+    REQUIRE_FALSE(session.large_templates());
+    require_silent(process(session, opened()));
+    REQUIRE(session.ready());
+    REQUIRE_FALSE(session.large_templates());
+
+    // The declaration connection replaces its socket instead.
+    auto declaration = awaiting_extensions();
+    REQUIRE_FALSE(declaration.open_channel_without_extensions());
+    REQUIRE(declaration.awaiting_extensions());
 }

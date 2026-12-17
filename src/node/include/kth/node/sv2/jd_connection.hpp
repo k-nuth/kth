@@ -30,7 +30,8 @@ namespace kth::node::sv2 {
 // complete plaintext frames and consumes them on this connection's strand.
 // It must join run() before destroying the connection or its handlers.
 struct jd_connection {
-    // Received frames are small JD replies and setup messages.
+    // Received frames. 1 MiB holds a consensus-maximum coinbase chunk (1,000,000
+    // bytes plus the chunk header). A full U24 payload is the outbound cap.
     static constexpr uint32_t max_payload_size = 1024 * 1024;
     // Sent frames may fill the whole SV2 frame: ProvideMissingTransactions.Success
     // carries raw transactions, and a frame's msg_length is a U24 (sv2-spec 3.2).

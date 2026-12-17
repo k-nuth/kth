@@ -47,8 +47,12 @@ constexpr size_t max_u32_height_push = 1 + 5;
 constexpr size_t generation_push_size = 1 + sizeof(uint32_t);
 static_assert(max_u32_height_push + generation_push_size <= max_coinbase_script_head);
 
-constexpr size_t max_coinbase_outputs = 256;
-constexpr size_t max_output_bytes = 64 * 1024;
+// Outputs alone past the consensus maximum transaction size can not fit a
+// coinbase. Refuse them before serializing. The builders then check the whole
+// coinbase against max_tx_size. A coinbase above the core B0_64K field is
+// split across 0x4C54 chunks on the wire; the builder itself may hold it.
+constexpr size_t max_output_bytes = max_tx_size;
+constexpr size_t max_coinbase_outputs = max_output_bytes / 9;
 constexpr size_t b0_64k_limit = 65535;
 
 // Group ids share the channel-id namespace and must not collide with one
@@ -189,7 +193,13 @@ std::optional<coinbase_parts> split_coinbase(size_t height, uint32_t job_id,
         return std::nullopt;
     }
     auto const tail = head + middle;
-    if (head > b0_64k_limit || raw.size() - tail > b0_64k_limit) return std::nullopt;
+    // The prefix is a B0_64K field. The suffix may be larger: callers that
+    // speak 0x4C54 send the overflow as chunks. A suffix that does not fit
+    // one core field is not a reason to refuse the coinbase here.
+    if (head > b0_64k_limit) return std::nullopt;
+    // The whole coinbase, prefix and extranonce included, is a transaction:
+    // consensus bounds it at max_tx_size.
+    if (raw.size() > max_tx_size) return std::nullopt;
 
     coinbase_parts parts;
     parts.prefix.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(head));
@@ -267,7 +277,13 @@ std::optional<coinbase_parts> assemble_fixed_coinbase(data_chunk const& script_p
         return std::nullopt;
     }
     auto const tail = head + middle;
-    if (head > b0_64k_limit || raw.size() - tail > b0_64k_limit) return std::nullopt;
+    // The prefix is a B0_64K field. The suffix may be larger: callers that
+    // speak 0x4C54 send the overflow as chunks. A suffix that does not fit
+    // one core field is not a reason to refuse the coinbase here.
+    if (head > b0_64k_limit) return std::nullopt;
+    // The whole coinbase, prefix and extranonce included, is a transaction:
+    // consensus bounds it at max_tx_size.
+    if (raw.size() > max_tx_size) return std::nullopt;
 
     coinbase_parts parts;
     parts.prefix.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(head));

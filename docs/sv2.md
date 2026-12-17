@@ -402,11 +402,18 @@ is not sent again. One naming another channel, including the group channel, or
 a malformed one ends the attempt like any other invalid upstream message.
 
 `full-template` sets `DECLARE_TX_DATA` (specification section 6.2) on the JD
-connection. `coinbase-only` leaves that flag clear. The Mining connection does
-not negotiate extensions. After `SetupConnection.Success` on the first Job
-Declaration connection, and before any other Job Declaration message, the node
-sends `RequestExtensions` (extension 0x0001) asking for Requested Payout Outputs
-and, in `full-template`, BCH large templates.
+connection. `coinbase-only` leaves that flag clear. After `SetupConnection.Success`
+on the first Job Declaration connection, and before any other Job Declaration
+message, the node sends `RequestExtensions` (extension 0x0001) asking for
+Requested Payout Outputs and BCH large templates. Coinbase-only uses large
+templates for coinbase chunks (`0x0A`, `0x5052` `0x07`), not for the transaction
+list. The Mining connection asks for `0x4C54` before it opens the channel, so a
+coinbase above 65,535 bytes can be sent as `0x06`. A pool that does not answer
+by the response deadline gets the channel opened without `0x4C54`. The whole
+coinbase, prefix and extranonce included, is at most `max_tx_size` (1,000,000
+bytes). The node's own Mining Server does not negotiate `0x4C54` with its
+miners, so an extended channel whose coinbase suffix is above 65,535 bytes gets
+no new job and keeps its previous one.
 The identifier is `requested_payout_outputs_extension` (`0x5052`), an
 experimental identifier that is not in the SV2 extension registry. sv2-spec
 PR #249 proposed the extension as `0x0004` and was closed; changing the
@@ -431,7 +438,7 @@ extension on:
   least one.
 
 The extension's frames have the channel bit clear and are ignored until it is
-negotiated. Coinbase-only does not ask for it: it sends no transaction list.
+negotiated. Coinbase-only asks for it as well, and still sends no transaction list.
 
 `RequestExtensions.Success` that includes the identifier turns the extension
 on for every later declaration. `RequestExtensions.Error` with an empty

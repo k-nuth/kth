@@ -50,6 +50,8 @@ struct jd_declaration {
     // BCH large templates (0x4C54), negotiated on the JDS connection. Ignored
     // once a declaration is in flight, like use_payout_outputs.
     void use_large_templates(bool enabled);
+    // 0x4C54 on the upstream Mining connection. Required before 0x06 chunks.
+    void use_mining_large_templates(bool enabled);
     [[nodiscard]] bool pending() const;
     [[nodiscard]] std::optional<mining::declared_work> const& work() const;
     // The template last given to start(), kept across a refusal so fallback
@@ -86,6 +88,9 @@ private:
     [[nodiscard]] result accept_payout(request_payout_outputs_success const& success);
     [[nodiscard]] result refuse_payout(request_payout_outputs_error const& error);
     [[nodiscard]] bool retired(uint32_t id) const;
+    [[nodiscard]] result append_chunk(data_chunk& stored, size_t& count, data_chunk chunk);
+    [[nodiscard]] size_t chunk_limit() const;
+    void clear_chunks();
 
     // One id per replaced declaration. A handful of tip changes can outrun a
     // reply; an id older than this is treated as one this client never sent.
@@ -96,6 +101,11 @@ private:
     bool has_template_ = false;
     bool payout_outputs_ = false;
     bool large_templates_ = false;
+    bool mining_large_templates_ = false;
+    data_chunk allocation_chunks_;
+    data_chunk payout_chunks_;
+    size_t allocation_chunk_count_ = 0;
+    size_t payout_chunk_count_ = 0;
     bool restart_ = false;
     state state_ = state::idle;
     uint32_t request_id_ = 0;

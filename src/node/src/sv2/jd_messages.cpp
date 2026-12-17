@@ -18,6 +18,19 @@ expect<Message> complete(byte_reader& source, Message message) {
     return message;
 }
 
+// A chunk frame has to carry bytes. An empty one is a protocol error.
+expect<void> write_nonempty_b0_16m(byte_writer& sink, byte_span value) {
+    if (value.empty()) return std::unexpected(error::operation_failed);
+    return write_bytes_u24(sink, value);
+}
+
+expect<data_chunk> read_nonempty_b0_16m(byte_reader& source) {
+    auto const bytes = read_bytes_u24(source);
+    if ( ! bytes) return std::unexpected(bytes.error());
+    if (bytes->empty()) return std::unexpected(error::operation_failed);
+    return data_chunk(bytes->begin(), bytes->end());
+}
+
 expect<void> write_hash_seq_u16(byte_writer& sink, std::vector<hash_digest> const& items) {
     if (items.size() > b0_64k_max) return std::unexpected(error::operation_failed);
     if (auto r = sink.write_little_endian<uint16_t>(static_cast<uint16_t>(items.size())); ! r) return r;
@@ -532,6 +545,46 @@ expect<provide_missing_transactions_positions> provide_missing_transactions_posi
     auto positions = read_u32_seq_u16(source);
     if ( ! positions) return std::unexpected(positions.error());
     return complete(source, provide_missing_transactions_positions{*request_id, std::move(*positions)});
+}
+
+expect<void> declare_mining_job_coinbase_suffix::to_data(byte_writer& sink) const {
+    if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;
+    return write_nonempty_b0_16m(sink, chunk);
+}
+
+expect<declare_mining_job_coinbase_suffix> declare_mining_job_coinbase_suffix::from_data(byte_reader& source) {
+    auto const request_id = source.read_little_endian<uint32_t>();
+    if ( ! request_id) return std::unexpected(request_id.error());
+    auto chunk = read_nonempty_b0_16m(source);
+    if ( ! chunk) return std::unexpected(chunk.error());
+    return complete(source, declare_mining_job_coinbase_suffix{*request_id, std::move(*chunk)});
+}
+
+expect<void> allocate_mining_job_token_coinbase_outputs::to_data(byte_writer& sink) const {
+    if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;
+    return write_nonempty_b0_16m(sink, chunk);
+}
+
+expect<allocate_mining_job_token_coinbase_outputs> allocate_mining_job_token_coinbase_outputs::from_data(
+    byte_reader& source) {
+    auto const request_id = source.read_little_endian<uint32_t>();
+    if ( ! request_id) return std::unexpected(request_id.error());
+    auto chunk = read_nonempty_b0_16m(source);
+    if ( ! chunk) return std::unexpected(chunk.error());
+    return complete(source, allocate_mining_job_token_coinbase_outputs{*request_id, std::move(*chunk)});
+}
+
+expect<void> payout_outputs_chunk::to_data(byte_writer& sink) const {
+    if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;
+    return write_nonempty_b0_16m(sink, chunk);
+}
+
+expect<payout_outputs_chunk> payout_outputs_chunk::from_data(byte_reader& source) {
+    auto const request_id = source.read_little_endian<uint32_t>();
+    if ( ! request_id) return std::unexpected(request_id.error());
+    auto chunk = read_nonempty_b0_16m(source);
+    if ( ! chunk) return std::unexpected(chunk.error());
+    return complete(source, payout_outputs_chunk{*request_id, std::move(*chunk)});
 }
 
 expect<void> set_custom_mining_job_error::to_data(byte_writer& sink) const {

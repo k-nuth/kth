@@ -15,6 +15,18 @@ namespace {
 
 constexpr size_t b0_32_max = 32;
 
+expect<void> write_nonempty_b0_16m(byte_writer& sink, byte_span value) {
+    if (value.empty()) return std::unexpected(error::operation_failed);
+    return write_bytes_u24(sink, value);
+}
+
+expect<data_chunk> read_nonempty_b0_16m(byte_reader& source) {
+    auto const bytes = read_bytes_u24(source);
+    if ( ! bytes) return std::unexpected(bytes.error());
+    if (bytes->empty()) return std::unexpected(error::operation_failed);
+    return data_chunk(bytes->begin(), bytes->end());
+}
+
 expect<void> write_f32(byte_writer& sink, float value) {
     return sink.write_little_endian<uint32_t>(std::bit_cast<uint32_t>(value));
 }
@@ -520,6 +532,42 @@ expect<set_group_channel> set_group_channel::from_data(byte_reader& source) {
     auto channel_ids = read_u32_seq_u16(source);
     if ( ! channel_ids) return std::unexpected(channel_ids.error());
     return set_group_channel{*group_channel_id, std::move(*channel_ids)};
+}
+
+expect<void> set_custom_mining_job_coinbase_outputs::to_data(byte_writer& sink) const {
+    if (auto r = sink.write_little_endian<uint32_t>(channel_id); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;
+    return write_nonempty_b0_16m(sink, chunk);
+}
+
+expect<set_custom_mining_job_coinbase_outputs> set_custom_mining_job_coinbase_outputs::from_data(
+    byte_reader& source) {
+    auto const channel_id = source.read_little_endian<uint32_t>();
+    if ( ! channel_id) return std::unexpected(channel_id.error());
+    auto const request_id = source.read_little_endian<uint32_t>();
+    if ( ! request_id) return std::unexpected(request_id.error());
+    auto chunk = read_nonempty_b0_16m(source);
+    if ( ! chunk) return std::unexpected(chunk.error());
+    if ( ! source.is_exhausted()) return std::unexpected(error::operation_failed);
+    return set_custom_mining_job_coinbase_outputs{*channel_id, *request_id, std::move(*chunk)};
+}
+
+expect<void> new_extended_mining_job_coinbase_suffix::to_data(byte_writer& sink) const {
+    if (auto r = sink.write_little_endian<uint32_t>(channel_id); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(job_id); ! r) return r;
+    return write_nonempty_b0_16m(sink, chunk);
+}
+
+expect<new_extended_mining_job_coinbase_suffix> new_extended_mining_job_coinbase_suffix::from_data(
+    byte_reader& source) {
+    auto const channel_id = source.read_little_endian<uint32_t>();
+    if ( ! channel_id) return std::unexpected(channel_id.error());
+    auto const job_id = source.read_little_endian<uint32_t>();
+    if ( ! job_id) return std::unexpected(job_id.error());
+    auto chunk = read_nonempty_b0_16m(source);
+    if ( ! chunk) return std::unexpected(chunk.error());
+    if ( ! source.is_exhausted()) return std::unexpected(error::operation_failed);
+    return new_extended_mining_job_coinbase_suffix{*channel_id, *job_id, std::move(*chunk)};
 }
 
 } // namespace kth::node::sv2

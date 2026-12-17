@@ -373,6 +373,9 @@ struct client_fixture : io_driver {
 
     open_extended_mining_channel open() {
         pool.send(setup_connection_success{2, mining_flag_requires_extended_channels});
+        auto const extensions = pool.receive<request_extensions>();
+        REQUIRE(extensions.requested_extensions == std::vector<uint16_t>{large_templates_extension});
+        pool.send(request_extensions_success{extensions.request_id, {large_templates_extension}});
         auto const request = pool.receive<open_extended_mining_channel>();
         REQUIRE(request.user_identity == "account.worker");
         REQUIRE(request.min_extranonce_size == jd_session::min_extranonce_size);
@@ -783,10 +786,10 @@ void send_encrypted(io_driver& driver, ::asio::ip::tcp::socket& socket,
     driver.write(socket, data_chunk(bytes->end() - 1, bytes->end()));
 }
 
-// Full-template also asks for BCH large templates; coinbase-only has no list to page.
-std::vector<uint16_t> requested_extensions(bool full_template) {
-    if (full_template) return {requested_payout_outputs_extension, large_templates_extension};
-    return {requested_payout_outputs_extension};
+// Both modes ask for payout outputs and for 0x4C54. Coinbase-only uses 0x4C54
+// for coinbase chunks, not for the transaction list.
+std::vector<uint16_t> requested_extensions(bool /*full_template*/) {
+    return {requested_payout_outputs_extension, large_templates_extension};
 }
 
 void answer_extensions(client_fixture& fixture, bool grant, bool full_template = true) {

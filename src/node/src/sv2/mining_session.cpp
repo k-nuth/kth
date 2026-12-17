@@ -12,7 +12,10 @@
 #include <kth/domain/chain/output.hpp>
 #include <kth/node/sv2/connection.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
+#include <kth/node/sv2/primitives.hpp>
 #include <kth/node/sv2/template_provider.hpp>
+
+#include <spdlog/spdlog.h>
 
 namespace kth::node::sv2 {
 
@@ -23,12 +26,16 @@ constexpr uint16_t protocol_version = 2;
 template <typename Message>
 uint16_t channel_extension() {
     // SetupConnection messages are shared with Template Distribution and do
-    // not carry the Mining Protocol channel_message constant.
+    // not carry the Mining Protocol channel_message constant. An extension
+    // message adds its id under that bit.
+    uint16_t value = 0;
+    if constexpr (requires { Message::extension_id; }) value = Message::extension_id;
     if constexpr (requires { Message::channel_message; }) {
-        return Message::channel_message ? message_header::channel_msg_flag : 0;
-    } else {
-        return 0;
+        if (Message::channel_message) {
+            value = static_cast<uint16_t>(value | message_header::channel_msg_flag);
+        }
     }
+    return value;
 }
 
 template <typename Message>
@@ -114,6 +121,14 @@ data_chunk mining_session::job_frames(mining::work_job const& job) const {
         message.version_rolling_allowed = job.version_rolling_allowed;
         message.merkle_path = job.merkle_path;
         message.coinbase_tx_prefix = job.coinbase_tx_prefix;
+        // Downstream miners do not negotiate 0x4C54 with this server, so a
+        // suffix above one B0_64K field can not reach an Extended Channel.
+        // Standard Channels still get the job: they receive only the root.
+        if (job.coinbase_tx_suffix.size() > b0_64k_max) {
+            spdlog::warn("[sv2 mining] Coinbase suffix of {} bytes does not fit an extended job; channel {} keeps its previous job",
+                job.coinbase_tx_suffix.size(), job.channel_id);
+            return bytes;
+        }
         message.coinbase_tx_suffix = job.coinbase_tx_suffix;
         append_frame(bytes, message);
     } else {

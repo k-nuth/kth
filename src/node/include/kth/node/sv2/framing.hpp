@@ -25,6 +25,10 @@ namespace kth::node::sv2 {
 // writes. Used by the frame header (msg_length) and the B0_16M length prefix.
 constexpr uint32_t u24_max = 0xffffffu;
 
+// BCH large templates ("LT"). Experimental, not in the SV2 extension registry.
+// The channel bit is separate: Mining messages of this extension go out as 0xCC54.
+inline constexpr uint16_t large_templates_extension = 0x4C54;
+
 [[nodiscard]]
 expect<void> write_u24(byte_writer& sink, uint32_t value);
 
