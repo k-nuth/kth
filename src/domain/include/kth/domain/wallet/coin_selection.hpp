@@ -272,7 +272,9 @@ create_token_split_tx_template(
 //   - amount_to_send: the amount to send (0 = send all)
 //   - destination_address: where to send the BCH
 //   - change_addresses: one or more addresses for change outputs
-//   - change_ratios: how to split change across change_addresses (must sum to 1.0)
+//   - change_ratios: how to split change across change_addresses (must sum to 1.0).
+//     A sum inside the 0.001 tolerance whose truncated shares still exceed
+//     the change returns invalid_change, instead of a wrapped output.
 //   - selection_algo: which UTXO ordering to use
 //
 // Returns: (transaction, selected_utxo_indices, output_addresses, output_amounts)

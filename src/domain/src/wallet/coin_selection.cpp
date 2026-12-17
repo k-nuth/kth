@@ -832,7 +832,12 @@ create_tx_template(
             for (size_t i = 0; i < change_addresses.size(); ++i) {
                 uint64_t change_amount = uint64_t(total_change * change_ratios[i]);
                 // Assign truncation remainder to the last change output.
+                // Ratios may sum to 1.001, so the earlier shares can already
+                // exceed total_change. The subtraction would wrap.
                 if (i == change_addresses.size() - 1) {
+                    if (accumulated > total_change) {
+                        return std::unexpected(error::invalid_change);
+                    }
                     change_amount = total_change - accumulated;
                 }
                 // Skip sub-dust change outputs (absorbed as fee).
