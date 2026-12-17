@@ -76,6 +76,11 @@ std::optional<int64_t> params_int(std::string_view params_json, size_t index,
 // present but not a JSON boolean, so the handler can report invalid params.
 std::optional<bool> params_bool(std::string_view params_json, size_t index, bool fallback);
 
+// Whether the params are omitted or an empty array, the only forms a method
+// that takes no arguments accepts. Anything else, null and an object
+// included, is invalid params for such a method.
+bool params_empty(std::string_view params_json);
+
 // Build the response envelopes. `result_raw` / `id_raw` are already-serialized
 // JSON fragments and are emitted verbatim.
 std::string build_success(std::string_view id_raw, std::string_view result_raw);

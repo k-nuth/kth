@@ -403,6 +403,26 @@ if(KTH_WITH_SV2 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     include/kth/node/sv2/template_provider.hpp)
 endif()
 
+# ZeroMQ block and transaction notifications. An optional feature: built only
+# when asked for (docs/optional-features.md).
+if(KTH_WITH_ZMQ AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+  target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_WITH_ZMQ)
+  target_sources(${PROJECT_NAME} PRIVATE
+    src/zmq/zmtp.cpp
+    src/zmq/notifications.cpp
+    src/zmq/publisher.cpp
+    include/kth/node/zmq/feature.hpp
+    include/kth/node/zmq/zmtp.hpp
+    include/kth/node/zmq/notifications.hpp
+    include/kth/node/zmq/publisher.hpp)
+  # getzmqnotifications, in a build with the JSON-RPC server.
+  if(KTH_WITH_RPC)
+    target_sources(${PROJECT_NAME} PRIVATE
+      src/zmq/rpc.cpp
+      include/kth/node/zmq/rpc.hpp)
+  endif()
+endif()
+
 # Serving compact block filters to light wallets (Neutrino, BIP157/158). An
 # optional feature: built only when asked for (docs/optional-features.md).
 if(KTH_WITH_NEUTRINO AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
@@ -635,6 +655,21 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(kth_node_sv2_test PRIVATE Catch2::Catch2WithMain)
   endif()
 
+  if(KTH_WITH_ZMQ AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    add_executable(kth_node_zmq_test
+      test/zmq_zmtp.cpp
+      test/zmq_configuration.cpp
+      test/zmq_publisher.cpp
+      test/zmq_chain_events.cpp
+      test/zmq_full_node.cpp)
+    target_include_directories(kth_node_zmq_test PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>)
+    target_link_libraries(kth_node_zmq_test PUBLIC ${PROJECT_NAME})
+    target_link_libraries(kth_node_zmq_test PRIVATE Catch2::Catch2WithMain)
+    # The cases that start a node run in a child process of this binary.
+    target_compile_definitions(kth_node_zmq_test PRIVATE
+      KTH_NODE_TEST_BINARY="$<TARGET_FILE:kth_node_zmq_test>")
+  endif()
+
   include(CTest)
   kth_register_tests(kth_node_test TIMEOUT 600)
   if(TARGET kth_node_sv2_test)
@@ -648,6 +683,9 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
   endif()
   if(TARGET kth_node_socks5_test)
     kth_register_tests(kth_node_socks5_test TIMEOUT 600)
+  endif()
+  if(TARGET kth_node_zmq_test)
+    kth_register_tests(kth_node_zmq_test TIMEOUT 600)
   endif()
 
   # README C++ snippet checks disabled: v1.0 switched the public API

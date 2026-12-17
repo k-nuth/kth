@@ -297,6 +297,26 @@ std::optional<bool> params_bool(std::string_view params_json, size_t index, bool
     return fallback;
 }
 
+bool params_empty(std::string_view params_json) {
+    if (params_json.empty()) {
+        return true;
+    }
+
+    simdjson::ondemand::parser parser;
+    simdjson::padded_string padded(params_json);
+    simdjson::ondemand::document document;
+    simdjson::ondemand::array args;
+    if (parser.iterate(padded).get(document) != simdjson::SUCCESS ||
+        document.get_array().get(args) != simdjson::SUCCESS) {
+        return false;
+    }
+    for (auto element : args) {
+        (void)element;
+        return false;
+    }
+    return true;
+}
+
 std::string build_success(std::string_view id_raw, std::string_view result_raw) {
     writer w;
     w.begin_object();
