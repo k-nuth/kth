@@ -155,11 +155,19 @@ struct KD_API internal_database_basis {
     constexpr static char block_header_by_hash_db_name[] = "block_header_by_hash";
     constexpr static char db_properties_name[] = "properties";
     constexpr static char rejected_blocks_name[] = "rejected_blocks";
+    // The first byte of the value of a rejection.
+    constexpr static uint8_t rejection_without_rules = 1;
+    constexpr static uint8_t rejection_with_rules = 2;
 
     /// Durable contextual rejection identities, independent of the active height table.
-    [[nodiscard]] std::expected<std::vector<hash_digest>, result_code> rejected_blocks() const;
+    /// A rejection is a verdict under some consensus rules, named by `rules`, a
+    /// digest of them: only the blocks rejected under `rules` are returned.
+    /// One recorded under other rules, or by a version that did not record the
+    /// rules, stays in the table and is not a verdict here.
+    [[nodiscard]] std::expected<std::vector<hash_digest>, result_code> rejected_blocks(hash_digest const& rules) const;
 #if ! defined(KTH_DB_READONLY)
-    [[nodiscard]] result_code record_rejected_block(hash_digest const& hash);
+    /// Replaces what the table had for `hash`.
+    [[nodiscard]] result_code record_rejected_block(hash_digest const& hash, hash_digest const& rules);
 #endif
 
     internal_database_basis(path const& db_dir, db_mode_type mode, uint32_t reorg_pool_limit, uint64_t db_max_size, bool safe_mode, bool nocow = false);

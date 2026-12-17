@@ -62,6 +62,16 @@ class BaseSignatureChecker {
 public:
     virtual bool VerifySignature(const ByteView &vchSig, const CPubKey &vchPubKey, const uint256 &sighash) const;
 
+    /** Verify an atomic registry-scheme signature (secp256k1 or PQ scheme) over
+     *  a raw 32-byte digest; `vchPubKey` is the on-chain prefixed public key. */
+    virtual bool VerifySchemeSignature(const ByteView &vchSig, const ByteView &vchPubKey, const uint256 &sighash) const;
+
+    /** Verify an atomic or compound signature body (no trailing hashtype byte)
+     *  against `vchPubKey` over `sighash`, dispatching registry schemes when
+     *  SCRIPT_ENABLE_SIG_SCHEMES is set. */
+    bool VerifySigForKey(const ByteView &sigBody, const ByteView &vchPubKey,
+                         const uint256 &sighash, uint32_t flags) const;
+
     virtual bool CheckSig(const ByteView &vchSigIn, const std::vector<uint8_t> &vchPubKey,
                           const ByteView &scriptCode, uint32_t flags, size_t *pnBytesHashed) const {
         return false;

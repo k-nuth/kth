@@ -1,0 +1,312 @@
+Auditable unified diff of all BCHN modifications applied to the vendored
+upstream pq-code-package/slhdsa-c sources.
+
+Upstream repository: https://github.com/pq-code-package/slhdsa-c
+Upstream commit:     dbfe42e6b0268ba31d568166550ee5bffa3be67d
+
+Summary of changes:
+  1. plat_local.h: add slh_cleanse() volatile zeroizer for secret buffers.
+  2. sha2_api.h, sha2_256.c: add atomic sha2_256_set_transform() hook for BCHN's
+     SHA256Transform (with byte-wise BE helpers, st[8] cleansing, comment fix).
+  3. slh_dsa.c, slh_sha2.c: fix 32-byte uninitialized stack read in sha2_256_chain(),
+     cleanse keygen/signing secret stack buffers (zero verify overhead), drop dup assign.
+  4. slh_var.h: remove dead slh_do_sign() prototype.
+
+Verification against pristine upstream commit dbfe42e6b0268ba31d568166550ee5bffa3be67d:
+  git apply --check BCHN-CHANGES.patch          # in upstream checkout
+  git apply --check --reverse --directory=src/slhdsa src/slhdsa/BCHN-CHANGES.patch
+
+diff --git a/plat_local.h b/plat_local.h
+index d911eecd2..798b52005 100644
+--- a/plat_local.h
++++ b/plat_local.h
+@@ -274,6 +274,17 @@ static SLH_INLINE uint64_t rev8_be64(uint64_t x)
+     v[7] = x;
+   }
+ 
++  /* Best-effort non-elidable zeroization for secret key / seed stack buffers. */
++  static SLH_INLINE void slh_cleanse(void *ptr, size_t len)
++  {
++    volatile uint8_t *p = (volatile uint8_t *)ptr;
++    while (len > 0)
++    {
++      *p++ = 0;
++      len--;
++    }
++  }
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/sha2_256.c b/sha2_256.c
+index 0cf0cf570..92132179d 100644
+--- a/sha2_256.c
++++ b/sha2_256.c
+@@ -13,6 +13,26 @@
+ uint64_t sha2_256_compress_count = 0; /* instrumentation */
+ #endif
+ 
++#if defined(__GNUC__) || defined(__clang__)
++static sha2_256_transform_fn g_sha2_256_transform = NULL;
++#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
++#include <stdatomic.h>
++static _Atomic sha2_256_transform_fn g_sha2_256_transform = NULL;
++#else
++static sha2_256_transform_fn g_sha2_256_transform = NULL;
++#endif
++
++void sha2_256_set_transform(sha2_256_transform_fn fn)
++{
++#if defined(__GNUC__) || defined(__clang__)
++  __atomic_store_n(&g_sha2_256_transform, fn, __ATOMIC_RELEASE);
++#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
++  atomic_store_explicit(&g_sha2_256_transform, fn, memory_order_release);
++#else
++  g_sha2_256_transform = fn;
++#endif
++}
++
+ /* processing step, sets "d" and "h" as a function of all 8 inputs */
+ /* and message schedule "mi", round constant "ki" */
+ #define STEP_SHA256_R(a, b, c, d, e, f, g, h, mi, ki) \
+@@ -33,6 +53,43 @@ uint64_t sha2_256_compress_count = 0; /* instrumentation */
+ 
+ void sha2_256_compress(void *v)
+ {
++#if defined(__GNUC__) || defined(__clang__)
++  sha2_256_transform_fn transform =
++      __atomic_load_n(&g_sha2_256_transform, __ATOMIC_ACQUIRE);
++#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
++  sha2_256_transform_fn transform =
++      atomic_load_explicit(&g_sha2_256_transform, memory_order_acquire);
++#else
++  sha2_256_transform_fn transform = g_sha2_256_transform;
++#endif
++  if (transform != NULL)
++  {
++    uint8_t *vp = (uint8_t *)v;
++    uint32_t st[8];
++#ifdef SLH_EXPERIMENTAL
++    sha2_256_compress_count++; /* instrumentation */
++#endif
++    st[0] = get32u_be(vp + 0);
++    st[1] = get32u_be(vp + 4);
++    st[2] = get32u_be(vp + 8);
++    st[3] = get32u_be(vp + 12);
++    st[4] = get32u_be(vp + 16);
++    st[5] = get32u_be(vp + 20);
++    st[6] = get32u_be(vp + 24);
++    st[7] = get32u_be(vp + 28);
++    transform(st, vp + 32);
++    put32u_be(vp + 0, st[0]);
++    put32u_be(vp + 4, st[1]);
++    put32u_be(vp + 8, st[2]);
++    put32u_be(vp + 12, st[3]);
++    put32u_be(vp + 16, st[4]);
++    put32u_be(vp + 20, st[5]);
++    put32u_be(vp + 24, st[6]);
++    put32u_be(vp + 28, st[7]);
++    slh_cleanse(st, sizeof(st));
++    return;
++  }
++
+   /* 4.2.2 SHA-224 and SHA-256 Constants */
+ 
+   const uint32_t ck[64] = {
+diff --git a/sha2_api.h b/sha2_api.h
+index 1128e591f..8dff7c586 100644
+--- a/sha2_api.h
++++ b/sha2_api.h
+@@ -75,7 +75,7 @@ extern "C"
+   void sha2_512_update(sha2_512_t *sha, const uint8_t *m, size_t m_sz);
+ #define sha2_384_update(sha, m, m_sz) sha2_512_update(sha, m, m_sz)
+ 
+-  /* shaNNN_final(var, h): Finalize hash to "h", and clear the state. */
++  /* shaNNN_final(var, h): Finalize hash to "h". */
+   void sha2_256_final_len(sha2_256_t *sha, uint8_t *h, size_t hlen);
+ #define sha2_256_final(sha, h) sha2_256_final_len(sha, h, 32)
+ #define sha2_224_final(sha, h) sha2_256_final_len(sha, h, 28)
+@@ -95,6 +95,12 @@ extern "C"
+   void sha2_256_compress(void *v);
+   void sha2_512_compress(void *v);
+ 
++  /* Optional BCHN accelerator hook: single-block SHA-256 compression taking
++   * 8 state words in host byte order and a 64-byte message block. Must only
++   * be set before concurrent calls begin (e.g. static init). */
++  typedef void (*sha2_256_transform_fn)(uint32_t state[8], const uint8_t block[64]);
++  void sha2_256_set_transform(sha2_256_transform_fn fn);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/slh_dsa.c b/slh_dsa.c
+index 3b415d7f0..b3677e728 100644
+--- a/slh_dsa.c
++++ b/slh_dsa.c
+@@ -502,6 +502,7 @@ int slh_keygen_internal(uint8_t *sk, uint8_t *pk, const uint8_t *sk_seed,
+   SLH_CT_TESTING_DECLASSIFY(pk, 2 * n);
+ 
+   memcpy(sk + 3 * n, pk + n, n); /* PK.root in sk */
++  slh_cleanse(&var, sizeof(var));
+ 
+   return 0;
+ }
+@@ -520,7 +521,7 @@ int slh_keygen(uint8_t *sk, uint8_t *pk, int (*rbg)(uint8_t *x, size_t xlen),
+   if (rbg(sk, 3 * n) != 0)
+   {
+     /* Zeroize sk */
+-    memset(sk, 0x00, 4 * n);
++    slh_cleanse(sk, 4 * n);
+     return -1;
+   }
+   memcpy(pk, sk + 2 * n, n);        /* PK.seed */
+@@ -537,6 +538,7 @@ int slh_keygen(uint8_t *sk, uint8_t *pk, int (*rbg)(uint8_t *x, size_t xlen),
+   /* fill pk_root */
+   memcpy(sk + 3 * n, pk_root, n);
+   memcpy(pk + n, pk_root, n);
++  slh_cleanse(&var, sizeof(var));
+   return 0;
+ }
+ 
+@@ -641,6 +643,7 @@ size_t slh_sign_internal(uint8_t *sig, const uint8_t *m, size_t m_sz,
+ 
+   /* create FORS and HT signature parts */
+   sig_sz += slh_sign_digest(&var, sig + sig_sz, digest);
++  slh_cleanse(&var, sizeof(var));
+ 
+   return sig_sz;
+ }
+@@ -690,6 +693,7 @@ size_t slh_sign(uint8_t *sig, const uint8_t *m, size_t m_sz, const uint8_t *ctx,
+ 
+   /* create FORS and HT signature parts */
+   sig_sz += slh_sign_digest(&var, sig + sig_sz, digest);
++  slh_cleanse(&var, sizeof(var));
+ 
+   return sig_sz;
+ }
+diff --git a/slh_sha2.c b/slh_sha2.c
+index a6aa9ad87..b3fd1fd02 100644
+--- a/slh_sha2.c
++++ b/slh_sha2.c
+@@ -167,6 +167,7 @@ static void sha2_256_prf(slh_var_t *var, uint8_t *h)
+   sha2_256_final_pad(&sha2);
+   sha2_256_compress(sha2.s);
+   memcpy(h, sha2.s, n);
++  slh_cleanse(&sha2, sizeof(sha2));
+ }
+ 
+ /* Cat 1: PRFmsg(SK.prf, opt_rand, M) = */
+@@ -214,6 +215,9 @@ static void sha2_256_prf_msg(slh_var_t *var, uint8_t *h,
+   sha2_256_update(&sha2, pad, 64);
+   sha2_256_update(&sha2, buf, 32);
+   sha2_256_final_len(&sha2, h, n);
++  slh_cleanse(pad, sizeof(pad));
++  slh_cleanse(buf, sizeof(buf));
++  slh_cleanse(&sha2, sizeof(sha2));
+ }
+ 
+ /* Cat 3, 5: PRFmsg(SK.prf, opt_rand, M) = */
+@@ -261,6 +265,9 @@ static void sha2_512_prf_msg(slh_var_t *var, uint8_t *h,
+   sha2_512_update(&sha2, pad, 128);
+   sha2_512_update(&sha2, buf, 64);
+   sha2_512_final_len(&sha2, h, n);
++  slh_cleanse(pad, sizeof(pad));
++  slh_cleanse(buf, sizeof(buf));
++  slh_cleanse(&sha2, sizeof(sha2));
+ }
+ 
+ /* Cat 1: T_l(PK.seed, ADRS, M1 ) = */
+@@ -340,8 +347,6 @@ static void sha2_mk_var(slh_var_t *var, const uint8_t *pk, const uint8_t *sk,
+ {
+   uint8_t buf[128 - 24];
+   size_t n = prm->n;
+-  var->prm = prm;
+-
+   var->prm = prm; /* store fixed parameters */
+   if (sk != NULL)
+   {
+@@ -376,8 +381,8 @@ static void sha2_mk_var(slh_var_t *var, const uint8_t *pk, const uint8_t *sk,
+ /* === Chaining function used in WOTS+ */
+ /* Algorithm 5: chain(X, i, s, PK.seed, ADRS) */
+ 
+-static void sha2_256_chain(slh_var_t *var, uint8_t *tmp, const uint8_t *x,
+-                           uint32_t i, uint32_t s)
++static void sha2_256_chain_impl(slh_var_t *var, uint8_t *tmp, const uint8_t *x,
++                                uint32_t i, uint32_t s, int cleanse_secrets)
+ {
+   uint32_t j;
+   size_t n = var->prm->n;
+@@ -404,10 +409,14 @@ static void sha2_256_chain(slh_var_t *var, uint8_t *tmp, const uint8_t *x,
+   {
+     /* just one hash */
+     sha2_256_final_len(&sha2, tmp, n);
++    if (cleanse_secrets)
++    {
++      slh_cleanse(&sha2, sizeof(sha2));
++    }
+     return;
+   }
+   sha2_256_final_pad(&sha2);
+-  memcpy(sp, sha2.s, sizeof(sp));
++  memcpy(sp, sha2.s, 32 + 64); /* copy only initialized state (32 B) + block (64 B) */
+   sha2_256_compress(sp);
+ 
+   /* iteration */
+@@ -422,6 +431,17 @@ static void sha2_256_chain(slh_var_t *var, uint8_t *tmp, const uint8_t *x,
+ 
+   /* final output */
+   memcpy(tmp, sp, n);
++  if (cleanse_secrets)
++  {
++    slh_cleanse(&sha2, sizeof(sha2));
++    slh_cleanse(sp, sizeof(sp));
++  }
++}
++
++static void sha2_256_chain(slh_var_t *var, uint8_t *tmp, const uint8_t *x,
++                           uint32_t i, uint32_t s)
++{
++  sha2_256_chain_impl(var, tmp, x, i, s, 0);
+ }
+ 
+ /* Combination WOTS PRF + Chain */
+@@ -436,7 +456,7 @@ static void sha2_256_wots_chain(slh_var_t *var, uint8_t *tmp, uint32_t s)
+   /* chain */
+   adrs_set_type(var, ADRS_WOTS_HASH);
+   adrs_set_tree_index(var, 0);
+-  sha2_256_chain(var, tmp, tmp, 0, s);
++  sha2_256_chain_impl(var, tmp, tmp, 0, s, 1);
+ }
+ 
+ /* Combination FORS PRF + F (if s == 1) */
+@@ -451,8 +471,14 @@ static void sha2_256_fors_hash(slh_var_t *var, uint8_t *tmp, uint32_t s)
+   /* hash it again */
+   if (s == 1)
+   {
++    sha2_256_t sha2;
++    size_t n = var->prm->n;
+     adrs_set_type(var, ADRS_FORS_TREE);
+-    sha2_256_f(var, tmp, tmp);
++    sha2_256_copy(&sha2, &var->sha2_256_pk_seed);
++    sha2_256_adrsc(&sha2, var);
++    sha2_256_update(&sha2, tmp, n);
++    sha2_256_final_len(&sha2, tmp, n);
++    slh_cleanse(&sha2, sizeof(sha2));
+   }
+ }
+ 
+diff --git a/slh_var.h b/slh_var.h
+index 3be27a4e8..d16a69db1 100644
+--- a/slh_var.h
++++ b/slh_var.h
+@@ -52,10 +52,5 @@ struct slh_var_s
+   sha2_512_t sha2_512_pk_seed;
+ };
+ 
+-/* === Lower-level functions */
+-
+-/* Core signing function (of a randomized digest) with initialized context. */
+-size_t slh_do_sign(slh_var_t *var, uint8_t *sig, const uint8_t *digest);
+-
+ /* _SLH_VAR_H_ */
+ #endif

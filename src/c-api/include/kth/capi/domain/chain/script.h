@@ -11,6 +11,7 @@
 #include <kth/capi/visibility.h>
 #include <kth/capi/chain/script_flags.h>
 #include <kth/capi/chain/script_pattern.h>
+#include <kth/capi/domain/chain/sighash_cache.h>
 #include <kth/capi/wallet/primitives.h>
 
 #ifdef __cplusplus
@@ -282,6 +283,24 @@ kth_error_code_t kth_domain_chain_script_verify(kth_transaction_const_t tx, uint
 
 KTH_EXPORT
 kth_error_code_t kth_domain_chain_script_verify_simple(kth_transaction_const_t tx, uint32_t input, kth_script_flags_t flags);
+
+/** @param shared Borrowed input; may be NULL. Used during the call; ownership of `shared` stays with the caller. */
+KTH_EXPORT
+kth_hash_t kth_domain_chain_script_generate_signature_hash_with_cache(kth_transaction_const_t tx, uint32_t input_index, kth_script_const_t script_code, uint8_t sighash_type, kth_script_flags_t active_flags, uint64_t value, kth_sighash_cache_mut_t shared, kth_size_t* out_size);
+
+/**
+ * @param shared Borrowed input; may be NULL. Used during the call; ownership of `shared` stays with the caller.
+ * @param signature Borrowed input; must be non-null. Read during the call; ownership of `signature` stays with the caller.
+ */
+KTH_EXPORT
+kth_bool_t kth_domain_chain_script_check_signature_with_cache(kth_longhash_t const* signature, uint8_t sighash_type, uint8_t const* public_key, kth_size_t n, kth_script_const_t script_code, kth_transaction_const_t tx, uint32_t input_index, kth_script_flags_t active_flags, uint64_t value, kth_sighash_cache_mut_t shared, kth_size_t* out_size);
+
+/**
+ * @param shared Borrowed input; may be NULL. Used during the call; ownership of `shared` stays with the caller.
+ * @warning `signature` MUST point to a buffer of at least 64 bytes. Passing a shorter buffer is undefined behavior. Prefer the safe variant (without the `_unsafe` suffix) when your language can pass a pointer to `kth_longhash_t`.
+ */
+KTH_EXPORT
+kth_bool_t kth_domain_chain_script_check_signature_with_cache_unsafe(uint8_t const* signature, uint8_t sighash_type, uint8_t const* public_key, kth_size_t n, kth_script_const_t script_code, kth_transaction_const_t tx, uint32_t input_index, kth_script_flags_t active_flags, uint64_t value, kth_sighash_cache_mut_t shared, kth_size_t* out_size);
 
 #ifdef __cplusplus
 } // extern "C"

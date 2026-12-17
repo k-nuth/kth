@@ -20,6 +20,10 @@
 
 #include "gpu_backend.hpp"
 
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+#include "kernel_slhdsa.h"
+#endif
+
 namespace {
 
 constexpr NSUInteger metal_threadgroup = 64;
@@ -38,8 +42,22 @@ struct context {
     id<MTLBuffer> hash_b = nil;
     id<MTLBuffer> hash_flag = nil;
     std::size_t hash_capacity = 0;   // bytes of hash_a; hash_b holds half
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+    // SLH-DSA: the records and the verdicts of a part of a batch, twice, so
+    // that one part is laid out while the device verifies the one before.
+    id<MTLBuffer> slh_records[2] = {nil, nil};
+    id<MTLBuffer> slh_out[2] = {nil, nil};
+    size_t slh_capacity = 0;    // records of each part
+#endif
     bool busy = false;
 };
+
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+// A batch of SLH-DSA goes to the device in parts of this many signatures, 32 MB
+// of records each: a part is one command buffer, and a short one keeps the
+// device answering to whatever else draws on it.
+constexpr size_t slhdsa_part = 4096;
+#endif
 
 constexpr int context_count = 4;
 
@@ -52,6 +70,9 @@ struct state {
     id<MTLComputePipelineState> field_test = nil;
     id<MTLComputePipelineState> sha256d64 = nil;
     id<MTLComputePipelineState> merkle_level = nil;
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+    id<MTLComputePipelineState> slhdsa128s = nil;
+#endif
     id<MTLBuffer> g = nil;
     context ctx[context_count];
     std::mutex m;
@@ -80,6 +101,22 @@ bool reserve_hashes(state& s, context& c, std::size_t bytes) {
     c.hash_capacity = cap;
     return true;
 }
+
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+bool reserve_slhdsa(state& s, context& c, size_t records) {
+    if (records <= c.slh_capacity) return true;
+    size_t cap = c.slh_capacity ? c.slh_capacity : 256;
+    while (cap < records) cap *= 2;
+    c.slh_capacity = 0;
+    for (int slot = 0; slot < 2; ++slot) {
+        c.slh_records[slot] = [s.device newBufferWithLength:cap * SLH_RECORD_BYTES options:MTLResourceStorageModeShared];
+        c.slh_out[slot] = [s.device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+        if (c.slh_records[slot] == nil || c.slh_out[slot] == nil) return false;
+    }
+    c.slh_capacity = cap;
+    return true;
+}
+#endif
 
 context& acquire(state& s) {
     std::unique_lock<std::mutex> lock(s.m);
@@ -127,6 +164,10 @@ void init(state& st) {
         if (d64 != nil) st.sha256d64 = [dev newComputePipelineStateWithFunction:d64 error:&err];
         id<MTLFunction> lvl = [lib newFunctionWithName:@"merkle_level_kernel"];
         if (lvl != nil) st.merkle_level = [dev newComputePipelineStateWithFunction:lvl error:&err];
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+        id<MTLFunction> slh = [lib newFunctionWithName:@"slhdsa128s_kernel"];
+        if (slh != nil) st.slhdsa128s = [dev newComputePipelineStateWithFunction:slh error:&err];
+#endif
         st.queue = [dev newCommandQueue];
         if (st.queue == nil) return;
         st.g = [dev newBufferWithBytes:secp256k1_turbo::gpu::g_table_words() length:GPU_G_WORDS * sizeof(u32) options:MTLResourceStorageModeShared];
@@ -275,5 +316,58 @@ bool metal_merkle_root(std::uint8_t const* hashes, std::size_t n, std::uint8_t* 
     release(s, c);
     return ok;
 }
+
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+bool metal_slhdsa128s_verify(size_t n, slhdsa128s_fill_fn const& fill, uint8_t* out) {
+    state& s = get_state();
+    if (!s.ok || s.slhdsa128s == nil) return false;
+    if (n == 0) return true;
+    context& c = acquire(s);
+    bool ok = reserve_slhdsa(s, c, n < slhdsa_part ? n : slhdsa_part);
+    if (ok) @autoreleasepool {
+        NSUInteger tg = [s.slhdsa128s maxTotalThreadsPerThreadgroup];
+        if (tg > metal_threadgroup) tg = metal_threadgroup;
+        // The part the device is verifying, if any: its verdicts are taken
+        // once the next part is laid out and on its way.
+        id<MTLCommandBuffer> in_flight = nil;
+        size_t in_flight_begin = 0;
+        size_t in_flight_count = 0;
+        int in_flight_slot = 0;
+        auto const collect = [&] {
+            if (in_flight == nil) return;
+            [in_flight waitUntilCompleted];
+            if ([in_flight status] != MTLCommandBufferStatusCompleted) ok = false;
+            if (ok) std::memcpy(out + in_flight_begin, [c.slh_out[in_flight_slot] contents], in_flight_count);
+            in_flight = nil;
+        };
+        int slot = 0;
+        for (size_t begin = 0; begin < n && ok; begin += slhdsa_part) {
+            size_t const count = n - begin < slhdsa_part ? n - begin : slhdsa_part;
+            // The buffers are of the memory the device shares: the records
+            // are written where the kernel reads them.
+            fill(static_cast<uint8_t*>([c.slh_records[slot] contents]), begin, begin + count);
+            id<MTLCommandBuffer> cmd = [s.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:s.slhdsa128s];
+            [enc setBuffer:c.slh_records[slot] offset:0 atIndex:0];
+            [enc setBuffer:c.slh_out[slot] offset:0 atIndex:1];
+            u32 const nn = u32(count);
+            [enc setBytes:&nn length:sizeof(nn) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            collect();
+            in_flight = cmd;
+            in_flight_begin = begin;
+            in_flight_count = count;
+            in_flight_slot = slot;
+            slot ^= 1;
+        }
+        collect();
+    }
+    release(s, c);
+    return ok;
+}
+#endif
 
 } // namespace secp256k1_turbo::gpu

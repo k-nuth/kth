@@ -17,6 +17,9 @@
 #include <string>
 
 #include "gpu_backend.hpp"
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+#include "kernel_slhdsa.h"
+#endif
 
 namespace {
 
@@ -59,6 +62,27 @@ __global__ void sha256d_messages_kernel(u32 const* __restrict__ data, u64 const*
     if (i < n) gpu_sha256d_message(data, offsets[i], sizes[i], out + 8 * i);
 }
 
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+// One thread per signature. Every thread reads its own record and nothing is
+// shared, so the size of a block does not matter.
+__global__ void slhdsa128s_kernel(u32 const* __restrict__ records, std::uint8_t* __restrict__ out, u32 n) {
+    u32 const i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = std::uint8_t(gpu_slhdsa128s_verify_one(records + std::size_t(i) * SLH_RECORD_WORDS));
+}
+
+// A batch of SLH-DSA signatures goes to the device in parts of this many
+// records at most, about 130 MB each, and several of them are in flight at
+// once, each with its buffers and its stream: the host lays out one while the
+// device verifies the others. A thread of the device takes some milliseconds
+// for its 2,200 compressions however many run beside it, so the device is
+// only full with many of them in flight; the host buffers are pinned, so what
+// is in flight is not to grow with the batch. Measured on a batch of 1,048,576
+// (RTX 5070 Ti): 2 parts of 16,384 verify 2.3 million signatures a second, 4
+// parts 3.3 million, 4 parts of 32,768 3.4 million, 4 of 8,192 2.7 million.
+constexpr std::size_t slhdsa_part = 16384;
+constexpr int slhdsa_slots = 4;
+#endif
+
 // A batch goes to the device in chunks: the first is small, so the device
 // starts early; each next one is as large as all before it, up to
 // max_chunk, so a large batch takes few launches. Returns the end of the
@@ -75,6 +99,9 @@ std::size_t chunk_end(std::size_t begin, std::size_t n) {
 // for the previous one's last thread (with two streams a 16,384-signature
 // batch was 25% slower; more than four gained nothing).
 constexpr int stream_count = 4;
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+static_assert(slhdsa_slots <= stream_count);
+#endif
 
 // One set of buffers and streams; several of them let the batches of
 // several host threads overlap on the device.
@@ -106,6 +133,15 @@ struct context {
     unsigned char* h_msg_out = nullptr;
     std::size_t msg_data_capacity = 0;  // bytes
     std::size_t msg_capacity = 0;       // messages
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+    // SLH-DSA: records in and verdicts out, for each part in flight. The host
+    // buffers are pinned.
+    u32* d_slh_records[slhdsa_slots] = {};
+    std::uint8_t* d_slh_out[slhdsa_slots] = {};
+    std::uint8_t* h_slh_records[slhdsa_slots] = {};
+    std::uint8_t* h_slh_out[slhdsa_slots] = {};
+    std::size_t slh_capacity = 0;       // records of each part
+#endif
     bool busy = false;
 };
 
@@ -190,6 +226,31 @@ bool reserve_messages(context& c, std::size_t bytes, std::size_t messages) {
     return true;
 }
 
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+bool reserve_slhdsa(context& c, std::size_t records) {
+    if (records <= c.slh_capacity) return true;
+    std::size_t cap = c.slh_capacity ? c.slh_capacity : 256;
+    while (cap < records) cap *= 2;
+    for (int slot = 0; slot < slhdsa_slots; ++slot) {
+        if (c.d_slh_records[slot]) cudaFree(c.d_slh_records[slot]);
+        if (c.d_slh_out[slot]) cudaFree(c.d_slh_out[slot]);
+        if (c.h_slh_records[slot]) cudaFreeHost(c.h_slh_records[slot]);
+        if (c.h_slh_out[slot]) cudaFreeHost(c.h_slh_out[slot]);
+        c.d_slh_records[slot] = nullptr; c.d_slh_out[slot] = nullptr;
+        c.h_slh_records[slot] = nullptr; c.h_slh_out[slot] = nullptr;
+    }
+    c.slh_capacity = 0;
+    for (int slot = 0; slot < slhdsa_slots; ++slot) {
+        if (cudaMalloc(&c.d_slh_records[slot], cap * SLH_RECORD_BYTES) != cudaSuccess) return false;
+        if (cudaMalloc(&c.d_slh_out[slot], cap) != cudaSuccess) return false;
+        if (cudaHostAlloc(&c.h_slh_records[slot], cap * SLH_RECORD_BYTES, cudaHostAllocDefault) != cudaSuccess) return false;
+        if (cudaHostAlloc(&c.h_slh_out[slot], cap, cudaHostAllocDefault) != cudaSuccess) return false;
+    }
+    c.slh_capacity = cap;
+    return true;
+}
+#endif
+
 void init(state& st) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) { cudaGetLastError(); return; }
@@ -270,6 +331,51 @@ bool cuda_verify(std::size_t n, bool schnorr, fill_fn const& fill, std::uint8_t*
     release(s, c);
     return ok;
 }
+
+#if defined(KTH_SECP256K1_TURBO_HAVE_SLHDSA)
+bool cuda_slhdsa128s_verify(std::size_t n, slhdsa128s_fill_fn const& fill, std::uint8_t* out) {
+    state& s = get_state();
+    if (!s.ok) return false;
+    if (n == 0) return true;
+    context& c = acquire(s);
+    std::size_t const part = n < slhdsa_part ? n : slhdsa_part;
+    bool ok = reserve_slhdsa(c, part);
+    // The part each slot has in flight, if any.
+    std::size_t in_flight_begin[slhdsa_slots] = {};
+    std::size_t in_flight_count[slhdsa_slots] = {};
+    // Waits for the part of a slot and takes its verdicts. The stream is
+    // drained also after a failure, before the context is released.
+    auto const collect = [&](int slot) {
+        if (in_flight_count[slot] == 0) return;
+        if (cudaStreamSynchronize(c.streams[slot]) != cudaSuccess) ok = false;
+        if (ok) std::memcpy(out + in_flight_begin[slot], c.h_slh_out[slot], in_flight_count[slot]);
+        in_flight_count[slot] = 0;
+    };
+    int k = 0;
+    for (std::size_t begin = 0; ok && begin < n; ++k) {
+        int const slot = k % slhdsa_slots;
+        collect(slot);
+        if (!ok) break;
+        std::size_t const count = n - begin < part ? n - begin : part;
+        cudaStream_t const stream = c.streams[slot];
+        fill(c.h_slh_records[slot], begin, begin + count);
+        ok = cudaMemcpyAsync(c.d_slh_records[slot], c.h_slh_records[slot], count * SLH_RECORD_BYTES, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+        if (ok) {
+            u32 const blocks = u32((count + block_size - 1) / block_size);
+            slhdsa128s_kernel<<<blocks, block_size, 0, stream>>>(c.d_slh_records[slot], c.d_slh_out[slot], u32(count));
+            ok = cudaGetLastError() == cudaSuccess &&
+                 cudaMemcpyAsync(c.h_slh_out[slot], c.d_slh_out[slot], count, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+        }
+        // In flight even when a call failed: what was enqueued is waited for.
+        in_flight_begin[slot] = begin;
+        in_flight_count[slot] = count;
+        begin += count;
+    }
+    for (int slot = 0; slot < slhdsa_slots; ++slot) collect(slot);
+    release(s, c);
+    return ok;
+}
+#endif
 
 bool cuda_field_test(gpu_field_test_in const* in, std::size_t n, gpu_field_test_out* out) {
     state& s = get_state();

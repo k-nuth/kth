@@ -114,7 +114,8 @@ const infrastructure::config::checkpoint chipnet_bip34_active_checkpoint {
 enum class leibniz_t : uint64_t {};
 // Cantor includes CHIP-2025-03 Faster Blocks.
 enum class cantor_t : uint64_t {};
-enum class unnamed_t : uint64_t {}; //TODO(fernando): rename it
+// Peano would carry CHIP-2026-06 "Post-Quantum and Hybrid Signatures", a draft.
+enum class peano_t : uint64_t {};
 
 // constexpr size_t         bch_activation_height = 478559 //478558;     // 2017-Aug-01 HF
 // constexpr uint32_t       bch_daa_cw144_activation_time = 1510600000;  // 2017-Nov-13 HF
@@ -131,6 +132,10 @@ enum class unnamed_t : uint64_t {}; //TODO(fernando): rename it
 // constexpr galois_t       bch_galois_activation_time{1747310400};      // 2025-May-15 HF
 constexpr leibniz_t      bch_leibniz_activation_time{1778846400};        // 2026-May-15 HF
 constexpr cantor_t       bch_cantor_activation_time{1810382400};         // 2027-May-15 HF
+// Peano is proposed for 2028-May-15 (1842004800) and not scheduled: nothing is
+// locked in for it. A median time past, which is 32 bits wide, never reaches
+// this date.
+constexpr peano_t        bch_peano_activation_time{UINT64_MAX};          // 2028-May-15 HF, not scheduled
 
 // Block height at which CSV (BIP68, BIP112 and BIP113) becomes active
 constexpr size_t mainnet_csv_activation_height = 419329;

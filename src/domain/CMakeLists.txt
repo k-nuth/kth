@@ -496,6 +496,15 @@ if (KTH_WITH_NEUTRINO)
         include/kth/domain/message/get_compact_filters.hpp)
 endif()
 
+# Signatures of two schemes at once, secp256k1 and a post-quantum one
+# (CHIP-2026-06). An optional feature: built only when asked for
+# (docs/optional-features.md).
+if (KTH_WITH_HYBRID_SIGNATURES)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC KTH_WITH_HYBRID_SIGNATURES)
+    target_sources(${PROJECT_NAME} PRIVATE
+        include/kth/domain/machine/signature_schemes.hpp)
+endif()
+
 
 if (NOT ENABLE_SHARED)
     target_compile_definitions(${PROJECT_NAME} PUBLIC -DKD_STATIC)
@@ -744,6 +753,17 @@ if (ENABLE_TEST AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(kth_domain_neutrino_test PUBLIC ${PROJECT_NAME})
     target_link_libraries(kth_domain_neutrino_test PRIVATE Catch2::Catch2WithMain)
     kth_register_tests(kth_domain_neutrino_test)
+  endif()
+
+  if (KTH_WITH_HYBRID_SIGNATURES)
+    add_executable(kth_domain_hybrid_signatures_test
+        test/chain/hybrid_signatures_activation.cpp
+        test/machine/hybrid_signatures.cpp
+        test/machine/signature_schemes.cpp)
+    target_include_directories(kth_domain_hybrid_signatures_test PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/test>)
+    target_link_libraries(kth_domain_hybrid_signatures_test PUBLIC ${PROJECT_NAME})
+    target_link_libraries(kth_domain_hybrid_signatures_test PRIVATE Catch2::Catch2WithMain)
+    kth_register_tests(kth_domain_hybrid_signatures_test)
   endif()
 endif()
 

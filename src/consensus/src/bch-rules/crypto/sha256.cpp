@@ -864,6 +864,10 @@ CSHA256 &CSHA256::Reset() {
     return *this;
 }
 
+void SHA256Transform(uint32_t state[8], const uint8_t block[64]) {
+    Transform(state, block, 1);
+}
+
 void SHA256D64(uint8_t *out, const uint8_t *in, size_t blocks) {
     if (TransformD64_8way) {
         while (blocks >= 8) {

@@ -110,6 +110,17 @@ uint32_t kth_domain_chain_output_point_index(kth_output_point_const_t self);
 KTH_EXPORT
 uint64_t kth_domain_chain_output_point_checksum(kth_output_point_const_t self);
 
+/** @return Borrowed `kth_output_const_t` view into `self`. Do not destruct; the parent object retains ownership. Invalidated by any mutation of `self`. */
+KTH_EXPORT
+kth_output_const_t kth_domain_chain_output_point_cached_output(kth_output_point_const_t self);
+
+
+// Setters
+
+/** @param value Borrowed input. Copied by value into the resulting object; ownership of `value` stays with the caller. */
+KTH_EXPORT
+void kth_domain_chain_output_point_set_cached_output(kth_output_point_mut_t self, kth_output_const_t value);
+
 
 // Predicates
 

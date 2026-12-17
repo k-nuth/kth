@@ -152,7 +152,7 @@ expect<operation> operation::from_data(byte_reader& reader) {
     if ( ! code_exp) {
         return std::unexpected(code_exp.error());
     }
-    auto code = opcode(*code_exp);
+    auto const code = opcode(*code_exp);
     auto const size = read_data_size(code, reader);
     if ( ! size) {
         return std::unexpected(size.error());
