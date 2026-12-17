@@ -792,16 +792,20 @@ std::vector<uint16_t> requested_extensions(bool /*full_template*/) {
     return {requested_payout_outputs_extension, large_templates_extension};
 }
 
+// A full-template JDS that serves Bitcoin Cash grants 0x4C54, which that
+// mode requires (CHIP-2026-12 Serving Bitcoin Cash). `grant` adds 0x5052.
 void answer_extensions(client_fixture& fixture, bool grant, bool full_template = true) {
     auto const request = fixture.jds.receive<request_extensions>();
     REQUIRE(request.request_id == 1);
     REQUIRE(request.requested_extensions == requested_extensions(full_template));
-    if (grant) {
-        fixture.jds.send(request_extensions_success{request.request_id,
-            {requested_payout_outputs_extension}});
+    std::vector<uint16_t> granted;
+    if (grant) granted.push_back(requested_payout_outputs_extension);
+    if (full_template) granted.push_back(large_templates_extension);
+    if (granted.empty()) {
+        fixture.jds.send(request_extensions_error{request.request_id, {}, {}});
         return;
     }
-    fixture.jds.send(request_extensions_error{request.request_id, {}, {}});
+    fixture.jds.send(request_extensions_success{request.request_id, granted});
 }
 
 void handshake_upstreams(client_fixture& fixture, bool full, hash_digest const* target = nullptr,
@@ -1360,13 +1364,11 @@ TEST_CASE("sv2 JD silent setup or channel closes both upstreams while solo jobs 
     (void)fixture.jds.receive<setup_connection>();
     if (stage != silence::jds_setup) {
         fixture.jds.send(setup_connection_success{2, 0});
-        // Leave RequestExtensions unanswered. Pool setup's mining deadline was
-        // armed at SetupConnection and is not refreshed, so it fires first and
-        // no replacement JDS connection is opened. Pool channel refreshes both
-        // the channel request and RequestExtensions, so those deadlines are
-        // close: if negotiation wins, one replacement is opened and the pool
-        // deadline then stops it. The check after both sockets close only
-        // requires that replacement to be gone.
+        // Leave RequestExtensions unanswered. This client declares full
+        // templates, so that silence ends both upstreams rather than opening
+        // a JDS connection without 0x4C54, whichever deadline fires first.
+        // The check after both sockets close requires that no replacement
+        // stays up.
         auto const extensions = fixture.jds.receive<request_extensions>();
         REQUIRE(extensions.requested_extensions == requested_extensions(true));
     }
@@ -1853,9 +1855,13 @@ TEST_CASE("sv2 JD granted payout outputs are what downstream miners and the pool
 }
 
 TEST_CASE("sv2 JD extension silence closes that JDS connection and asks for a base token on the next one", "[sv2 jd]") {
+    // Coinbase-only: 0x4C54 is optional there, so a connection without
+    // extensions may take over.
     auto chain = started_chain("sv2_jd_ext_quiet");
     client_fixture fixture;
-    provider_run provider(fixture, settings(fixture.pool, fixture.jds), chain);
+    auto configuration = settings(fixture.pool, fixture.jds);
+    configuration.jd.mode = "coinbase-only";
+    provider_run provider(fixture, configuration, chain);
     fixture.pool.handshake();
     fixture.jds.handshake();
     (void)fixture.pool.receive<setup_connection>();
@@ -1863,7 +1869,7 @@ TEST_CASE("sv2 JD extension silence closes that JDS connection and asks for a ba
     fixture.jds.send(setup_connection_success{2, 0});
     auto const extensions = fixture.jds.receive<request_extensions>();
     REQUIRE(extensions.request_id == 1);
-    REQUIRE(extensions.requested_extensions == requested_extensions(true));
+    REQUIRE(extensions.requested_extensions == requested_extensions(false));
     auto const began = std::chrono::steady_clock::now();
     auto const channel = fixture.open();
     fixture.accept(channel);
@@ -1886,7 +1892,7 @@ TEST_CASE("sv2 JD extension silence closes that JDS connection and asks for a ba
     auto transport = handshake_responder(fixture, again, fixture.jds.authority);
     auto const setup = receive_encrypted<setup_connection>(fixture, again, transport);
     REQUIRE(setup.protocol == setup_connection::protocol_job_declaration);
-    REQUIRE(setup.flags == 1u);
+    REQUIRE(setup.flags == 0u);
     REQUIRE(setup.endpoint_host == "127.0.0.1");
     REQUIRE(setup.endpoint_port == fixture.jds.port);
     send_encrypted(fixture, again, transport, frame(setup_connection_success{2, 0}));
@@ -1898,7 +1904,52 @@ TEST_CASE("sv2 JD extension silence closes that JDS connection and asks for a ba
     CHECK_FALSE(fixture.wait_until([&] { return pool_quiet->done; }, 300ms));
 }
 
+TEST_CASE("sv2 JD full-template stops on a JDS without BCH large templates and opens no other connection", "[sv2 jd]") {
+    // CHIP-2026-12 Serving Bitcoin Cash rule 4: an answer without 0x4C54, a
+    // refusal or silence ends the attempt. No connection without it follows.
+    int answer = 0;
+    SECTION("granted without 0x4C54") {}
+    SECTION("refused") { answer = 1; }
+    SECTION("silent") { answer = 2; }
+    client_fixture fixture;
+    fixture.start(settings(fixture.pool, fixture.jds));
+    fixture.setup();
+    auto const setup = fixture.jds.receive<setup_connection>();
+    REQUIRE(setup.flags == 1u);
+    fixture.jds.send(setup_connection_success{2, 0});
+    auto const extensions = fixture.jds.receive<request_extensions>();
+    REQUIRE(extensions.requested_extensions == requested_extensions(true));
+    // The pool is ready, so the JDS answer, or its silence, decides.
+    auto const request = fixture.open();
+    fixture.accept(request);
+    ::asio::ip::tcp::socket again(fixture.io);
+    auto accepted = std::make_shared<operation>();
+    fixture.jds.acceptor.async_accept(again, [accepted](std::error_code error) {
+        accepted->error = error;
+        accepted->done = true;
+    });
+    if (answer == 0) {
+        fixture.jds.send(request_extensions_success{extensions.request_id,
+            {requested_payout_outputs_extension}});
+    } else if (answer == 1) {
+        fixture.jds.send(request_extensions_error{extensions.request_id, {large_templates_extension}, {}});
+    }
+    fixture.await(fixture.ready);
+    REQUIRE_THROWS_AS(fixture.ready.get(), std::system_error);
+    fixture.await(fixture.result);
+    REQUIRE_NOTHROW(fixture.result.get());
+    fixture.eof(fixture.pool.socket);
+    fixture.eof(fixture.jds.socket);
+    CHECK_FALSE(fixture.wait_until([&] { return accepted->done; }, 300ms));
+    fixture.jds.acceptor.cancel();
+    REQUIRE(fixture.wait_until([&] { return accepted->done; }));
+    REQUIRE(accepted->error);
+}
+
 TEST_CASE("sv2 JD sets a new JDS connection up in full-template after a coinbase-only refusal", "[sv2 jd]") {
+    bool large = true;
+    SECTION("the new connection grants 0x4C54") {}
+    SECTION("the new connection refuses 0x4C54") { large = false; }
     client_fixture fixture;
     auto configuration = settings(fixture.pool, fixture.jds);
     configuration.jd.mode = "coinbase-only";
@@ -1926,10 +1977,23 @@ TEST_CASE("sv2 JD sets a new JDS connection up in full-template after a coinbase
     send_encrypted(fixture, again, transport, frame(setup_connection_success{2, 0}));
     auto const extensions = receive_encrypted<request_extensions>(fixture, again, transport);
     REQUIRE(extensions.requested_extensions == requested_extensions(true));
-    send_encrypted(fixture, again, transport, frame(request_extensions_error{extensions.request_id, {}, {}}));
     // The pool connection stayed up through the replacement.
     auto const request = fixture.open();
     fixture.accept(request);
+    if ( ! large) {
+        // Full-template from here on, so 0x4C54 is required (CHIP-2026-12
+        // Serving Bitcoin Cash rule 4): both upstreams close.
+        send_encrypted(fixture, again, transport, frame(request_extensions_error{extensions.request_id,
+            {large_templates_extension}, {}}));
+        fixture.await(fixture.ready);
+        REQUIRE_THROWS_AS(fixture.ready.get(), std::system_error);
+        fixture.await(fixture.result);
+        REQUIRE_NOTHROW(fixture.result.get());
+        fixture.eof(fixture.pool.socket);
+        return;
+    }
+    send_encrypted(fixture, again, transport, frame(request_extensions_success{extensions.request_id,
+        {large_templates_extension}}));
     fixture.await(fixture.ready);
     REQUIRE_NOTHROW(fixture.ready.get());
     fixture.pool.finish_writing();
@@ -1941,12 +2005,15 @@ TEST_CASE("sv2 JD sets a new JDS connection up in full-template after a coinbase
 TEST_CASE("sv2 JD closes both upstreams on a JDS frame of an extension it did not grant", "[sv2 jd]") {
     // CHIP-2026-12 handshake rule 5. Payout and large template frames go to
     // the declaration without the session, so the client checks them first.
+    // Coinbase-only, where a JDS may grant neither.
     client_fixture fixture;
-    fixture.start(settings(fixture.pool, fixture.jds));
+    auto configuration = settings(fixture.pool, fixture.jds);
+    configuration.jd.mode = "coinbase-only";
+    fixture.start(configuration);
     fixture.setup();
     (void)fixture.jds.receive<setup_connection>();
     fixture.jds.send(setup_connection_success{2, 0});
-    answer_extensions(fixture, false);
+    answer_extensions(fixture, false, false);
     auto const request = fixture.open();
     fixture.accept(request);
     fixture.await(fixture.ready);

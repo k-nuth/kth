@@ -300,6 +300,14 @@ bool jd_client::upstreams_ready() const {
             auto [error] = co_await deadline.async_wait(::asio::as_tuple(::asio::use_awaitable));
             if (done || session.ready()) co_return;
             if (error == ::asio::error::operation_aborted) continue;
+            // Full-template needs 0x4C54, so silence is not answered with a
+            // connection without it (CHIP-2026-12 Serving Bitcoin Cash rule 4).
+            if (&session == &declaration_session_ && session.awaiting_extensions()
+                && session.requires_large_templates()) {
+                failure = "no RequestExtensions answer; full-template declarations require BCH large templates (0x4C54)";
+                connection.stop();
+                co_return;
+            }
             // Unanswered RequestExtensions must not be followed by a Job
             // Declaration frame on this socket. Close only it. A null pointer
             // is the replacement connection, which never negotiates, or the

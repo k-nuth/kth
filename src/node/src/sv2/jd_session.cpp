@@ -123,6 +123,10 @@ bool jd_session::awaiting_extensions() const {
     return state_ == state::awaiting_extensions;
 }
 
+bool jd_session::requires_large_templates() const {
+    return peer_ == jd_peer::declaration && full_template_;
+}
+
 bool jd_session::full_template_required() const {
     return full_template_required_;
 }
@@ -140,7 +144,7 @@ bool jd_session::restart_full_template() {
 }
 
 bool jd_session::restart_without_extensions() {
-    if (state_ != state::awaiting_extensions) return false;
+    if (state_ != state::awaiting_extensions || requires_large_templates()) return false;
     // Idle lets start() send SetupConnection again. Negotiation stays off, so
     // this session cannot sit in awaiting_extensions a second time.
     payout_outputs_ = false;
@@ -279,6 +283,9 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
         if (peer_ == jd_peer::verify && ! payout_outputs_) {
             return fail("verify node did not grant Requested Payout Outputs");
         }
+        if (requires_large_templates() && ! large_templates_) {
+            return fail("JDS did not grant BCH large templates (0x4C54), which full-template declarations require");
+        }
         if (peer_ == jd_peer::mining) return open_channel();
         state_ = state::ready;
         return {{}, false, true, {}};
@@ -291,6 +298,9 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
         // An extension this node does not implement, and the pool requires it.
         if ( ! error->required_extensions.empty()) return fail("upstream requires an unsupported extension");
         if (peer_ == jd_peer::verify) return fail("verify node did not grant Requested Payout Outputs");
+        if (requires_large_templates()) {
+            return fail("JDS refused BCH large templates (0x4C54), which full-template declarations require");
+        }
         payout_outputs_ = false;
         large_templates_ = false;
         if (peer_ == jd_peer::mining) return open_channel();

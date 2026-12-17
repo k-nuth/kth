@@ -431,9 +431,16 @@ list. The Mining connection asks for `0x4C54` before it opens the channel, so a
 coinbase above 65,535 bytes can be sent as `0x06`. A pool that does not answer
 by the response deadline gets the channel opened without `0x4C54`. The whole
 coinbase, prefix and extranonce included, is at most `max_tx_size` (1,000,000
-bytes). The node's own Mining Server does not negotiate `0x4C54` with its
-miners, so an extended channel whose coinbase suffix is above 65,535 bytes gets
-no new job and keeps its previous one.
+bytes). The node's own Mining Server grants `0x4C54` to miners that ask for
+it and sends them such a suffix as `0x07` chunks. An extended channel of a
+miner without it whose coinbase suffix is above 65,535 bytes gets no new job
+and keeps its previous one.
+
+`full-template` requires BCH large templates (CHIP-2026-12 Serving Bitcoin
+Cash rules 3 and 4). A JDS that answers without `0x4C54`, refuses it, or does
+not answer within `sv2.jd.response_timeout_seconds` ends the attempt with an
+error that names `0x4C54`, and the node mines solo. It opens no Job
+Declaration connection without the extension in that mode.
 The identifier is `requested_payout_outputs_extension` (`0x5052`), an
 experimental identifier that is not in the SV2 extension registry. sv2-spec
 PR #249 proposed the extension as `0x0004` and was closed; changing the
@@ -479,20 +486,22 @@ well, and still sends no transaction list.
 `RequestExtensions.Success` that includes the identifier turns the extension
 on for every later declaration. `RequestExtensions.Error` with an empty
 required list, or a success that omits the identifier, leaves it off on that
-same connection. No answer within `sv2.jd.response_timeout_seconds` is not a
-refusal and does not fall back to solo: that Job Declaration socket is closed
-and one new connection completes `SetupConnection` without sending
-`RequestExtensions`. The pool connection stays up, and declarations use the
-base coinbase. A required extension this node does not implement closes the
-attempt and falls back to solo.
+same connection. In `coinbase-only`, no answer within
+`sv2.jd.response_timeout_seconds` is not a refusal and does not fall back to
+solo: that Job Declaration socket is closed and one new connection completes
+`SetupConnection` without sending `RequestExtensions`. The pool connection
+stays up, and declarations use the base coinbase. In `full-template` the same
+silence ends the attempt, as above. A required extension this node does not
+implement closes the attempt and falls back to solo.
 
 A JDS that takes only full-template declarations refuses a coinbase-only
 `SetupConnection` with `SetupConnection.Error`, code
 `unsupported-feature-flags` and flag `DECLARE_TX_DATA` (CHIP-2026-12 Refusal
 and Fallback). That socket is closed and never set up a second time. One new
 connection sets up with `DECLARE_TX_DATA`, asks for the extensions again, and
-declares full templates from then on. The pool connection stays up. Any other
-setup refusal, or one on that new connection, falls back to solo.
+declares full templates from then on, so it needs `0x4C54` as any
+full-template connection does. The pool connection stays up. Any other setup
+refusal, or one on that new connection, falls back to solo.
 
 On the Mining connection, a pool with `0x4C54` granted may send a coinbase
 suffix above 65,535 bytes as `NewExtendedMiningJob.CoinbaseSuffix` (`0xCC54`
@@ -693,11 +702,10 @@ cancellation still needs validation on Linux; numeric IP addresses avoid the
 resolver's OS lookup. Received payloads are at most 1 MiB until the upstream
 grants `0x4C54`; from then on a frame may carry the whole U24 payload, 2^24 - 1
 bytes. Sent messages may
-fill a whole SV2 frame, whose U24 length allows 2^24 - 1 bytes. In
-`full-template` without BCH large templates, a template of more than 65,535
-transactions (the SEQ0_64K list in `DeclareMiningJob`), or a
-`ProvideMissingTransactions.Success` larger than one frame, is not declared:
-that template is mined solo and the log says why. `coinbase-only` has neither limit. The output queue holds at most eight
+fill a whole SV2 frame, whose U24 length allows 2^24 - 1 bytes.
+`full-template` runs only with BCH large templates, so a template of more than
+65,535 transactions is declared in pages and a reply larger than one frame is
+sent in parts, as above. `coinbase-only` has neither limit. The output queue holds at most eight
 frames. Shares that arrive before the custom
 job id is known are retained up to 32 and then dropped. An output queue that
 refuses a declaration, a share or a hash rate update ends the attempt and

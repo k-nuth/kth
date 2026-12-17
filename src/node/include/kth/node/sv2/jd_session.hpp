@@ -53,6 +53,11 @@ struct jd_session {
     // (CHIP-2026-12 handshake rule 5). Takes message_header::extension().
     [[nodiscard]] bool ungranted(uint16_t extension) const;
     [[nodiscard]] bool awaiting_extensions() const;
+    // A full-template JDS connection. It must have BCH large templates
+    // (0x4C54) granted: an answer without it, a refusal or silence ends the
+    // connection with an error naming it, never a connection without it
+    // (CHIP-2026-12 Serving Bitcoin Cash rules 3 and 4).
+    [[nodiscard]] bool requires_large_templates() const;
     // Job Declaration only. A coinbase-only SetupConnection was refused for
     // DECLARE_TX_DATA, so this JDS takes full-template declarations only
     // (CHIP-2026-12 Refusal and Fallback).
@@ -65,7 +70,8 @@ struct jd_session {
     // RequestExtensions went unanswered. Return to idle so start() sends
     // SetupConnection again, and leave negotiation off: the next success is
     // ready and does not send RequestExtensions. Returns false unless that
-    // wait was still open, so a mining timeout is unchanged.
+    // wait was still open, so a mining timeout is unchanged, and on a
+    // connection that requires_large_templates().
     bool restart_without_extensions();
     // Mining connection only. The pool did not answer RequestExtensions, which
     // core Stratum V2 allows (unknown extensions are discarded). Open the
