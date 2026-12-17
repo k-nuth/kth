@@ -104,6 +104,46 @@ std::optional<size_t> find_faster_blocks_activation_height(
     return lo;
 }
 
+// CHIP-2025-03 v1.3.0 Future Time Limit (FTL).
+//
+// Pre-activation (height <= H_a):       now + 7200 (2 hours)
+// Post-activation (height >= H_a + 1):
+//   if mtp_prev > now + 720:            min(now + 7200, mtp_prev + 1)
+//   otherwise:                          now + 720 (12 minutes)
+//
+// A header timestamp `t` is acceptable iff `t > mtp_prev && t <= max_block_time(...)`.
+// `now` MUST be the validating node's own local clock in Unix seconds (never
+// adjusted by peer reports).
+inline constexpr int64_t legacy_max_future_block_time = 2 * 60 * 60;
+inline constexpr int64_t faster_blocks_max_future_block_time = 12 * 60;
+
+[[nodiscard]] constexpr
+int64_t max_block_time(bool faster_blocks_active, int64_t mtp_prev, int64_t now) noexcept {
+    int64_t const legacy_limit = now + legacy_max_future_block_time;
+    if ( ! faster_blocks_active) {
+        return legacy_limit;
+    }
+    int64_t const limit = now + faster_blocks_max_future_block_time;
+    if (mtp_prev > limit) {
+        return std::min(legacy_limit, mtp_prev + 1);
+    }
+    return limit;
+}
+
+[[nodiscard]] constexpr
+bool is_timestamp_acceptable(bool faster_blocks_active, int64_t mtp_prev,
+                             int64_t now, int64_t timestamp) noexcept {
+    return timestamp > mtp_prev &&
+           timestamp <= max_block_time(faster_blocks_active, mtp_prev, now);
+}
+
+[[nodiscard]] constexpr
+int64_t valid_timestamp_count(bool faster_blocks_active, int64_t mtp_prev,
+                              int64_t now) noexcept {
+    int64_t const max_time = max_block_time(faster_blocks_active, mtp_prev, now);
+    return max_time > mtp_prev ? max_time - mtp_prev : 0;
+}
+
 } // namespace kth::domain::chain
 
 #endif // KTH_DOMAIN_CHAIN_FASTER_BLOCKS_HPP

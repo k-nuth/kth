@@ -117,6 +117,9 @@ struct mining_template {
     // has changed since this template (getblocktemplate long polling) compares
     // against this, not against the pool's current generation.
     uint64_t mempool_generation = 0;
+    // CHIP-2025-03 v1.3.0 Future Time Limit upper bound (MaxTime(mtp_prev, now)).
+    // Zero when unspecified by a synthetic caller.
+    uint32_t max_time = 0;
 };
 
 // Assemble a mining_template from the next-block parameters and the selection.

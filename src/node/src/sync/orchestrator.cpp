@@ -85,6 +85,7 @@ static bool is_bannable_error(code const& ec) {
         case error::orphan_block:           // Just out of order, not invalid
         case error::orphan_transaction:
         case error::stale_chain:            // Stale/duplicate batch, not malicious
+        case error::futuristic_timestamp:   // CHIP-2025-03 FTL: benign clock skew, never ban
             return false;
         default:
             // Any other error is a validation failure -> BAN
@@ -948,6 +949,12 @@ static
                 } else if (auto* err = std::get_if<peer_error>(&msg)) {
                     spdlog::debug("[peer_provider] Peer error: {} - {}",
                         err->peer->authority_with_agent(), err->error.message());
+
+                    // CHIP-2025-03 v1.3.0: FTL rejections must not ban, disconnect,
+                    // or add misbehavior score to the peer.
+                    if (err->error.value() == error::futuristic_timestamp) {
+                        continue;
+                    }
 
                     // Report to reputation system - it decides if peer should be banned
                     int score = is_bannable_error(err->error) ? 100 : 10;
@@ -2367,7 +2374,8 @@ static
 
                 bool const missing_parent = result->result.value() == error::store_block_missing_parent;
                 bool const stale = result->result.value() == error::stale_chain;
-                bool const rejected = result->result && ! missing_parent && ! stale;
+                bool const future_time = result->result.value() == error::futuristic_timestamp;
+                bool const rejected = result->result && ! missing_parent && ! stale && ! future_time;
 
                 // A rejection is reported on the path it always had, whatever
                 // else the batch did: a valid prefix ahead of the bad header
@@ -2461,6 +2469,14 @@ static
                     spdlog::debug("[sync_coordinator] No new headers at height {} from {}",
                         headers_synced_to, source_name);
                     co_await apply(walk.no_progress(source, headers_synced_to), "no progress");
+                } else if (future_time) {
+                    // CHIP-2025-03 v1.3.0: FTL refusal is local-clock skew, not
+                    // peer misbehavior. Keep any valid prefix (handled above), do
+                    // not penalize the peer, and let the header walk's backoff
+                    // retry re-request headers once our local clock catches up.
+                    spdlog::debug("[sync_coordinator] Future-timestamp header from {} at height {}; "
+                        "not penalizing peer and deferring to retry", source_name, headers_synced_to);
+                    co_await apply(walk.no_progress(source, headers_synced_to), "future timestamp");
                 } else if (rejected) {
                     co_await apply(walk.failure(source, headers_synced_to), "validation failed");
                 } else {

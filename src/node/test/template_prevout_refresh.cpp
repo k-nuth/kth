@@ -44,9 +44,14 @@ struct funding_chain {
     std::optional<domain::chain::transaction> funding;
     uint32_t base;
 
-    explicit funding_chain(char const* tag)
+    explicit funding_chain(char const* tag, bool activate_at_tip = false)
         : fixture(tag), base(uint32_t(zulu_time()) - 123 * block_spacing) {
         REQUIRE(fixture.created());
+        if (activate_at_tip) {
+            // MTP(121) = timestamp(116) = base + 116 * block_spacing, so
+            // H_a = 121 and the template at height 122 is H_a + 1.
+            fixture.settings().cantor_activation_time = uint64_t(base) + 116ULL * block_spacing;
+        }
         REQUIRE(fixture.start());
         auto previous = domain::chain::block::genesis_regtest().hash();
         for (uint32_t h = 1; h <= 121; ++h) {
@@ -234,6 +239,54 @@ TEST_CASE("cached mining templates advance their clock without rebuilding select
     auto const back = query(request_time);
     REQUIRE(back.has_value());
     CHECK(back->current_time == request_time);
+}
+
+TEST_CASE("fetch_mining_template enforces CHIP-2025-03 FTL maxtime, transition floor, and dead-second refusal on fresh and cached templates",
+          "[template_clock][ftl]") {
+    funding_chain built("template_ftl", /*activate_at_tip*/ true);
+    auto& chain = built.fixture.chain();
+    auto const view = chain.chain_view();
+    REQUIRE(view);
+    REQUIRE(view->state->is_faster_blocks_active());
+    auto const mtp = view->state->median_time_past();
+
+    auto query = [&](uint32_t now) {
+        ::asio::io_context io;
+        auto result = ::asio::co_spawn(io, chain.fetch_mining_template(1000, now), ::asio::use_future);
+        io.run();
+        return result.get();
+    };
+
+    // 1. Fresh build during the dead second (mtp_prev == now + 720): refused.
+    auto const fresh_dead = query(mtp - 720u);
+    REQUIRE_FALSE(fresh_dead.has_value());
+    CHECK(fresh_dead.error() == error::futuristic_timestamp);
+
+    // 2. Fresh build in the normal 12-minute window: succeeds and populates cache.
+    auto const normal_now = mtp + 300u;
+    auto const fresh_ok = query(normal_now);
+    REQUIRE(fresh_ok.has_value());
+    CHECK(fresh_ok->min_time == mtp + 1u);
+    CHECK(fresh_ok->max_time == normal_now + 720u);
+    CHECK(fresh_ok->current_time == normal_now);
+
+    // 3. Cached serve during the dead second: refused (does not bypass via cache).
+    auto const cached_dead = query(mtp - 720u);
+    REQUIRE_FALSE(cached_dead.has_value());
+    CHECK(cached_dead.error() == error::futuristic_timestamp);
+
+    // 4. Cached serve on the transition floor (mtp_prev == now + 1000):
+    //    mintime == maxtime == curtime == mtp_prev + 1.
+    auto const cached_floor = query(mtp - 1000u);
+    REQUIRE(cached_floor.has_value());
+    CHECK(cached_floor->min_time == mtp + 1u);
+    CHECK(cached_floor->max_time == mtp + 1u);
+    CHECK(cached_floor->current_time == mtp + 1u);
+
+    // 5. Cached serve at the 2-hour legacy ceiling (mtp_prev == now + 7200): refused.
+    auto const cached_ceiling = query(mtp - 7200u);
+    REQUIRE_FALSE(cached_ceiling.has_value());
+    CHECK(cached_ceiling.error() == error::futuristic_timestamp);
 }
 
 TEST_CASE("template child: concurrent asynchronous rebuilds and queued cancellation join", "[.template-prevouts-child]") {

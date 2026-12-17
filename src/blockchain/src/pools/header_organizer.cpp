@@ -147,7 +147,8 @@ void header_organizer::adopt_tip(index_t tip_idx) {
 // Header Addition
 // =============================================================================
 
-header_organize_result header_organizer::add_headers(domain::message::header::list const& headers) {
+header_organize_result header_organizer::add_headers(domain::message::header::list const& headers,
+                                                     bool enforce_ftl) {
     header_organize_result result;
 
     if (stopped()) {
@@ -331,7 +332,7 @@ header_organize_result header_organizer::add_headers(domain::message::header::li
         // Validate header with full chain-state validation against its running parent.
         // This includes: PoW check, difficulty, checkpoint, version, MTP
         KTH_STATS_TIME_START(validate);
-        auto const ec = validate_full(header, hash, height, parent_idx);
+        auto const ec = validate_full(header, hash, height, parent_idx, enforce_ftl);
         KTH_STATS_TIME_END(global_sync_stats(), validate, validate_time_ns, validate_calls);
 
         if (ec) {
@@ -514,7 +515,8 @@ uint32_t header_organizer::tip_timestamp() const {
 code header_organizer::validate_full(domain::chain::header const& header,
                                      hash_digest const& hash,
                                      int32_t height,
-                                     header_index::index_t parent_idx) const {
+                                     header_index::index_t parent_idx,
+                                     bool enforce_ftl) const {
     // First do context-free check (PoW, timestamp not too far in future)
     // Skip PoW check if under checkpoint (trusted headers)
     if (!validator_.is_under_checkpoint(size_t(height))) {
@@ -525,8 +527,8 @@ code header_organizer::validate_full(domain::chain::header const& header,
     }
 
     // Then do full accept validation with chain_state built from header_index
-    // This validates: difficulty, checkpoint, version, MTP
-    return validator_.accept_full(header, hash, size_t(height), parent_idx, index_);
+    // This validates: difficulty, checkpoint, version, MTP, and contextual FTL
+    return validator_.accept_full(header, hash, size_t(height), parent_idx, index_, enforce_ftl);
 }
 
 } // namespace kth::blockchain

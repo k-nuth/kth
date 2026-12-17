@@ -113,10 +113,14 @@ struct KB_API header_organizer {
 
     /// Add a batch of headers to the organizer.
     /// Validates all headers and adds valid ones to the index.
-    /// @param[in] headers  The headers to add.
+    /// @param[in] headers      The headers to add.
+    /// @param[in] enforce_ftl  When true (default), enforce CHIP-2025-03
+    ///                         contextual FTL. Stored headers reloaded at
+    ///                         startup pass false to retain the 2-hour check.
     /// @return Result with error code and statistics.
     [[nodiscard]]
-    header_organize_result add_headers(domain::message::header::list const& headers);
+    header_organize_result add_headers(domain::message::header::list const& headers,
+                                       bool enforce_ftl = true);
 
     // =========================================================================
     // Index Access
@@ -174,12 +178,13 @@ protected:
 
 private:
     // Validate a single header with full chain-state validation
-    // Includes: PoW check, difficulty, checkpoint, version, MTP
+    // Includes: PoW check, difficulty, checkpoint, version, MTP, FTL
     [[nodiscard]]
     code validate_full(domain::chain::header const& header,
                        hash_digest const& hash,
                        int32_t height,
-                       header_index::index_t parent_idx) const;
+                       header_index::index_t parent_idx,
+                       bool enforce_ftl = true) const;
 
     // Deep-reorg parking (BCHN -parkdeepreorg): true when a heavier branch
     // forking at `fork_idx` must not be promoted to a reorg candidate yet.

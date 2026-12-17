@@ -15,6 +15,8 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include <kth/domain.hpp>
+#include <kth/domain/chain/faster_blocks.hpp>
+#include <limits>
 
 namespace kth::blockchain {
 
@@ -259,6 +261,19 @@ mining_template make_mining_template(
     domain::chain::block_ticks const& ticks, bool retarget) {
 
     auto const min_time = median_time_past + 1;
+#if defined(KTH_CURRENCY_BCH)
+    bool const faster_blocks_active =
+        ! ticks.schedule().empty() && height > ticks.schedule().front().height;
+#else
+    bool const faster_blocks_active = false;
+#endif
+    auto const max_time_64 = domain::chain::max_block_time(
+        faster_blocks_active, static_cast<int64_t>(median_time_past), static_cast<int64_t>(now));
+    auto const max_time = static_cast<uint32_t>(std::clamp<int64_t>(
+        max_time_64, 0, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+    auto const current_time = min_time <= max_time
+        ? std::min(std::max(min_time, now), max_time)
+        : std::max(min_time, now);
     auto const coinbase_value = selection.total_fees + block::subsidy(ticks, height, retarget);
 
     return mining_template{
@@ -267,11 +282,13 @@ mining_template make_mining_template(
         height,
         bits,
         min_time,
-        std::max(min_time, now),
+        current_time,
         coinbase_value,
         size_limit,
         sigchecks_limit,
-        std::move(selection)};
+        std::move(selection),
+        0,
+        max_time};
 }
 
 double difficulty_from_bits(uint32_t bits) {
