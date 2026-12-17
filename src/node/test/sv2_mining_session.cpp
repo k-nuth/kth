@@ -191,9 +191,13 @@ TEST_CASE("sv2 mining messages preserve their fields and refuse every truncated 
 
 TEST_CASE("sv2 mining wire layout uses little endian fields and bounded extranonces", "[sv2 mining]") {
     open_standard_mining_channel message{0x04030201, "a", 1.5f, {}};
-    data_chunk expected{1, 2, 3, 4, 1, 'a', 0, 0, 0xc0, 0x3f};
-    expected.resize(expected.size() + hash_size, 0);
-    REQUIRE(to_data_chunk(message) == expected);
+    // The request id, the identity, the hash rate, then a zero max target.
+    data_chunk const head{1, 2, 3, 4, 1, 'a', 0, 0, 0xc0, 0x3f};
+    auto const opened = to_data_chunk(message);
+    REQUIRE(opened.size() == head.size() + hash_size);
+    REQUIRE(std::equal(head.begin(), head.end(), opened.begin()));
+    REQUIRE(std::all_of(opened.begin() + std::ptrdiff_t(head.size()), opened.end(),
+        [](uint8_t byte) { return byte == 0; }));
 
     submit_shares_extended share{1, 2, 3, 4, 5, 6, {7, 8}};
     REQUIRE(to_data_chunk(share) == data_chunk{
