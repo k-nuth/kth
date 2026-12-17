@@ -414,7 +414,16 @@ sends `RequestExtensions` (extension 0x0001) asking for Requested Payout Outputs
 The identifier is `requested_payout_outputs_extension` (`0x5052`), an
 experimental identifier that is not in the SV2 extension registry. sv2-spec
 PR #249 proposed the extension as `0x0004` and was closed; changing the
-constant is the whole switch if it is ever registered.
+constant is the whole switch if it is ever registered. The extension, its
+messages and its error codes are those of CHIP-2026-12 (Stratum V2 for
+Bitcoin Cash, Requested Payout Outputs). The node reads the codes the CHIP
+defines (`invalid-mining-job-token`, `stale-payout-outputs`,
+`invalid-request`, `payout-outputs-too-large`, `payout-outputs-unavailable`,
+`unknown-anchor` and `verify-rate-limited`) as described below, and treats
+any other code on a payout reply as a refusal. `stale-chain-tip` and
+`template-unavailable` below are not payout codes: they come on
+`DeclareMiningJob.Error` and `SetCustomMiningJob.Error`, whose codes SV2
+leaves to each pool.
 
 `RequestExtensions.Success` that includes the identifier turns the extension
 on for every later declaration. `RequestExtensions.Error` with an empty
