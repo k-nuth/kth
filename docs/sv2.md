@@ -222,6 +222,10 @@ Key files need POSIX owner-only permissions. A build for Windows refuses
   requires.
 - Closes the connection on a malformed frame, a message only a server sends, a
   message type the protocol does not define, or a client payload over 1 MiB.
+  A text field (`STR0_255`, such as the vendor or device id of
+  `SetupConnection`) holds printable ASCII only, bytes `0x20` to `0x7E`
+  (specification section 3.1). Any other byte makes the frame malformed, and
+  the node never sends one.
 
 ## Mining Protocol
 
