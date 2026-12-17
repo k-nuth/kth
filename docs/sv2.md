@@ -311,8 +311,13 @@ Distribution; without `sv2.noise` its frames are plaintext too.
   and submitted even once that history is full. A share on an older job of
   the tip gets `stale-share`.
 
-Mining errors are printable strings (SV2 section 3.5 allows implementation
-specific codes):
+Mining errors are printable strings. Core Stratum V2 leaves the list of codes
+to each implementation (section 3.5). CHIP-2026-12 (Stratum V2 for Bitcoin
+Cash, Error Codes) defines four for Bitcoin Cash connections, and this node
+uses them as written: `unsupported-feature-flags` on `SetupConnection.Error`,
+and `stale-template-id`, `template-id-not-found` and `template-too-large` on
+`RequestTransactionData.Error`, described above. The other codes are those of
+this node:
 
 | Message | Code | Meaning |
 |---|---|---|
