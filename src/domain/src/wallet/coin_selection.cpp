@@ -778,9 +778,14 @@ create_tx_template(
     // BCH cost (token_dust_limit each) is not deducted from the change
     // calculation, producing an invalid transaction.
     // See: https://github.com/k-nuth/kth/issues/206
+    // Inputs that cannot pay the change outputs may still pay the
+    // destination alone. The change is planned below from what was selected.
     auto const selection = send_all
         ? select_utxos_send_all(available_utxos, outputs_size, bch_id)
-        : select_utxos(available_utxos, amount_to_send, outputs_size, bch_id, coin_selection_strategy::clean);
+        : select_utxos(available_utxos, amount_to_send, outputs_size, bch_id, coin_selection_strategy::clean)
+            .or_else([&](std::error_code) {
+                return select_utxos(available_utxos, amount_to_send, approx_output_size, bch_id, coin_selection_strategy::clean);
+            });
 
     if ( !selection) {
         return std::unexpected(selection.error());
@@ -824,25 +829,61 @@ create_tx_template(
 
     // Change outputs (only when not send_all).
     if ( !send_all) {
-        uint64_t const total_change = sel.total_selected_bch - (effective_amount + estimated_fee);
+        // Fee of the destination plus `n_change` change outputs.
+        auto const fee_with = [&](size_t n_change) -> uint64_t {
+            return (base_tx_size
+                + sel.selected_indices.size() * approx_input_size
+                + (n_change + 1) * approx_output_size) * sats_per_byte;
+        };
+        uint64_t const total_bch = sel.total_selected_bch;
 
-        // If total change is below dust, absorb it as extra fee.
-        if (total_change >= bch_dust_limit) {
+        // Shares of the change left once every change output is paid for.
+        // A share below bch_dust_limit is not paid.
+        std::vector<std::pair<payment_address, uint64_t>> kept;
+        if (total_bch >= amount_to_send + fee_with(change_addresses.size())) {
+            uint64_t const total_change = total_bch - amount_to_send - fee_with(change_addresses.size());
             uint64_t accumulated = 0;
             for (size_t i = 0; i < change_addresses.size(); ++i) {
                 uint64_t change_amount = uint64_t(total_change * change_ratios[i]);
                 // Assign truncation remainder to the last change output.
+                // Ratios may sum to 1.001, so the earlier shares can already
+                // exceed total_change. The subtraction would wrap.
                 if (i == change_addresses.size() - 1) {
+                    if (accumulated > total_change) {
+                        return std::unexpected(error::invalid_change);
+                    }
                     change_amount = total_change - accumulated;
                 }
-                // Skip sub-dust change outputs (absorbed as fee).
                 if (change_amount >= bch_dust_limit) {
-                    outputs.push_back(make_bch_output(change_amount, change_addresses[i]));
-                    output_addresses.push_back(change_addresses[i]);
-                    output_amounts.push_back(change_amount);
+                    kept.emplace_back(change_addresses[i], change_amount);
                 }
                 accumulated += change_amount;
             }
+        }
+
+        if (kept.empty()) {
+            // No share reached the dust limit. One output to the first change
+            // address when it does; otherwise the change stays in the fee.
+            if (total_bch >= amount_to_send + fee_with(1) + bch_dust_limit) {
+                kept.emplace_back(change_addresses[0], total_bch - amount_to_send - fee_with(1));
+            }
+        } else {
+            // The fee is estimated again for the outputs that are paid. The
+            // last of them takes what the others do not, as it takes the
+            // truncation remainder: the shares that were not paid and the fee
+            // of their outputs.
+            uint64_t const change = total_bch - amount_to_send - fee_with(kept.size());
+            uint64_t others = 0;
+            for (size_t i = 0; i + 1 < kept.size(); ++i) {
+                others += kept[i].second;
+            }
+            kept.back().second = change - others;
+        }
+
+        for (auto const& [address, amount] : kept) {
+            outputs.push_back(make_bch_output(amount, address));
+            output_addresses.push_back(address);
+            output_amounts.push_back(amount);
         }
     }
 
