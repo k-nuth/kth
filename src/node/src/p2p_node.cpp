@@ -18,9 +18,11 @@
 #include <kth/node/detail/compact_filters.hpp>
 #endif
 #include <kth/node/detail/tx_announcements.hpp>
+#include <kth/node/detail/self_announcement.hpp>
 #include <kth/node/detail/ws_discovery_task.hpp>
 
 #include <algorithm>
+#include <optional>
 #include <set>
 
 #include <kth/node/handlers/ping.hpp>
@@ -38,6 +40,22 @@ using namespace kth::network;
 
 using namespace ::asio::experimental::awaitable_operators;
 using namespace std::chrono_literals;
+
+namespace {
+
+// The address this node gives `peer` as its own, or none. A WebSocket peer is
+// given none: it cannot dial a TCP endpoint.
+std::optional<infrastructure::message::network_address> announced_address(
+        settings const& config, peer_session const& peer) {
+    auto const version = peer.peer_version();
+    if (peer.is_websocket() || ! version) {
+        return std::nullopt;
+    }
+    return detail::announced_address(config, peer.authority().to_network_address(),
+        version->address_receiver(), uint32_t(zulu_time()));
+}
+
+} // namespace
 
 // =============================================================================
 // P2P Node implementation
@@ -1483,7 +1501,7 @@ select_channel<peer_notification>& p2p_node::peer_events() {
                         if (!addresses.empty()) {
                             size_t stored = 0;
                             for (auto const& addr : addresses) {
-                                if (peer_db_.store_address(addr)) {
+                                if (infrastructure::config::authority(addr) != settings_.self && peer_db_.store_address(addr)) {
                                     ++stored;
                                 }
                             }
@@ -1614,6 +1632,12 @@ select_channel<peer_notification>& p2p_node::peer_events() {
 
     auto last_ping = std::chrono::steady_clock::now();
 
+    // This node's own address, given to the peer as the session starts and
+    // again once a day: this loop's own, looked at on every turn. It is queued
+    // without waiting, so a peer that is not reading cannot hold this loop, and
+    // one the queue has no room for stays due and is offered again next turn.
+    detail::self_announcement_schedule self_announcement;
+
     // What this loop handed the transaction relay and it could not take yet:
     // this loop's own, handed over again at every turn, and waited on with a
     // short retry deadline while it holds something.
@@ -1621,6 +1645,12 @@ select_channel<peer_notification>& p2p_node::peer_events() {
 
     while (!peer->stopped() && !stopped()) {
         relay_backlog.flush(*tx_relay_);
+        if (auto const now = std::chrono::steady_clock::now(); self_announcement.due(now)) {
+            auto const self = announced_address(settings_, *peer);
+            if ( ! self || try_send_addresses_auto(*peer, {*self})) {
+                self_announcement.sent(now);
+            }
+        }
         // The next message or a short deadline (one selection): the short
         // interval keeps the stopped flags checked promptly, ping timing is
         // tracked separately.
@@ -1729,11 +1759,21 @@ select_channel<peer_notification>& p2p_node::peer_events() {
             // Serve `getaddr`: reply with our known good peers (addrv2 when the
             // peer negotiated BIP-155, otherwise addr). Crawlers rely on this to
             // discover the network, so a silent non-answer hurts discoverability.
-            auto const authorities = peer_db_.get_connectable(1000);
+            // An inbound peer is a crawler as often as not, and the reply is
+            // where it looks: this node's own address leads it.
             infrastructure::message::network_address::list addresses;
-            addresses.reserve(authorities.size());
+            auto const self = peer->is_inbound() ? announced_address(settings_, *peer) : std::nullopt;
+            if (self) {
+                addresses.push_back(*self);
+            }
+            auto const authorities = peer_db_.get_connectable(1000 - addresses.size());
+            addresses.reserve(authorities.size() + addresses.size());
             for (auto const& authority : authorities) {
-                addresses.push_back(authority.to_network_address());
+                bool const own = authority == settings_.self
+                    || (self && authority == infrastructure::config::authority(*self));
+                if ( ! own) {
+                    addresses.push_back(authority.to_network_address());
+                }
             }
             co_await send_addresses_auto(*peer, addresses);
             continue;
@@ -1894,6 +1934,9 @@ void p2p_node::wake_status_task() noexcept {
                 }
 
                 auto const authority = infrastructure::config::authority(addr);
+                if (authority == settings_.self) {
+                    continue;
+                }
                 auto const ip = authority.asio_ip();
 
                 // Skip an address that is being left alone (see outbound_retry),

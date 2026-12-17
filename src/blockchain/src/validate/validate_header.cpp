@@ -282,7 +282,8 @@ std::expected<chain_state::ptr, code> validate_header::chain_state_at(
         anchor,
         settings_.asert_half_life,
         settings_.abla_config,
-        cantor_t(settings_.cantor_activation_time));
+        cantor_t(settings_.cantor_activation_time),
+        peano_t(settings_.peano_activation_time));
 #else
     return std::make_shared<chain_state>(
         std::move(*data_result),

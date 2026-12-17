@@ -51,7 +51,6 @@
 #include <kth/blockchain/populate/populate_chain_state.hpp>
 #include <kth/blockchain/settings.hpp>
 #include <kth/blockchain/validate/block_validation.hpp>
-#include <kth/blockchain/validate/transaction_validation.hpp>
 
 #include <asio/any_io_executor.hpp>
 #include <asio/awaitable.hpp>
@@ -148,6 +147,8 @@ struct KB_API block_chain {
     ::asio::awaitable<block_submission_result> submit_block(domain::chain::block const& block);
 
     /// Read rejection identities before admission starts; the coordinator owns the live set.
+    /// They are the blocks rejected under the consensus rules of this chain's
+    /// settings: a block rejected under others is judged again.
     [[nodiscard]] awaitable_expected<std::vector<hash_digest>> rejected_blocks() const;
     /// Persist a contextual verdict before publishing it to submitters.
     [[nodiscard]] ::asio::awaitable<code> record_rejected_block(hash_digest hash);
@@ -822,11 +823,6 @@ struct KB_API block_chain {
     /// member so the domain value type carries only consensus/wire data.
     block_validation_store& block_validations() const;
 
-    /// Validator-owned side store for transient per-transaction validation
-    /// state, keyed by transaction hash. Replaces the old mutable
-    /// `transaction::validation` member.
-    transaction_validation_store& transaction_validations() const;
-
     /// The unconfirmed-transaction mempool. Owned here; the organizers admit to
     /// it (tx accept) and evict from it (block connect / reorg).
     // A block was connected: drop the transactions it confirmed and any pooled
@@ -980,6 +976,11 @@ struct KB_API block_chain {
     /// Data directory (parent of internal_db_dir, contains utxoz/, blocks/, etc.)
     [[nodiscard]]
     std::filesystem::path data_dir() const;
+
+    /// How many blocks below the tip keep their block and undo data
+    /// (`db.prune_keep_blocks`): zero on a node that keeps every block.
+    [[nodiscard]]
+    uint32_t prune_keep_blocks() const;
 
     /// Access the header index (for headers-first sync).
     /// True only while the node is hydrating: from the start of block_chain::
@@ -1326,6 +1327,8 @@ private:
     std::atomic<size_t> reorg_registered_{0};
     ::asio::experimental::select_channel<std::monostate> reorg_barrier_events_{1, 1};
     settings const& settings_;
+    // What a stored rejection is a verdict under: see settings::consensus_rules_digest.
+    hash_digest const rejection_rules_;
     time_t const notify_limit_seconds_;
 
     populate_chain_state const chain_state_populator_;
@@ -1357,7 +1360,6 @@ private:
     // Must be declared before block_organizer_: the organizer's block_pool is
     // constructed with a reference to this store.
     mutable block_validation_store block_validations_;
-    mutable transaction_validation_store transaction_validations_;
 
     blockchain::mempool mempool_;
     // The size limit's state. Read and written only under validation_mutex_,

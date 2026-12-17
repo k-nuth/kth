@@ -97,6 +97,20 @@ public:
     [[nodiscard]]
     bool is_mature(block_ticks const& ticks, size_t height) const;
 
+    /// The output this point refers to, as far as this object knows it. A
+    /// node fills it in while it validates; anyone else running a script has
+    /// to provide it, since the introspection of the spent outputs
+    /// (OP_UTXOVALUE, OP_UTXOBYTECODE, the token opcodes) reads it. An output
+    /// that was never set is not valid and reports no value.
+    [[nodiscard]]
+    output const& cached_output() const noexcept {
+        return validation.cache;
+    }
+
+    void set_cached_output(output const& value) {
+        validation.cache = value;
+    }
+
     // THIS IS FOR LIBRARY USE ONLY, DO NOT CREATE A DEPENDENCY ON IT.
     mutable validation_type validation;
 

@@ -25,6 +25,14 @@
 #include <kth/infrastructure/utility/assert.hpp>
 #include <kth/infrastructure/utility/data.hpp>
 
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+#include <expected>
+#include <optional>
+
+#include <kth/domain/machine/signature_schemes.hpp>
+#include <kth/infrastructure/math/slhdsa.hpp>
+#endif
+
 
 // TODO: move to a concepts file
 template <typename Op>
@@ -1617,9 +1625,11 @@ bool is_compressed_or_uncompressed_pubkey(data_chunk const& public_key) {
     }
 }
 
-// Helper function to check public key encoding according to STRICTENC rules
+// Helper function to check public key encoding according to STRICTENC rules.
+// Only a secp256k1 key passes: this is the check of the opcodes and paths
+// that take no other key.
 inline
-interpreter::result check_pubkey_encoding(data_chunk const& public_key, program const& program, opcode op_code) {
+interpreter::result check_secp256k1_pubkey_encoding(data_chunk const& public_key, program const& program, opcode op_code) {
     // Check if STRICTENC is enabled
     auto const strictenc_enabled = chain::script::is_enabled(program.flags(), script_flags::bch_strictenc);
     auto const is_valid_pubkey = is_compressed_or_uncompressed_pubkey(public_key);
@@ -1628,6 +1638,34 @@ interpreter::result check_pubkey_encoding(data_chunk const& public_key, program 
         return {error::pubkey_type, op_code};  // PUBKEYTYPE equivalent
     }
     return {};
+}
+
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+// Whether the rules of CHIP-2026-06 apply to this script.
+inline
+bool hybrid_signatures_enabled(program const& program) {
+    return chain::script::is_enabled(program.flags(), script_flags::bch_hybrid_signatures);
+}
+
+// The compound key a stack element holds, where the rules give it a meaning.
+inline
+std::optional<compound_key> compound_key_of(data_chunk const& public_key, program const& program) {
+    if ( ! hybrid_signatures_enabled(program)) {
+        return std::nullopt;
+    }
+    return parse_compound_key(public_key);
+}
+#endif // KTH_WITH_HYBRID_SIGNATURES
+
+// The same check, for the opcodes that also take a compound key.
+inline
+interpreter::result check_pubkey_encoding(data_chunk const& public_key, program const& program, opcode op_code) {
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+    if (compound_key_of(public_key, program)) {
+        return {};
+    }
+#endif
+    return check_secp256k1_pubkey_encoding(public_key, program, op_code);
 }
 
 // Pure DER format validation matching BCHN's IsValidSignatureEncoding.
@@ -1718,6 +1756,49 @@ bool is_valid_signature_encoding(data_chunk const& sig, bool has_sighash_byte) {
     return true;
 }
 
+// Check the signature hash type of a transaction signature.
+// Mirrors BCHN's CheckSighashEncoding.
+inline
+interpreter::result check_sighash_encoding(uint8_t sighash_byte, program const& program, opcode op_code) {
+    using namespace kth::infrastructure::machine;
+
+    auto const flags = program.flags();
+    if ( ! chain::script::is_enabled(flags, script_flags::bch_strictenc)) {
+        return {};
+    }
+
+    // Match BCHN isDefined(): strip forkid, anyonecanpay, AND utxos before checking base type.
+    auto const base_type = sighash_byte & ~(sighash_algorithm::forkid | sighash_algorithm::anyone_can_pay | sighash_algorithm::utxos);
+    auto const has_forkid = (sighash_byte & sighash_algorithm::forkid) != 0;
+    auto const has_utxos = (sighash_byte & sighash_algorithm::utxos) != 0;
+    auto const has_anyone_can_pay = (sighash_byte & sighash_algorithm::anyone_can_pay) != 0;
+    auto const forkid_enabled = chain::script::is_enabled(flags, script_flags::bch_sighash_forkid);
+
+    // Check base sighash type is defined (all=1, none=2, single=3)
+    if (base_type < sighash_algorithm::all || base_type > sighash_algorithm::single) {
+        return {error::sig_hashtype, op_code};
+    }
+
+    // Forkid enforcement
+    if ( ! forkid_enabled && has_forkid) {
+        return {error::illegal_forkid, op_code};
+    }
+    if (forkid_enabled && ! has_forkid) {
+        return {error::must_use_forkid, op_code};
+    }
+
+    // UTXOS validation (BCHN: CheckSighashEncoding, post-isDefined block)
+    // SIGHASH_UTXOS (0x20) requires: tokens enabled, forkid used, forkid enabled, no anyonecanpay.
+    if (has_utxos) {
+        auto const tokens_enabled = chain::script::is_enabled(flags, script_flags::bch_tokens);
+        if ( ! tokens_enabled || ! has_forkid || ! forkid_enabled || has_anyone_can_pay) {
+            return {error::sig_hashtype, op_code};
+        }
+    }
+
+    return {};
+}
+
 // Check transaction signature encoding (DER, low-S, hashtype, forkid).
 // Mirrors BCHN's CheckTransactionSignatureEncoding.
 inline
@@ -1756,39 +1837,7 @@ interpreter::result check_transaction_signature_encoding(data_chunk const& endor
     }
 
     // Sighash encoding check (BCHN: CheckSighashEncoding)
-    if (strictenc) {
-        auto const sighash_byte = endorsement.back();
-        // Match BCHN isDefined(): strip forkid, anyonecanpay, AND utxos before checking base type.
-        auto const base_type = sighash_byte & ~(sighash_algorithm::forkid | sighash_algorithm::anyone_can_pay | sighash_algorithm::utxos);
-        auto const has_forkid = (sighash_byte & sighash_algorithm::forkid) != 0;
-        auto const has_utxos = (sighash_byte & sighash_algorithm::utxos) != 0;
-        auto const has_anyone_can_pay = (sighash_byte & sighash_algorithm::anyone_can_pay) != 0;
-        auto const forkid_enabled = chain::script::is_enabled(flags, script_flags::bch_sighash_forkid);
-
-        // Check base sighash type is defined (all=1, none=2, single=3)
-        if (base_type < sighash_algorithm::all || base_type > sighash_algorithm::single) {
-            return {error::sig_hashtype, op_code};
-        }
-
-        // Forkid enforcement
-        if ( ! forkid_enabled && has_forkid) {
-            return {error::illegal_forkid, op_code};
-        }
-        if (forkid_enabled && ! has_forkid) {
-            return {error::must_use_forkid, op_code};
-        }
-
-        // UTXOS validation (BCHN: CheckSighashEncoding, post-isDefined block)
-        // SIGHASH_UTXOS (0x20) requires: tokens enabled, forkid used, forkid enabled, no anyonecanpay.
-        if (has_utxos) {
-            auto const tokens_enabled = chain::script::is_enabled(flags, script_flags::bch_tokens);
-            if ( ! tokens_enabled || ! has_forkid || ! forkid_enabled || has_anyone_can_pay) {
-                return {error::sig_hashtype, op_code};
-            }
-        }
-    }
-
-    return {};
+    return check_sighash_encoding(endorsement.back(), program, op_code);
 }
 
 // Check data signature encoding (DER, low-S) for OP_CHECKDATASIG.
@@ -1820,6 +1869,169 @@ interpreter::result check_data_signature_encoding(data_chunk const& sig, program
     return {};
 }
 
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+// With the rules of CHIP-2026-06 a signature check is charged before the
+// verifier runs, and the script stops there when it cannot pay for it: a
+// script cannot make the node verify a signature it has no budget for.
+inline
+interpreter::result check_limits_before_verifying(program const& program, opcode op_code, bool hash_iterations_too) {
+    if ( ! program.is_chip_vm_limits_enabled()) {
+        return {};
+    }
+    if (program.get_metrics().is_over_op_cost_limit()) {
+        return {error::op_cost_limit, op_code};
+    }
+    if (hash_iterations_too && program.get_metrics().is_over_hash_iters_limit()) {
+        return {error::too_many_hash_iters, op_code};
+    }
+    return {};
+}
+
+// Which signatures the secp256k1 component of a compound key may be signed
+// with. The bit-field form of OP_CHECKMULTISIG takes Schnorr ones only.
+enum class secp256k1_signatures {
+    schnorr_or_ecdsa,
+    schnorr_only,
+};
+
+// The two signatures of a compound one, once each is well formed for the
+// scheme of its key. `signature` carries no signature hash type.
+// BCHN: CheckSigEncodingForKey.
+inline
+std::expected<compound_signature, interpreter::result> split_and_check_compound_signature(
+    byte_span signature, compound_key const& key, secp256k1_signatures allowed, program const& program, opcode op_code) {
+
+    auto const parts = split_compound_signature(signature, key.first_info.scheme, key.second_info.scheme);
+    if ( ! parts) {
+        return std::unexpected(interpreter::result{error::sig_compound, op_code});
+    }
+
+    // The first component of a compound key is always a secp256k1 one. A
+    // signature of 64 bytes is a Schnorr one; any other is an ECDSA one.
+    if (parts->first.size() != schnorr_signature_size) {
+        if (allowed == secp256k1_signatures::schnorr_only) {
+            return std::unexpected(interpreter::result{error::sig_nonschnorr, op_code});
+        }
+        auto const encoding = check_data_signature_encoding(data_chunk(parts->first.begin(), parts->first.end()), program, op_code);
+        if ( ! encoding) {
+            return std::unexpected(encoding);
+        }
+    }
+
+    // The second is an SLH-DSA-SHA2-128s one, the only other scheme there is.
+    // The split took exactly its size, so there is nothing left to check.
+    if (key.second_info.scheme != signature_scheme::slhdsa128s) {
+        return std::unexpected(interpreter::result{error::sig_scheme, op_code});
+    }
+    return *parts;
+}
+
+// Whether both signatures of a compound one sign `digest`.
+inline
+bool verify_compound_signature(compound_key const& key, compound_signature const& signature, hash_digest const& digest, program const& program) {
+    // A failed check is final under NULLFAIL: both checks may be deferred.
+    KTH_SIGCHECK_DEFER_SCOPE(chain::script::is_enabled(program.flags(), script_flags::bch_nullfail));
+    bool first_verified = false;
+    if (signature.first.size() == schnorr_signature_size) {
+        first_verified = verify_schnorr(key.first, digest, signature.first);
+    } else {
+        ec_signature parsed;
+        der_signature const der(signature.first.begin(), signature.first.end());
+        auto const strict = chain::script::is_enabled(program.flags(), script_flags::bip66_rule);
+        first_verified = parse_signature(parsed, der, strict) && verify_signature(key.first, digest, parsed);
+    }
+    if ( ! first_verified) {
+        return false;
+    }
+    // The key is the type byte and the key of the scheme. The signature is
+    // over the digest itself, with no context.
+    return slhdsa128s::verify(key.second.subspan(1), signature.second, digest);
+}
+
+// A transaction signature made with a compound key: both signatures over the
+// same signature hash, and one signature hash type after them.
+// Returns the result and the bytes hashed.
+inline
+std::pair<interpreter::result, size_t> check_compound_transaction_signature(
+    program& program, compound_key const& key, data_chunk const& endorsement, chain::script const& script_code,
+    secp256k1_signatures allowed, opcode op_code) {
+
+    // Empty signature: not an encoding error, just a failed verification.
+    if (endorsement.empty()) {
+        return {{error::incorrect_signature, op_code}, 0};
+    }
+
+    auto const sighash = endorsement.back();
+    auto const signature = split_and_check_compound_signature(
+        byte_span{endorsement}.first(endorsement.size() - 1), key, allowed, program, op_code);
+    if ( ! signature) {
+        return {signature.error(), 0};
+    }
+    auto const sighash_result = check_sighash_encoding(sighash, program, op_code);
+    if ( ! sighash_result) {
+        return {sighash_result, 0};
+    }
+
+    program.get_metrics().add_sig_checks(key.sig_check_cost());
+    auto const limits = check_limits_before_verifying(program, op_code, false);
+    if ( ! limits) {
+        return {limits, 0};
+    }
+
+    auto const [digest, size] = chain::script::generate_signature_hash(
+        program.transaction(),
+        program.input_index(),
+        script_code,
+        sighash,
+        program.flags(),
+        program.value(),
+        program.sighash_cache());
+    program.get_metrics().add_hash_iterations(size, true);
+
+    if ( ! verify_compound_signature(key, *signature, digest, program)) {
+        if (chain::script::is_enabled(program.flags(), script_flags::bch_nullfail)) {
+            return {{error::sig_nullfail, op_code}, size};
+        }
+        return {{error::incorrect_signature, op_code}, size};
+    }
+    return {{}, size};
+}
+
+// A data signature made with a compound key: both signatures over the SHA-256
+// of the message. Returns the result and the size of the message.
+inline
+std::pair<interpreter::result, size_t> check_compound_data_signature(
+    program& program, compound_key const& key, data_chunk const& sig, data_chunk const& message, opcode op_code) {
+
+    auto const message_size = message.size();
+    if (sig.empty()) {
+        return {{error::incorrect_signature, op_code}, message_size};
+    }
+
+    auto const signature = split_and_check_compound_signature(
+        sig, key, secp256k1_signatures::schnorr_or_ecdsa, program, op_code);
+    if ( ! signature) {
+        return {signature.error(), 0};
+    }
+
+    program.get_metrics().add_sig_checks(key.sig_check_cost());
+    program.get_metrics().add_hash_iterations(message_size, false);
+    auto const limits = check_limits_before_verifying(program, op_code, true);
+    if ( ! limits) {
+        return {limits, message_size};
+    }
+
+    auto const digest = sha256_hash(byte_span{message.data(), message.size()});
+    if ( ! verify_compound_signature(key, *signature, digest, program)) {
+        if (chain::script::is_enabled(program.flags(), script_flags::bch_nullfail)) {
+            return {{error::sig_nullfail, op_code}, message_size};
+        }
+        return {{error::incorrect_signature, op_code}, message_size};
+    }
+    return {{}, message_size};
+}
+#endif // KTH_WITH_HYBRID_SIGNATURES
+
 inline
 std::pair<interpreter::result, size_t> op_check_sig_common(program& program, opcode op_code) {
     if (program.size() < 2) {
@@ -1828,6 +2040,17 @@ std::pair<interpreter::result, size_t> op_check_sig_common(program& program, opc
 
     auto const public_key = program.pop();
     auto endorsement = program.pop();
+
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+    if (auto const key = compound_key_of(public_key, program)) {
+        chain::script script_code(program.subscript());
+        if (should_find_and_delete(endorsement, program.flags())) {
+            script_code = find_and_delete_endorsement(script_code, endorsement);
+        }
+        return check_compound_transaction_signature(
+            program, *key, endorsement, script_code, secp256k1_signatures::schnorr_or_ecdsa, op_code);
+    }
+#endif
 
     // Check signature encoding (DER, hashtype, forkid, low-S) before any verification.
     // BCHN: CheckTransactionSignatureEncoding
@@ -1852,6 +2075,18 @@ std::pair<interpreter::result, size_t> op_check_sig_common(program& program, opc
     if (endorsement.empty()) {
         return {{error::incorrect_signature, op_code}, 0};
     }
+
+    bool sig_check_charged = false;
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+    if (hybrid_signatures_enabled(program)) {
+        program.get_metrics().add_sig_checks(1);
+        sig_check_charged = true;
+        auto const limits = check_limits_before_verifying(program, op_code, false);
+        if ( ! limits) {
+            return {limits, 0};
+        }
+    }
+#endif
 
     // Parse endorsement (sighash byte + signature).
     uint8_t sighash;
@@ -1885,7 +2120,9 @@ std::pair<interpreter::result, size_t> op_check_sig_common(program& program, opc
 
         // BCHN: TallySigChecks(1) and TallyHashOp are called whenever sig is non-empty,
         // regardless of verification success/failure, and before the NULLFAIL check.
-        program.get_metrics().add_sig_checks(1);
+        if ( ! sig_check_charged) {
+            program.get_metrics().add_sig_checks(1);
+        }
         program.get_metrics().add_hash_iterations(size, true);
 
         if ( ! verified) {
@@ -1928,7 +2165,9 @@ std::pair<interpreter::result, size_t> op_check_sig_common(program& program, opc
 
     // BCHN: TallySigChecks(1) and TallyHashOp are called whenever sig is non-empty,
     // regardless of verification success/failure, and before the NULLFAIL check.
-    program.get_metrics().add_sig_checks(1);
+    if ( ! sig_check_charged) {
+        program.get_metrics().add_sig_checks(1);
+    }
     if (size > 0) {
         program.get_metrics().add_hash_iterations(size, true);
     }
@@ -1991,6 +2230,12 @@ std::pair<interpreter::result, size_t> op_check_data_common(program& program, op
     auto const message = program.pop();
     auto const sig = program.pop();
 
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+    if (auto const key = compound_key_of(public_key, program)) {
+        return check_compound_data_signature(program, *key, sig, message, op_code);
+    }
+#endif
+
     // Validate signature encoding (DER format + low-S) — BCHN: CheckDataSignatureEncoding.
     // Schnorr signatures (64 bytes) skip DER/low-S checks.
     if ( ! sig.empty() && sig.size() != schnorr_signature_size) {
@@ -2010,6 +2255,19 @@ std::pair<interpreter::result, size_t> op_check_data_common(program& program, op
 
     bool success = false;
     if ( ! sig.empty()) {
+        bool charged = false;
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+        if (hybrid_signatures_enabled(program)) {
+            program.get_metrics().add_sig_checks(1);
+            program.get_metrics().add_hash_iterations(message_size, false);
+            charged = true;
+            auto const limits = check_limits_before_verifying(program, op_code, true);
+            if ( ! limits) {
+                return {limits, message_size};
+            }
+        }
+#endif
+
         // Hash the message with SHA256
         auto const msg_hash = sha256_hash(byte_span{message.data(), message.size()});
 
@@ -2036,8 +2294,10 @@ std::pair<interpreter::result, size_t> op_check_data_common(program& program, op
 
         // BCHN: TallySigChecks(1) and TallyHashOp are called whenever sig is non-empty,
         // regardless of verification success/failure, and before the NULLFAIL check.
-        program.get_metrics().add_sig_checks(1);
-        program.get_metrics().add_hash_iterations(message_size, false);
+        if ( ! charged) {
+            program.get_metrics().add_sig_checks(1);
+            program.get_metrics().add_hash_iterations(message_size, false);
+        }
 
         // NULLFAIL: non-empty signature that fails verification must error
         if ( ! success && chain::script::is_enabled(program.flags(), script_flags::bch_nullfail)) {
@@ -2210,6 +2470,25 @@ interpreter::result op_check_multisig_internal(program& program, opcode op_code)
             auto const& endorsement = bottom_sig(isig);
             auto const& pub_key = bottom_key(ikey);
 
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+            if (auto const key = compound_key_of(pub_key, program)) {
+                // Every signature the bit field names has to verify.
+                auto const [res, size] = check_compound_transaction_signature(
+                    program, *key, endorsement, script_code, secp256k1_signatures::schnorr_only, op_code);
+                if (res.error == error::incorrect_signature) {
+                    return {error::sig_nullfail, op_code};
+                }
+                if ( ! res) {
+                    return res;
+                }
+                auto const limits = check_limits_before_verifying(program, op_code, true);
+                if ( ! limits) {
+                    return limits;
+                }
+                continue;
+            }
+#endif
+
             // Check signature encoding (sighash, forkid) — BCHN: CheckTransactionSignatureEncoding
             auto const sig_enc_result = check_transaction_signature_encoding(endorsement, program, op_code);
             if ( ! sig_enc_result) {
@@ -2240,6 +2519,18 @@ interpreter::result op_check_multisig_internal(program& program, opcode op_code)
                 return {error::sig_nonschnorr, op_code};
             }
 
+            bool sig_check_charged = false;
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+            if (hybrid_signatures_enabled(program)) {
+                program.get_metrics().add_sig_checks(1);
+                sig_check_charged = true;
+                auto const limits = check_limits_before_verifying(program, op_code, false);
+                if ( ! limits) {
+                    return limits;
+                }
+            }
+#endif
+
             // Verify Schnorr signature
             auto const [sighash_digest, size] = chain::script::generate_signature_hash(
                 program.transaction(),
@@ -2264,8 +2555,18 @@ interpreter::result op_check_multisig_internal(program& program, opcode op_code)
             }
 
             // BCHN: TallySigChecks(1) per Schnorr signature verified
-            program.get_metrics().add_sig_checks(1);
+            if ( ! sig_check_charged) {
+                program.get_metrics().add_sig_checks(1);
+            }
             program.get_metrics().add_hash_iterations(size, true);
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+            if (hybrid_signatures_enabled(program)) {
+                auto const limits = check_limits_before_verifying(program, op_code, true);
+                if ( ! limits) {
+                    return limits;
+                }
+            }
+#endif
         }
 
         // Verify all bits consumed
@@ -2329,7 +2630,8 @@ interpreter::result op_check_multisig_internal(program& program, opcode op_code)
             }
         }
 
-        auto const pubkey_result = check_pubkey_encoding(*public_key, program, op_code);
+        // This form of the opcode takes secp256k1 keys and ECDSA signatures only.
+        auto const pubkey_result = check_secp256k1_pubkey_encoding(*public_key, program, op_code);
         if ( ! pubkey_result) {
             return pubkey_result;
         }

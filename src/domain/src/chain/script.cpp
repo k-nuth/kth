@@ -548,6 +548,25 @@ std::pair<hash_digest, size_t> script::generate_signature_hash(
     , script_version version
 #endif // ! KTH_CURRENCY_BCH
     , uint64_t value
+) {
+    return generate_signature_hash(tx, input_index, script_code, sighash_type, active_flags,
+#if ! defined(KTH_CURRENCY_BCH)
+        version,
+#endif // ! KTH_CURRENCY_BCH
+        value, nullptr);
+}
+
+// static
+std::pair<hash_digest, size_t> script::generate_signature_hash(
+    transaction const& tx
+    , uint32_t input_index
+    , script const& script_code
+    , uint8_t sighash_type
+    , script_flags_t active_flags
+#if ! defined(KTH_CURRENCY_BCH)
+    , script_version version
+#endif // ! KTH_CURRENCY_BCH
+    , uint64_t value
     , sighash_cache* shared
 ) {
 
@@ -571,6 +590,26 @@ std::pair<hash_digest, size_t> script::generate_signature_hash(
             return {};
     }
 #endif // KTH_CURRENCY_BCH
+}
+
+// static
+std::pair<bool, size_t> script::check_signature(
+    ec_signature const& signature
+    , uint8_t sighash_type
+    , data_chunk const& public_key
+    , script const& script_code
+    , transaction const& tx
+    , uint32_t input_index
+    , script_flags_t active_flags
+#if ! defined(KTH_CURRENCY_BCH)
+    , script_version version
+#endif // ! KTH_CURRENCY_BCH
+    , uint64_t value) {
+    return check_signature(signature, sighash_type, public_key, script_code, tx, input_index, active_flags,
+#if ! defined(KTH_CURRENCY_BCH)
+        version,
+#endif // ! KTH_CURRENCY_BCH
+        value, nullptr);
 }
 
 // static
@@ -1065,6 +1104,16 @@ operation::list operations(script const& s) {
     // ************************************************************************
 
     while ( ! reader.is_exhausted()) {
+        // An opcode with no payload in the script, which nearly every opcode
+        // of a script is, is the whole operation: it is built in the list, as
+        // operation::from_data would return it.
+        auto const code = opcode(*reader.peek_byte());
+        if ( ! operation::is_payload(code)) {
+            reader.unsafe_skip_byte();
+            res.emplace_back(code);
+            continue;
+        }
+
         auto op = operation::from_data(reader);
         if ( ! op) {
             res.emplace_back(operation{});

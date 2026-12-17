@@ -8,6 +8,7 @@
 #include <kth/capi/config/settings.h>
 #include <kth/capi/config/settings_helper.hpp>
 #include <kth/capi/conversions/config.hpp>
+#include <kth/capi/node.h>
 
 TEST_CASE("C settings preserve selected network consensus defaults", "[capi][network_context]") {
     for (auto net : {kth_network_mainnet, kth_network_testnet, kth_network_regtest
@@ -149,5 +150,41 @@ TEST_CASE("C settings loaded from a tempnet file rebuild network defaults before
             CHECK(actual.database.directory == (overrides ? kth::path{"selected-database"} : expected.database.directory));
         }
     }
+}
+#endif
+
+#if defined(KTH_CURRENCY_BCH)
+TEST_CASE("C settings carry the date of Peano, which no network has by default", "[capi][network_context][peano]") {
+    for (auto net : {kth_network_mainnet, kth_network_testnet, kth_network_regtest,
+                     kth_network_testnet4, kth_network_scalenet, kth_network_chipnet}) {
+        CAPTURE(int(net));
+        auto raw = new kth_settings(kth_config_settings_default(net));
+        std::unique_ptr<kth_settings, decltype(&kth_config_settings_destruct)> settings(raw, kth_config_settings_destruct);
+        CHECK(settings->chain.peano_activation_time == UINT64_MAX);
+        CHECK(kth::capi::helpers::settings_to_cpp(*settings).chain.peano_activation_time == UINT64_MAX);
+
+        settings->chain.peano_activation_time = 1794744000;
+        auto const dated = kth::capi::helpers::settings_to_cpp(*settings);
+        CHECK(dated.chain.peano_activation_time == 1794744000);
+        CHECK(dated.chain.cantor_activation_time == kth::node::configuration(kth::network_to_cpp(net)).chain.cantor_activation_time);
+    }
+}
+
+TEST_CASE("A node is built for a date of Peano only where the hybrid signatures are validated", "[capi][network_context][peano]") {
+    auto raw = new kth_settings(kth_config_settings_default(kth_network_regtest));
+    std::unique_ptr<kth_settings, decltype(&kth_config_settings_destruct)> settings(raw, kth_config_settings_destruct);
+
+    auto const undated = kth_node_construct(settings.get(), 0);
+    REQUIRE(undated != nullptr);
+    kth_node_destruct(undated);
+
+    settings->chain.peano_activation_time = 1794744000;
+    auto const dated = kth_node_construct(settings.get(), 0);
+#if defined(KTH_WITH_HYBRID_SIGNATURES)
+    REQUIRE(dated != nullptr);
+    kth_node_destruct(dated);
+#else
+    CHECK(dated == nullptr);
+#endif
 }
 #endif

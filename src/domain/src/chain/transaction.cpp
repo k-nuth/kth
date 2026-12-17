@@ -986,14 +986,14 @@ std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t in
     return verify_with_sigchecks(tx, input_index, flags, input_script, prevout_script, value, nullptr);
 }
 
-std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t input_index, script_flags_t flags, script const& input_script, script const& prevout_script, uint64_t value, sighash_cache* shared) {
+std::pair<code, machine::metrics> verify_with_metrics(transaction const& tx, uint32_t input_index, script_flags_t flags, script const& input_script, script const& prevout_script, uint64_t value, sighash_cache* shared) {
     using machine::program;
     code ec;
 
     // SIGPUSHONLY: scriptSig must contain only push operations.
     if (script::is_enabled(flags, machine::script_flags::bch_sigpushonly)) {
         if ( ! script::is_relaxed_push(input_script.operations())) {
-            return {error::sig_pushonly, 0};
+            return {error::sig_pushonly, {}};
         }
     }
 
@@ -1002,27 +1002,29 @@ std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t in
     // take it along.
     input.set_sighash_cache(shared);
     if ((ec = input.evaluate().error)) {
-        return {ec, 0};
+        return {ec, {}};
     }
 
     program prevout(prevout_script, input);
     if ((ec = prevout.evaluate().error)) {
-        return {ec, 0};
+        return {ec, {}};
     }
 
     if ( ! prevout.stack_result(false)) {
-        return {error::stack_false, 0};
+        return {error::stack_false, {}};
     }
 
     bool const is_p2sh_20 = prevout_script.is_pay_to_script_hash(flags);
     bool const is_p2sh_32 = prevout_script.is_pay_to_script_hash_32(flags);
     bool const is_p2sh = is_p2sh_20 || is_p2sh_32;
 
-    uint32_t total_sig_checks = prevout.get_metrics().sig_checks();
+    // One count for the whole input: each script goes on from where the one
+    // before it ended.
+    auto total = prevout.get_metrics();
 
     if (is_p2sh) {
         if ( ! script::is_relaxed_push(input_script.operations())) {
-            return {error::sig_pushonly, 0};
+            return {error::sig_pushonly, {}};
         }
 
         // Segwit recovery (BCHN): before P2SH evaluation, if the redeem script
@@ -1033,43 +1035,52 @@ std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t in
             ! script::is_enabled(flags, machine::script_flags::bch_disallow_segwit_recovery) &&
             input_script.operations().size() == 1 &&
             is_witness_program(input.top())) {
-            return {error::success, 0};
+            return {error::success, total};
         }
 
         script embedded_script(input.pop(), false);
 
+        // The redeem script runs on the stack the unlocking script left, and
+        // its count goes on from the locking script's.
         program embedded(embedded_script, std::move(input), true);
+        embedded.get_metrics() = total;
         if ((ec = embedded.evaluate().error)) {
-            return {ec, 0};
+            return {ec, {}};
         }
 
         if ( ! embedded.stack_result(false)) {
-            return {error::stack_false, 0};
+            return {error::stack_false, {}};
         }
 
         if (script::is_enabled(flags, machine::script_flags::bch_cleanstack) && embedded.size() != 1) {
-            return {error::cleanstack, 0};
+            return {error::cleanstack, {}};
         }
 
-        total_sig_checks = embedded.get_metrics().sig_checks();
+        total = embedded.get_metrics();
     }
 
     if ( ! is_p2sh && script::is_enabled(flags, machine::script_flags::bch_cleanstack) && prevout.size() != 1) {
-        return {error::cleanstack, 0};
+        return {error::cleanstack, {}};
     }
 
     // INPUT_SIGCHECKS: density limit on signature checks per input.
     if (script::is_enabled(flags, machine::script_flags::bch_input_sigchecks)) {
         int64_t const sig_size = int64_t(input_script.serialized_size(false));
         int64_t const min_sig_size =
-            int64_t(total_sig_checks) * sigchecks_input_density_factor
+            int64_t(total.sig_checks()) * sigchecks_input_density_factor
             - sigchecks_input_density_offset;
         if (sig_size < min_sig_size) {
-            return {error::invalid_script, 0};
+            return {error::invalid_script, {}};
         }
     }
 
-    return {error::success, total_sig_checks};
+    return {error::success, total};
+}
+
+std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t input_index, script_flags_t flags, script const& input_script, script const& prevout_script, uint64_t value, sighash_cache* shared) {
+    auto const [ec, total] = verify_with_metrics(tx, input_index, flags, input_script, prevout_script, value, shared);
+    // Errors report no signature checks.
+    return {ec, ec ? size_t(0) : size_t(total.sig_checks())};
 }
 
 std::pair<code, size_t> verify_with_sigchecks(transaction const& tx, uint32_t input, script_flags_t flags) {

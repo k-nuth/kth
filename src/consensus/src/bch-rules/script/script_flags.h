@@ -126,4 +126,10 @@ enum {
 
     // Upgrade 12
     SCRIPT_ENABLE_MAY2026 = (1U << 30),
+
+    // Upgrade 13: enable the signature-scheme registry (type-prefixed public
+    // keys, e.g. SLH-DSA-SHA2-128s) and compound/hybrid keys in the check-sig
+    // opcodes. The legacy null-dummy OP_CHECKMULTISIG mode stays ECDSA-only.
+    // See doc/sig-schemes.md.
+    SCRIPT_ENABLE_SIG_SCHEMES = (1U << 31),
 };

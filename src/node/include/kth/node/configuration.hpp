@@ -6,6 +6,7 @@
 #define KTH_NODE_CONFIGURATION_HPP
 
 #include <filesystem>
+#include <string_view>
 
 #include <kth/blockchain.hpp>
 
@@ -62,6 +63,13 @@ struct KND_API configuration {
     network::settings network;
 #endif
 };
+
+/// A date for Peano asks the node to follow a chain with the hybrid
+/// signatures, all that Peano carries so far. Why this build cannot validate
+/// that chain: it was built without the feature. Empty when it can, and when
+/// the settings carry no date.
+[[nodiscard]]
+KND_API std::string_view peano_date_refusal(configuration const& cfg);
 
 } // namespace kth::node
 
