@@ -151,7 +151,21 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
     , hash_rate_wake_(owner_)
     , ready_(owner_, 1)
     , publications_(owner_, 1)
-{}
+{
+    if (settings.jd.verify_address.empty()) return;
+    auto const verify = endpoint(settings.jd.verify_address);
+    verify_ = std::make_unique<jd_connection>(owner_, verify.host, verify.port,
+        authority(settings.jd.verify_authority_public_key),
+        std::chrono::seconds(settings.jd.response_timeout_seconds), handshakes);
+    verify_session_ = std::make_unique<jd_session>(jd_peer::verify, verify.host,
+        verify.port, settings.jd.user_identity, false);
+    jobs_.use_verification(true);
+}
+
+bool jd_client::upstreams_ready() const {
+    return mining_session_.ready() && declaration_session_.ready()
+        && ( ! verify_session_ || verify_session_->ready());
+}
 
 ::asio::awaitable<void> jd_client::serve(jd_connection& connection,
     jd_session& session, char const* name, bool* negotiation_timeout) {
@@ -175,7 +189,8 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         if ( ! header) return false;
         auto const payload = source.read_bytes(source.remaining_size());
         if ( ! payload) return false;
-        auto const peer = &session == &mining_session_ ? jd_peer::mining : jd_peer::declaration;
+        auto const peer = &session == &mining_session_ ? jd_peer::mining
+            : &session == &declaration_session_ ? jd_peer::declaration : jd_peer::verify;
         // Share replies name one submission. Success leaves the job in place.
         // An error falls back only for a share on the accepted declaration
         // (sv2-spec 6.2); a stale or unknown sequence must not end JD mining.
@@ -192,7 +207,7 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
             return true;
         }
         bool const payout = header->extension() == requested_payout_outputs_extension
-            && peer == jd_peer::declaration;
+            && peer != jd_peer::mining;
         if (session.ready() && ((header->extension() == 0
                 && (peer == jd_peer::declaration
                     || header->msg_type == set_custom_mining_job_success::message_type
@@ -228,10 +243,11 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         }
         if (session.ready()) {
             deadline.cancel();
-            if ( ! published_ && mining_session_.ready() && declaration_session_.ready()) {
+            if ( ! published_ && upstreams_ready()) {
                 published_ = true;
                 (void)ready_.try_send(std::error_code{}, 1);
-                spdlog::info("[sv2 jd] Both upstreams ready; starting local declarations");
+                spdlog::info(verify_ ? "[sv2 jd] Pool, JDS and verify node ready; starting local declarations"
+                    : "[sv2 jd] Both upstreams ready; starting local declarations");
                 wake_declarations();
             }
         }
@@ -312,6 +328,11 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
     co_await serve(*jds_replacement_, declaration_session_, "JDS");
 }
 
+::asio::awaitable<void> jd_client::serve_verify() {
+    if ( ! verify_) co_return;
+    co_await serve(*verify_, *verify_session_, "verify node");
+}
+
 bool jd_client::send_declaration(data_chunk frame) {
     return declaration_io_.load()->send(std::move(frame));
 }
@@ -346,7 +367,7 @@ bool jd_client::send_declaration(data_chunk frame) {
         co_await declare_templates();
     };
     co_await (serve(mining_, mining_session_, "pool")
-        && serve_declaration()
+        && serve_declaration() && serve_verify()
         && declarations() && receive_work() && report_hash_rate());
 }
 
@@ -422,7 +443,8 @@ bool jd_client::dispatch(jd_declaration::result result) {
         wake_declarations();
     }
     if (( ! result.declaration.empty() && ! send_declaration(std::move(result.declaration)))
-        || ( ! result.mining.empty() && ! mining_.send(std::move(result.mining)))) {
+        || ( ! result.mining.empty() && ! mining_.send(std::move(result.mining)))
+        || ( ! result.verify.empty() && ( ! verify_ || ! verify_->send(std::move(result.verify))))) {
         spdlog::warn("[sv2 jd] Upstream output queue refused declaration; continuing solo mining");
         stop();
         return false;
@@ -456,7 +478,7 @@ bool jd_client::dispatch(jd_declaration::result result) {
             stop();
             co_return;
         }
-        if (chain_ && mining_session_.ready() && declaration_session_.ready() && jobs_.pending()) {
+        if (chain_ && upstreams_ready() && jobs_.pending()) {
             auto const view = chain_->chain_view();
             if (view && jobs_.has_template()
                 && view->tip_hash != jobs_.template_value().previous_block_hash) {
@@ -467,7 +489,7 @@ bool jd_client::dispatch(jd_declaration::result result) {
                 retire_cached();
             }
         }
-        if (chain_ && mining_session_.ready() && declaration_session_.ready() && ! jobs_.pending()) {
+        if (chain_ && upstreams_ready() && ! jobs_.pending()) {
             auto const view = chain_->chain_view();
             // The pool had no payout outputs for this tip a moment ago. The
             // tip is the same, so nothing else would declare it again.
@@ -564,6 +586,7 @@ void jd_client::stop() {
     auto* const declaration = declaration_io_.load();
     declaration->stop();
     if (declaration != &declaration_) declaration_.stop();
+    if (verify_) verify_->stop();
     (void)ready_.try_send(std::make_error_code(std::errc::operation_canceled), 0);
     ready_.cancel();
     ready_.close();

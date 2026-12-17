@@ -86,9 +86,10 @@ data_chunk jd_session::start() {
     setup.max_version = 2;
     // The downstream engine permits version rolling, so a fixed-version pool
     // cannot account for the same work without changing its search space.
+    // The verify node declares nothing, so its connection is Coinbase-Only.
     setup.flags = peer_ == jd_peer::mining
         ? mining_flag_requires_work_selection | mining_flag_requires_version_rolling
-        : full_template_ ? jd_flag_declare_tx_data : 0;
+        : peer_ == jd_peer::declaration && full_template_ ? jd_flag_declare_tx_data : 0;
     setup.endpoint_host = host_;
     setup.endpoint_port = port_;
     // sv2-spec 3.6.1: vendor names the developer and its version, and
@@ -170,7 +171,7 @@ jd_session::result jd_session::process_setup(message_header const& header, byte_
         state_ = state::ready;
         return {{}, false, true, {}};
     }
-    if (peer_ == jd_peer::declaration) {
+    if (peer_ != jd_peer::mining) {
         // The response has to arrive before any Job Declaration message.
         // Silence is not a refusal: the caller closes this socket and opens
         // one that does not negotiate.
@@ -211,6 +212,10 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
         payout_outputs_ = std::find(success->supported_extensions.begin(),
             success->supported_extensions.end(), requested_payout_outputs_extension)
             != success->supported_extensions.end();
+        // VerifyPayoutOutputs is the only reason for this connection.
+        if (peer_ == jd_peer::verify && ! payout_outputs_) {
+            return fail("verify node did not grant Requested Payout Outputs");
+        }
         state_ = state::ready;
         return {{}, false, true, {}};
     }
@@ -221,6 +226,7 @@ jd_session::result jd_session::process_extensions(message_header const& header, 
         }
         // An extension this node does not implement, and the pool requires it.
         if ( ! error->required_extensions.empty()) return fail("upstream requires an unsupported extension");
+        if (peer_ == jd_peer::verify) return fail("verify node did not grant Requested Payout Outputs");
         payout_outputs_ = false;
         state_ = state::ready;
         return {{}, false, true, {}};

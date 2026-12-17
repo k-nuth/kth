@@ -94,6 +94,21 @@ bool validate_jd_settings(sv2_settings const& settings, std::string& error) {
         error = "sv2.jd.jds_authority_public_key must be an SV2 Noise authority public key";
         return false;
     }
+    // The verify node is optional, and pinned like the others when it is set.
+    if (jd.verify_address.empty() != jd.verify_authority_public_key.empty()) {
+        error = "sv2.jd.verify_address and sv2.jd.verify_authority_public_key must be set together";
+        return false;
+    }
+    if ( ! jd.verify_address.empty() && ! parse_jd_endpoint(jd.verify_address)) {
+        error = "sv2.jd.verify_address must be a host:port or [IPv6]:port with a nonzero port";
+        return false;
+    }
+    if ( ! jd.verify_authority_public_key.empty()
+        && (jd.verify_authority_public_key.size() > 128
+            || ! noise_parse_authority_key(jd.verify_authority_public_key))) {
+        error = "sv2.jd.verify_authority_public_key must be an SV2 Noise authority public key";
+        return false;
+    }
     // It goes out as a STR0_255 (OpenExtendedMiningChannel.user_identity and
     // AllocateMiningJobToken.user_identifier): printable ASCII only.
     if (jd.user_identity.empty() || jd.user_identity.size() > 255

@@ -18,7 +18,9 @@
 
 namespace kth::node::sv2 {
 
-enum class jd_peer { mining, declaration };
+// verify is a second node, which did not issue the token, that recomputes
+// the payout outputs (CHIP-2026-12 0x5052 VerifyPayoutOutputs).
+enum class jd_peer { mining, declaration, verify };
 
 // One upstream's setup and channel state. Socket ownership and deadlines stay
 // with the connection; this state only consumes complete authenticated frames.

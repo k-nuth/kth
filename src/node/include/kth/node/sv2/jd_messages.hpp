@@ -202,6 +202,11 @@ inline constexpr uint16_t requested_payout_outputs_extension = 0x5052;
 inline constexpr uint32_t exact_outputs_flag = 1u;
 
 inline constexpr std::string_view error_stale_payout_outputs = "stale-payout-outputs";
+// VerifyPayoutOutputs.Error codes (CHIP-2026-12 0x5052 Limits and Error Codes)
+// that say to ask again later: the node limits verify requests, or does not
+// yet hold the payout anchor of the token.
+inline constexpr std::string_view error_verify_rate_limited = "verify-rate-limited";
+inline constexpr std::string_view error_unknown_anchor = "unknown-anchor";
 // A declared or custom job whose parent is not the pool's chain tip, and one the
 // pool could not check at the moment. Neither says the job is wrong.
 inline constexpr std::string_view error_stale_chain_tip = "stale-chain-tip";
@@ -301,6 +306,66 @@ struct request_payout_outputs_error {
     [[nodiscard]] size_t serialized_size() const { return 4 + 1 + error_code.size(); }
     [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
     [[nodiscard]] static expect<request_payout_outputs_error> from_data(byte_reader& source);
+};
+
+// VerifyPayoutOutputs: the layout of RequestPayoutOutputs with
+// user_identifier, the AllocateMiningJobToken identity, after the token. Sent
+// to a second node that did not issue the token.
+struct verify_payout_outputs {
+    static constexpr uint8_t message_type = 0x04;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = requested_payout_outputs_extension;
+
+    uint32_t request_id = 0;
+    data_chunk mining_job_token;
+    std::string user_identifier;
+    uint64_t available_payout_value = 0;
+    uint32_t height = 0;
+    hash_digest prev_hash{};
+    uint32_t nbits = 0;
+    data_chunk coinbase_script_head;
+    std::string operator_name;
+    std::string node_subversion;
+
+    [[nodiscard]] size_t serialized_size() const;
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<verify_payout_outputs> from_data(byte_reader& source);
+};
+
+// VerifyPayoutOutputs.Success: the layout of RequestPayoutOutputs.Success,
+// recomputed by the second node for a byte-for-byte comparison.
+struct verify_payout_outputs_success {
+    static constexpr uint8_t message_type = 0x05;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = requested_payout_outputs_extension;
+
+    uint32_t request_id = 0;
+    uint32_t flags = 0;
+    uint32_t coinbase_tx_version = 0;
+    uint32_t coinbase_tx_input_sequence = 0;
+    uint32_t coinbase_tx_locktime = 0;
+    data_chunk coinbase_tx_outputs;
+    data_chunk coinbase_prefix;
+
+    [[nodiscard]] size_t serialized_size() const;
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<verify_payout_outputs_success> from_data(byte_reader& source);
+    // Every field but request_id equals the answer of the pool, byte for byte.
+    [[nodiscard]] bool same_outputs(request_payout_outputs_success const& pool) const;
+};
+
+// VerifyPayoutOutputs.Error: the layout of RequestPayoutOutputs.Error.
+struct verify_payout_outputs_error {
+    static constexpr uint8_t message_type = 0x06;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = requested_payout_outputs_extension;
+
+    uint32_t request_id = 0;
+    std::string error_code;
+
+    [[nodiscard]] size_t serialized_size() const { return 4 + 1 + error_code.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<verify_payout_outputs_error> from_data(byte_reader& source);
 };
 
 struct payout_outputs_stale {

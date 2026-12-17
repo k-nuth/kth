@@ -508,6 +508,29 @@ were requested, with `stale-payout-outputs`, ends the attempt the same way:
 no fallback, and the tip is declared again after the wait. Every other code
 on those two messages is a refusal.
 
+`sv2.jd.verify_address` and `sv2.jd.verify_authority_public_key`, set
+together or not at all, name a second node of the pool, one that did not
+issue the tokens, pinned like the other two. With them set, the node opens a
+third connection: a Coinbase-Only Job Declaration `SetupConnection` (no
+`DECLARE_TX_DATA`), then `RequestExtensions` for Requested Payout Outputs,
+which that node must grant. Declarations start once the pool, the JDS and the
+verify node are all ready.
+
+Every `RequestPayoutOutputs.Success` that passes the checks above then goes
+to the verify node before anything is declared. `VerifyPayoutOutputs` carries
+the fields of the request, with the configured identity as `user_identifier`
+after the token, and only one is in flight at a time. The job is declared
+only when `VerifyPayoutOutputs.Success` equals the answer of the pool byte for
+byte: flags, version, input sequence, lock time, outputs and
+`coinbase_prefix`. Until then downstream miners keep the work they had, and a
+different answer falls back to solo. `VerifyPayoutOutputs.Error` with
+`verify-rate-limited`, `unknown-anchor` or `stale-payout-outputs` ends the
+attempt like a stale answer above: no fallback, and the tip is declared again
+after the same waits. Any other code, a malformed reply, no answer within
+`sv2.jd.response_timeout_seconds` or a closed verify connection falls back to
+solo. A `PayoutOutputsStale` from the JDS during verification is handled as
+for a request in flight.
+
 Either way, `full-template` then sends `DeclareMiningJob` with the coinbase
 prefix and suffix and the transaction list, answers `ProvideMissingTransactions`
 with the raw transactions, and uses the new token from

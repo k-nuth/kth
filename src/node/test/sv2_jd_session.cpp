@@ -590,3 +590,48 @@ TEST_CASE("sv2 jd SetGroupChannel regroups this extended channel and ignores the
     require_closed(flagged, process(flagged, message_header::channel_msg_flag,
         set_group_channel::message_type, to_data_chunk(set_group_channel{42, {7}})));
 }
+
+TEST_CASE("sv2 jd verify node connection is coinbase-only and needs Requested Payout Outputs", "[sv2 jd]") {
+    // A full-template client still declares nothing to the verify node.
+    for (bool const full_template : {false, true}) {
+        CAPTURE(full_template);
+        jd_session session(jd_peer::verify, "verify.example", 8444, "worker", full_template);
+        auto const setup = single<setup_connection>(session.start());
+        REQUIRE(setup.protocol == setup_connection::protocol_job_declaration);
+        REQUIRE(setup.flags == 0u);
+        REQUIRE(setup.endpoint_host == "verify.example");
+        REQUIRE(setup.endpoint_port == 8444);
+        REQUIRE(setup.vendor == knuth_vendor());
+        finish_extensions(session, true);
+        REQUIRE(session.payout_outputs());
+        // A Job Declaration frame on the verify connection is not one it serves.
+        require_closed(session, process(session, allocate_mining_job_token_success{1, {1}, {}}));
+    }
+
+    // Without the grant there is nothing to verify with: the connection closes.
+    auto omitted = waiting(jd_peer::verify);
+    (void)process(omitted, setup_connection_success{2, 0});
+    auto const not_listed = process(omitted, request_extensions_success{1, {0x00aa}});
+    require_closed(omitted, not_listed);
+    REQUIRE(not_listed.error == "verify node did not grant Requested Payout Outputs");
+    auto refused = waiting(jd_peer::verify);
+    (void)process(refused, setup_connection_success{2, 0});
+    auto const declined = process(refused, request_extensions_error{1,
+        {requested_payout_outputs_extension}, {}});
+    require_closed(refused, declined);
+    REQUIRE(declined.error == "verify node did not grant Requested Payout Outputs");
+    auto required = waiting(jd_peer::verify);
+    (void)process(required, setup_connection_success{2, 0});
+    auto const demanded = process(required, request_extensions_error{1, {}, {0x0002}});
+    require_closed(required, demanded);
+    REQUIRE(demanded.error == "upstream requires an unsupported extension");
+
+    // No coinbase-only refusal hint: the verify node is not the JDS.
+    auto setup_refused = waiting(jd_peer::verify, false);
+    auto const answer = process(setup_refused, setup_connection_error{1, "unsupported-feature-flags"});
+    require_closed(setup_refused, answer);
+    REQUIRE(answer.error == "upstream refused setup (unsupported-feature-flags)");
+    // Setup flags are refused as on the JDS.
+    auto flagged = waiting(jd_peer::verify);
+    require_closed(flagged, process(flagged, setup_connection_success{2, 1}));
+}

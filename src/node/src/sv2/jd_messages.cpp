@@ -4,6 +4,7 @@
 
 #include <kth/node/sv2/jd_messages.hpp>
 
+#include <type_traits>
 #include <utility>
 
 #include <kth/node/sv2/primitives.hpp>
@@ -385,63 +386,90 @@ expect<request_extensions_error> request_extensions_error::from_data(byte_reader
         std::move(*unsupported), std::move(*required)});
 }
 
-size_t request_payout_outputs::serialized_size() const {
-    return 4 + 1 + mining_job_token.size() + 8 + 4 + hash_size + 4 + 1 + coinbase_script_head.size()
-        + 1 + operator_name.size() + 1 + node_subversion.size();
+namespace {
+
+template <typename Request>
+constexpr bool verify_request = std::is_same_v<Request, verify_payout_outputs>;
+
+// RequestPayoutOutputs and VerifyPayoutOutputs share one layout; the verify
+// form adds user_identifier after the token.
+template <typename Request>
+size_t payout_request_size(Request const& message) {
+    size_t size = 4 + 1 + message.mining_job_token.size() + 8 + 4 + hash_size + 4
+        + 1 + message.coinbase_script_head.size() + 1 + message.operator_name.size()
+        + 1 + message.node_subversion.size();
+    if constexpr (verify_request<Request>) size += 1 + message.user_identifier.size();
+    return size;
 }
 
-expect<void> request_payout_outputs::to_data(byte_writer& sink) const {
-    if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;
-    if (auto r = write_bytes_u8(sink, mining_job_token); ! r) return r;
-    if (auto r = sink.write_little_endian<uint64_t>(available_payout_value); ! r) return r;
-    if (auto r = sink.write_little_endian<uint32_t>(height); ! r) return r;
-    if (auto r = sink.write_bytes(byte_span{prev_hash}); ! r) return r;
-    if (auto r = sink.write_little_endian<uint32_t>(nbits); ! r) return r;
-    if (auto r = write_bytes_u8(sink, coinbase_script_head); ! r) return r;
-    if (auto r = write_string_u8(sink, operator_name); ! r) return r;
-    return write_string_u8(sink, node_subversion);
+template <typename Request>
+expect<void> write_payout_request(byte_writer& sink, Request const& message) {
+    if (auto r = sink.write_little_endian<uint32_t>(message.request_id); ! r) return r;
+    if (auto r = write_bytes_u8(sink, message.mining_job_token); ! r) return r;
+    if constexpr (verify_request<Request>) {
+        if (auto r = write_string_u8(sink, message.user_identifier); ! r) return r;
+    }
+    if (auto r = sink.write_little_endian<uint64_t>(message.available_payout_value); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(message.height); ! r) return r;
+    if (auto r = sink.write_bytes(byte_span{message.prev_hash}); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(message.nbits); ! r) return r;
+    if (auto r = write_bytes_u8(sink, message.coinbase_script_head); ! r) return r;
+    if (auto r = write_string_u8(sink, message.operator_name); ! r) return r;
+    return write_string_u8(sink, message.node_subversion);
 }
 
-expect<request_payout_outputs> request_payout_outputs::from_data(byte_reader& source) {
+template <typename Request>
+expect<Request> read_payout_request(byte_reader& source) {
+    Request message;
     auto const request_id = source.read_little_endian<uint32_t>();
     if ( ! request_id) return std::unexpected(request_id.error());
+    message.request_id = *request_id;
     auto const token = read_bytes_u8(source);
     if ( ! token) return std::unexpected(token.error());
+    message.mining_job_token.assign(token->begin(), token->end());
+    if constexpr (verify_request<Request>) {
+        auto identifier = read_string_u8(source);
+        if ( ! identifier) return std::unexpected(identifier.error());
+        message.user_identifier = std::move(*identifier);
+    }
     auto const value = source.read_little_endian<uint64_t>();
     if ( ! value) return std::unexpected(value.error());
+    message.available_payout_value = *value;
     auto const height = source.read_little_endian<uint32_t>();
     if ( ! height) return std::unexpected(height.error());
+    message.height = *height;
     auto const prev_hash = source.read_array<hash_size>();
     if ( ! prev_hash) return std::unexpected(prev_hash.error());
+    message.prev_hash = *prev_hash;
     auto const nbits = source.read_little_endian<uint32_t>();
     if ( ! nbits) return std::unexpected(nbits.error());
+    message.nbits = *nbits;
     auto const head = read_bytes_u8(source);
     if ( ! head) return std::unexpected(head.error());
+    message.coinbase_script_head.assign(head->begin(), head->end());
     auto operator_name = read_string_u8(source);
     if ( ! operator_name) return std::unexpected(operator_name.error());
+    message.operator_name = std::move(*operator_name);
     auto node_subversion = read_string_u8(source);
     if ( ! node_subversion) return std::unexpected(node_subversion.error());
-    return complete(source, request_payout_outputs{*request_id,
-        data_chunk(token->begin(), token->end()), *value, *height, *prev_hash, *nbits,
-        data_chunk(head->begin(), head->end()), std::move(*operator_name),
-        std::move(*node_subversion)});
+    message.node_subversion = std::move(*node_subversion);
+    return complete(source, std::move(message));
 }
 
-size_t request_payout_outputs_success::serialized_size() const {
-    return 4 * 5 + 2 + coinbase_tx_outputs.size() + 1 + coinbase_prefix.size();
+// RequestPayoutOutputs.Success and VerifyPayoutOutputs.Success share one layout.
+template <typename Success>
+expect<void> write_payout_success(byte_writer& sink, Success const& message) {
+    if (auto r = sink.write_little_endian<uint32_t>(message.request_id); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(message.flags); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(message.coinbase_tx_version); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(message.coinbase_tx_input_sequence); ! r) return r;
+    if (auto r = sink.write_little_endian<uint32_t>(message.coinbase_tx_locktime); ! r) return r;
+    if (auto r = write_bytes_u16(sink, message.coinbase_tx_outputs); ! r) return r;
+    return write_bytes_u8(sink, message.coinbase_prefix);
 }
 
-expect<void> request_payout_outputs_success::to_data(byte_writer& sink) const {
-    if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;
-    if (auto r = sink.write_little_endian<uint32_t>(flags); ! r) return r;
-    if (auto r = sink.write_little_endian<uint32_t>(coinbase_tx_version); ! r) return r;
-    if (auto r = sink.write_little_endian<uint32_t>(coinbase_tx_input_sequence); ! r) return r;
-    if (auto r = sink.write_little_endian<uint32_t>(coinbase_tx_locktime); ! r) return r;
-    if (auto r = write_bytes_u16(sink, coinbase_tx_outputs); ! r) return r;
-    return write_bytes_u8(sink, coinbase_prefix);
-}
-
-expect<request_payout_outputs_success> request_payout_outputs_success::from_data(byte_reader& source) {
+template <typename Success>
+expect<Success> read_payout_success(byte_reader& source) {
     auto const request_id = source.read_little_endian<uint32_t>();
     if ( ! request_id) return std::unexpected(request_id.error());
     auto const flags = source.read_little_endian<uint32_t>();
@@ -456,22 +484,99 @@ expect<request_payout_outputs_success> request_payout_outputs_success::from_data
     if ( ! outputs) return std::unexpected(outputs.error());
     auto const prefix = read_bytes_u8(source);
     if ( ! prefix) return std::unexpected(prefix.error());
-    return complete(source, request_payout_outputs_success{*request_id, *flags, *version,
+    return complete(source, Success{*request_id, *flags, *version,
         *sequence, *locktime, data_chunk(outputs->begin(), outputs->end()),
         data_chunk(prefix->begin(), prefix->end())});
 }
 
-expect<void> request_payout_outputs_error::to_data(byte_writer& sink) const {
-    if (auto r = sink.write_little_endian<uint32_t>(request_id); ! r) return r;
-    return write_string_u8(sink, error_code);
+// RequestPayoutOutputs.Error and VerifyPayoutOutputs.Error share one layout.
+template <typename Error>
+expect<void> write_payout_error(byte_writer& sink, Error const& message) {
+    if (auto r = sink.write_little_endian<uint32_t>(message.request_id); ! r) return r;
+    return write_string_u8(sink, message.error_code);
 }
 
-expect<request_payout_outputs_error> request_payout_outputs_error::from_data(byte_reader& source) {
+template <typename Error>
+expect<Error> read_payout_error(byte_reader& source) {
     auto const request_id = source.read_little_endian<uint32_t>();
     if ( ! request_id) return std::unexpected(request_id.error());
     auto error_code = read_string_u8(source);
     if ( ! error_code) return std::unexpected(error_code.error());
-    return complete(source, request_payout_outputs_error{*request_id, std::move(*error_code)});
+    return complete(source, Error{*request_id, std::move(*error_code)});
+}
+
+} // namespace
+
+size_t request_payout_outputs::serialized_size() const {
+    return payout_request_size(*this);
+}
+
+expect<void> request_payout_outputs::to_data(byte_writer& sink) const {
+    return write_payout_request(sink, *this);
+}
+
+expect<request_payout_outputs> request_payout_outputs::from_data(byte_reader& source) {
+    return read_payout_request<request_payout_outputs>(source);
+}
+
+size_t request_payout_outputs_success::serialized_size() const {
+    return 4 * 5 + 2 + coinbase_tx_outputs.size() + 1 + coinbase_prefix.size();
+}
+
+expect<void> request_payout_outputs_success::to_data(byte_writer& sink) const {
+    return write_payout_success(sink, *this);
+}
+
+expect<request_payout_outputs_success> request_payout_outputs_success::from_data(byte_reader& source) {
+    return read_payout_success<request_payout_outputs_success>(source);
+}
+
+expect<void> request_payout_outputs_error::to_data(byte_writer& sink) const {
+    return write_payout_error(sink, *this);
+}
+
+expect<request_payout_outputs_error> request_payout_outputs_error::from_data(byte_reader& source) {
+    return read_payout_error<request_payout_outputs_error>(source);
+}
+
+size_t verify_payout_outputs::serialized_size() const {
+    return payout_request_size(*this);
+}
+
+expect<void> verify_payout_outputs::to_data(byte_writer& sink) const {
+    return write_payout_request(sink, *this);
+}
+
+expect<verify_payout_outputs> verify_payout_outputs::from_data(byte_reader& source) {
+    return read_payout_request<verify_payout_outputs>(source);
+}
+
+size_t verify_payout_outputs_success::serialized_size() const {
+    return 4 * 5 + 2 + coinbase_tx_outputs.size() + 1 + coinbase_prefix.size();
+}
+
+expect<void> verify_payout_outputs_success::to_data(byte_writer& sink) const {
+    return write_payout_success(sink, *this);
+}
+
+expect<verify_payout_outputs_success> verify_payout_outputs_success::from_data(byte_reader& source) {
+    return read_payout_success<verify_payout_outputs_success>(source);
+}
+
+bool verify_payout_outputs_success::same_outputs(request_payout_outputs_success const& pool) const {
+    return flags == pool.flags && coinbase_tx_version == pool.coinbase_tx_version
+        && coinbase_tx_input_sequence == pool.coinbase_tx_input_sequence
+        && coinbase_tx_locktime == pool.coinbase_tx_locktime
+        && coinbase_tx_outputs == pool.coinbase_tx_outputs
+        && coinbase_prefix == pool.coinbase_prefix;
+}
+
+expect<void> verify_payout_outputs_error::to_data(byte_writer& sink) const {
+    return write_payout_error(sink, *this);
+}
+
+expect<verify_payout_outputs_error> verify_payout_outputs_error::from_data(byte_reader& source) {
+    return read_payout_error<verify_payout_outputs_error>(source);
 }
 
 expect<void> payout_outputs_stale::to_data(byte_writer& /*sink*/) const {

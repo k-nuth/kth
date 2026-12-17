@@ -26,6 +26,8 @@ struct jd_declaration {
     struct result {
         data_chunk mining;
         data_chunk declaration;
+        // For the verify node, when payout verification is on.
+        data_chunk verify;
         bool progress = false;
         bool accepted = false;
         // The pool has no payout outputs for this template now: its own node
@@ -46,6 +48,9 @@ struct jd_declaration {
     [[nodiscard]] result process(jd_peer peer, message_header const& header, byte_span payload);
     // Ignored once a declaration is in flight. The attempt keeps the choice it started with.
     void use_payout_outputs(bool enabled);
+    // Have a second node recompute each set of payout outputs before the job
+    // is declared. Ignored once a declaration is in flight, as above.
+    void use_verification(bool enabled);
     [[nodiscard]] bool pending() const;
     [[nodiscard]] std::optional<mining::declared_work> const& work() const;
     // The template last given to start(), kept across a refusal so fallback
@@ -65,7 +70,7 @@ struct jd_declaration {
     void note_target(hash_digest const& target);
 
 private:
-    enum class state { idle, allocating, requesting, declaring, installing, accepted, failed };
+    enum class state { idle, allocating, requesting, verifying, declaring, installing, accepted, failed };
 
     [[nodiscard]] result fail(std::string reason);
     [[nodiscard]] result install(data_chunk token);
@@ -80,6 +85,8 @@ private:
     [[nodiscard]] result process_payout(jd_peer peer, message_header const& header, byte_span payload);
     [[nodiscard]] result accept_payout(request_payout_outputs_success const& success);
     [[nodiscard]] result refuse_payout(request_payout_outputs_error const& error);
+    [[nodiscard]] result verify_payout(request_payout_outputs_success const& success);
+    [[nodiscard]] result process_verify(message_header const& header, byte_span payload);
     [[nodiscard]] bool retired(uint32_t id) const;
 
     // One id per replaced declaration. A handful of tip changes can outrun a
@@ -90,6 +97,7 @@ private:
     bool full_template_;
     bool has_template_ = false;
     bool payout_outputs_ = false;
+    bool verification_ = false;
     bool restart_ = false;
     state state_ = state::idle;
     uint32_t request_id_ = 0;
@@ -104,6 +112,10 @@ private:
     data_chunk token_;
     // The coinbase_script_head of the payout request in flight.
     data_chunk script_head_;
+    // While verifying: the answer of the pool, and the work built on it,
+    // which downstream miners do not get until the verify node agrees.
+    std::optional<request_payout_outputs_success> payout_;
+    std::optional<mining::declared_work> unverified_work_;
     std::vector<data_chunk> transactions_;
 };
 

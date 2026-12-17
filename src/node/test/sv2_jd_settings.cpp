@@ -153,3 +153,49 @@ TEST_CASE("sv2 JD validation refuses missing prerequisites and malformed upstrea
         check(settings, "sv2.jd.response_timeout_seconds");
     }
 }
+
+TEST_CASE("sv2 JD validation takes the verify node in full or not at all", "[sv2 jd]") {
+    auto const valid = configured_jd();
+    std::string error;
+    // Unset is the default and valid.
+    REQUIRE(valid.jd.verify_address.empty());
+    REQUIRE(valid.jd.verify_authority_public_key.empty());
+    CHECK(validate_jd_settings(valid, error));
+    auto settings = valid;
+    settings.jd.verify_address = "verify.example:3335";
+    settings.jd.verify_authority_public_key = valid.jd.jds_authority_public_key;
+    CHECK(validate_jd_settings(settings, error));
+    settings.jd.verify_address = "[::1]:65535";
+    CHECK(validate_jd_settings(settings, error));
+    auto check = [&](node::sv2_settings const& value, char const* setting) {
+        CHECK_FALSE(validate_jd_settings(value, error));
+        CHECK(error.find(setting) != std::string::npos);
+    };
+
+    // One without the other.
+    settings = valid;
+    settings.jd.verify_address = "verify.example:3335";
+    check(settings, "sv2.jd.verify_address and sv2.jd.verify_authority_public_key must be set together");
+    settings = valid;
+    settings.jd.verify_authority_public_key = valid.jd.jds_authority_public_key;
+    check(settings, "sv2.jd.verify_address and sv2.jd.verify_authority_public_key must be set together");
+
+    for (auto const* value : {"verify.example:0", "verify.example", "verify.example:65536", " :3"}) {
+        CAPTURE(value);
+        settings = valid;
+        settings.jd.verify_address = value;
+        settings.jd.verify_authority_public_key = valid.jd.jds_authority_public_key;
+        check(settings, "sv2.jd.verify_address must be");
+    }
+    for (auto const& value : {std::string("not-an-authority"), std::string(129, 'x')}) {
+        settings = valid;
+        settings.jd.verify_address = "verify.example:3335";
+        settings.jd.verify_authority_public_key = value;
+        check(settings, "sv2.jd.verify_authority_public_key must be");
+    }
+    // Dormant when Job Declaration is off, like every other JD setting.
+    settings = valid;
+    settings.jd.enabled = false;
+    settings.jd.verify_address = "verify.example";
+    CHECK(validate_jd_settings(settings, error));
+}

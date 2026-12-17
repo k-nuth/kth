@@ -422,6 +422,10 @@ void add_settings(CLI::App& app, configuration& cfg) {
         "Job Declaration Server host:port, or [IPv6]:port.");
     app.add_option("--sv2.jd.jds_authority_public_key", cfg.sv2.jd.jds_authority_public_key,
         "Base58Check Noise authority key pinned for the Job Declaration Server.");
+    app.add_option("--sv2.jd.verify_address", cfg.sv2.jd.verify_address,
+        "Optional second pool node that verifies payout outputs, host:port or [IPv6]:port.");
+    app.add_option("--sv2.jd.verify_authority_public_key", cfg.sv2.jd.verify_authority_public_key,
+        "Base58Check Noise authority key pinned for the verify node.");
     app.add_option("--sv2.jd.user_identity", cfg.sv2.jd.user_identity,
         "Pool account identity (1 to 255 UTF-8 bytes).");
     app.add_option("--sv2.jd.mode", cfg.sv2.jd.mode,
