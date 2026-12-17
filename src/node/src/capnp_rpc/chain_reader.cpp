@@ -14,6 +14,7 @@
 #include <kth/blockchain/interface/block_chain.hpp>
 #include <kth/infrastructure/error.hpp>
 #include <kth/infrastructure/math/hash.hpp>
+#include <kth/node/rpc/tx_submission.hpp>
 
 namespace kth::node::capnp_rpc {
 
@@ -37,6 +38,25 @@ using flat_read = std::expected<std::vector<data_chunk>, database::result_code>;
     co_return chain.fetch_blocks_raw(height, height);
 }
 
+// A submission the mempool does not hold, in this API's terms.
+failure from_submission(rpc::tx_submit_failure const& failed) {
+    switch (failed.kind) {
+        case rpc::tx_submit_error::unanswered:
+            return {status::unavailable, failed.reason};
+        case rpc::tx_submit_error::chain_unreadable:
+            return {status::internal, failed.reason};
+        case rpc::tx_submit_error::missing_inputs:
+            return {status::missing_inputs, failed.reason};
+        case rpc::tx_submit_error::in_chain:
+            return {status::already_in_chain, failed.reason};
+        case rpc::tx_submit_error::pool_conflict:
+            return {status::mempool_conflict, failed.reason};
+        case rpc::tx_submit_error::rejected:
+            return {status::rejected, failed.reason};
+    }
+    return {status::internal, failed.reason};
+}
+
 static_assert(std::is_same_v<std::shared_ptr<domain::message::transaction const>, transaction_const_ptr>,
     "to_transaction_data must take the pointer type fetch_transaction returns");
 
@@ -54,7 +74,8 @@ chain_reader::chain_reader(blockchain::block_chain& chain)
 
 // The reader runs on the network's pool, so it reads only what the chain makes
 // safe from any thread: the published chain view, the header index and the
-// fetch_* queries, never the get_* readers.
+// fetch_* queries, never the get_* readers. A submission enters the chain where
+// every transaction from outside the node does: block_chain::submit_transaction.
 
 namespace {
 
@@ -156,6 +177,20 @@ bool active_at(blockchain::block_chain const& chain, size_t height, hash_digest 
         co_return std::unexpected(from_code(pooled.error()));
     }
     co_return transaction_data{to_data_chunk(**pooled, /*wire*/ true), std::nullopt};
+}
+
+::asio::awaitable<result<submitted_transaction>> chain_reader::submit_transaction(data_chunk const& wire) {
+    auto tx = rpc::decode_transaction(wire);
+    if ( ! tx) {
+        co_return std::unexpected(failure{status::invalid_argument,
+            "wire is not exactly one serialized transaction"});
+    }
+    auto const pooled = std::make_shared<domain::message::transaction const>(std::move(*tx));
+    auto const submitted = co_await rpc::submit_transaction(chain_, pooled);
+    if ( ! submitted) {
+        co_return std::unexpected(from_submission(submitted.error()));
+    }
+    co_return submitted_transaction{pooled->hash()};
 }
 
 } // namespace kth::node::capnp_rpc

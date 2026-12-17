@@ -15,6 +15,7 @@
 #include <asio/any_io_executor.hpp>
 #include <asio/awaitable.hpp>
 
+#include <kth/domain/constants.hpp>
 #include <kth/node/capnp_rpc/reader.hpp>
 #include <kth/node/define.hpp>
 #include <kth/node/settings.hpp>
@@ -34,9 +35,11 @@ struct limits {
     size_t max_in_flight = 16;
     // The same, per connection, so one client cannot take every slot.
     size_t max_in_flight_per_connection = 4;
-    // Largest incoming RPC message. Requests are tiny; this bounds what an
-    // unauthenticated peer can make the node buffer.
-    size_t max_request_bytes = 16 * 1024;
+    // Largest incoming RPC message: the largest transaction consensus allows,
+    // for submitTransaction, plus room for the call around it. Cap'n Proto
+    // fixes this per connection before anyone logs in, so it is also what each
+    // connection not logged in yet can make the node buffer.
+    size_t max_request_bytes = max_tx_size + 16 * 1024;
     // Largest block/transaction payload. Larger results are answered
     // resourceExhausted. Clients must accept messages at least this large
     // (capnp::ReaderOptions::traversalLimitInWords); the default stays below
@@ -70,7 +73,7 @@ struct server_options {
     std::function<void()> on_connection_released;
 };
 
-// Cap'n Proto RPC over TCP for the read-only chain API. The KJ event loop that
+// Cap'n Proto RPC over TCP for the chain API. The KJ event loop that
 // Cap'n Proto requires lives on one thread owned by this object; it never
 // touches chain state. All state, all handler calls and all cancellation belong
 // to the owner strand, which is built on the executor given at construction.

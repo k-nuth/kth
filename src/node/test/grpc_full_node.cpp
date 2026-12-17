@@ -105,6 +105,22 @@ TEST_CASE("executor child: a started node serves its real chain over gRPC", "[.e
         }
         CHECK(c.transaction(bytes_of(null_hash)).status.error_code() == grpc::StatusCode::NOT_FOUND);
 
+        // The node's own submission path, through the real service: bytes that
+        // are not a transaction, and a spend of an output no block created.
+        CHECK(c.submit("not a transaction").status.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+        hash_digest unknown{};
+        unknown[0] = 0x01;
+        auto const& pay_to = genesis.transactions().front().outputs().front().script();
+        domain::chain::input::list ins;
+        ins.emplace_back(domain::chain::output_point{unknown, 0}, domain::chain::script{}, 0xffffffffu);
+        domain::chain::output::list outs;
+        outs.emplace_back(1000u, pay_to, domain::chain::token_data_opt{});
+        outs.emplace_back(1000u, pay_to, domain::chain::token_data_opt{});
+        domain::chain::transaction const orphan{2u, 0u, std::move(ins), std::move(outs)};
+        auto const wire = to_data_chunk(orphan, /*wire*/ true);
+        auto const refused = c.submit(std::string(reinterpret_cast<char const*>(wire.data()), wire.size()));
+        CHECK(refused.status.error_code() == grpc::StatusCode::NOT_FOUND);
+
         // Stop: the server is joined before the chain closes, and then answers no one.
         host.stop();
         CHECK(host.stopped());

@@ -47,6 +47,7 @@ using call = agrpc::ServerRPC<Request, call_traits>;
 using get_chain_info_call = call<&v1::NodeService::AsyncService::RequestGetChainInfo>;
 using get_block_call = call<&v1::NodeService::AsyncService::RequestGetBlock>;
 using get_transaction_call = call<&v1::NodeService::AsyncService::RequestGetTransaction>;
+using submit_transaction_call = call<&v1::NodeService::AsyncService::RequestSubmitTransaction>;
 
 grpc::StatusCode to_grpc(status_code code) {
     switch (code) {
@@ -56,6 +57,8 @@ grpc::StatusCode to_grpc(status_code code) {
         case status_code::unavailable: return grpc::StatusCode::UNAVAILABLE;
         case status_code::aborted: return grpc::StatusCode::ABORTED;
         case status_code::internal: return grpc::StatusCode::INTERNAL;
+        case status_code::already_exists: return grpc::StatusCode::ALREADY_EXISTS;
+        case status_code::failed_precondition: return grpc::StatusCode::FAILED_PRECONDITION;
     }
     return grpc::StatusCode::INTERNAL;
 }
@@ -258,7 +261,8 @@ struct transport::impl {
         co_await (
             register_method<get_chain_info_call>(table.get_chain_info) &&
             register_method<get_block_call>(table.get_block) &&
-            register_method<get_transaction_call>(table.get_transaction));
+            register_method<get_transaction_call>(table.get_transaction) &&
+            register_method<submit_transaction_call>(table.submit_transaction));
     }
 };
 
@@ -312,7 +316,7 @@ std::expected<uint16_t, std::string> transport::start() {
     }
     if ( ! address.is_loopback()) {
         return std::unexpected(fmt::format("rpc.bind '{}' is not a loopback address: the gRPC "
-            "transport is plaintext and refuses to expose chain reads and credentials beyond "
+            "transport is plaintext and refuses to expose the node's API and credentials beyond "
             "this host", options_.bind));
     }
 

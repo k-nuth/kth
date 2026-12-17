@@ -36,6 +36,10 @@ using reader_ptr = std::shared_ptr<chain_reader const>;
     co_return co_await reader->transaction(hash);
 }
 
+::asio::awaitable<result<hash_digest>> submit_to_mempool(reader_ptr reader, transaction_ptr tx) {
+    co_return co_await reader->submit(std::move(tx));
+}
+
 template <typename Awaitable>
 auto on_chain(::asio::any_io_executor const& executor, Awaitable&& work) {
     return ::asio::co_spawn(executor, std::forward<Awaitable>(work), ::asio::use_awaitable);
@@ -79,6 +83,24 @@ rpc_status to_status(database::result_code code, std::string_view what) {
     return {status_code::internal, fmt::format("{}: storage error {}", message, int(code))};
 }
 
+rpc_status to_status(rpc::tx_submit_failure const& failed) {
+    switch (failed.kind) {
+        case rpc::tx_submit_error::unanswered:
+            return {status_code::unavailable, failed.reason};
+        case rpc::tx_submit_error::chain_unreadable:
+            return {status_code::internal, failed.reason};
+        case rpc::tx_submit_error::missing_inputs:
+            return {status_code::not_found, "inputs missing or spent: " + failed.reason};
+        case rpc::tx_submit_error::in_chain:
+            return {status_code::already_exists, failed.reason};
+        case rpc::tx_submit_error::pool_conflict:
+            return {status_code::aborted, "conflicts with a transaction in the mempool: " + failed.reason};
+        case rpc::tx_submit_error::rejected:
+            return {status_code::failed_precondition, "rejected: " + failed.reason};
+    }
+    return {status_code::internal, failed.reason};
+}
+
 result<hash_digest> to_hash(std::string const& bytes, std::string_view field) {
     hash_digest hash;
     if (bytes.size() != hash.size()) {
@@ -90,7 +112,15 @@ result<hash_digest> to_hash(std::string const& bytes, std::string_view field) {
 }
 
 chain_reader make_chain_reader(blockchain::block_chain& chain) {
-    return make_chain_reader<blockchain::block_chain>(chain);
+    auto reader = make_chain_reader<blockchain::block_chain>(chain);
+    reader.submit = [&chain](transaction_ptr tx) -> ::asio::awaitable<result<hash_digest>> {
+        auto const submitted = co_await rpc::submit_transaction(chain, tx);
+        if ( ! submitted) {
+            co_return std::unexpected(to_status(submitted.error()));
+        }
+        co_return tx->hash();
+    };
+    return reader;
 }
 
 handlers make_chain_handlers(chain_reader reader, v1::Network network,
@@ -166,6 +196,31 @@ handlers make_chain_handlers(chain_reader reader, v1::Network network,
             confirmation->set_block_height(found->confirmed_at->first);
             confirmation->set_index_in_block(found->confirmed_at->second);
         }
+        co_return response;
+    };
+
+    if ( ! shared->submit) {
+        return out;
+    }
+    out.submit_transaction = [shared, chain_executor](v1::SubmitTransactionRequest const& request)
+            -> ::asio::awaitable<result<v1::SubmitTransactionResponse>> {
+        // Decoded here, on the transport thread: bytes that are not a
+        // transaction need no chain.
+        auto const& raw = request.raw_transaction();
+        auto tx = rpc::decode_transaction(
+            byte_span(reinterpret_cast<uint8_t const*>(raw.data()), raw.size()));
+        if ( ! tx) {
+            co_return std::unexpected(rpc_status{status_code::invalid_argument,
+                "raw_transaction is not exactly one serialized transaction"});
+        }
+        auto const submitted = co_await on_chain(chain_executor, submit_to_mempool(shared,
+            std::make_shared<domain::message::transaction const>(std::move(*tx))));
+        if ( ! submitted) {
+            co_return std::unexpected(submitted.error());
+        }
+        v1::SubmitTransactionResponse response;
+        response.set_hash(std::string(
+            reinterpret_cast<char const*>(submitted->data()), submitted->size()));
         co_return response;
     };
 

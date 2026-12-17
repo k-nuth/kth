@@ -1,12 +1,13 @@
 # Cap'n Proto RPC
 
-A typed, read-only node API over [Cap'n Proto RPC](https://capnproto.org/rpc.html):
+A typed node API over [Cap'n Proto RPC](https://capnproto.org/rpc.html):
 real capnp RPC (promises, capabilities, cancellation) over capnp serialization,
 not capnp bytes inside a custom protocol. It is one of the build-time RPC
 backends (see [json-rpc.md](json-rpc.md)); exactly one is compiled in. A node
 built with `rpc=capnproto` therefore has no JSON-RPC: no mining
-(`getblocktemplate`, `submitblock`), no `sendrawtransaction`, nothing but the
-three reads below. It suits read-only clients such as indexers and explorers.
+(`getblocktemplate`, `submitblock`), nothing but the calls below: three reads
+and `submitTransaction`, the counterpart of `sendrawtransaction`. It suits
+indexers, explorers and clients that broadcast their own transactions.
 
 ## Building
 
@@ -44,7 +45,7 @@ The same settings as JSON-RPC, same defaults (off at runtime).
 
 **Authentication.** The bootstrap capability is a `Gateway` with a single
 method, `login(user, password)`, which returns the `Chain` capability. Nothing
-can be read before it. Credentials are `rpc.user`/`rpc.password`; if both are
+can be read or submitted before it. Credentials are `rpc.user`/`rpc.password`; if both are
 empty a `__cookie__` token is generated and used as the password for user
 `__cookie__`. It is written when `run()` starts, to `./.cookie` (`server_options::cookie_path`):
 a private temporary file is created exclusively next to it (mode 0600 at
@@ -67,6 +68,7 @@ non-loopback `rpc.bind`. Remote clients should tunnel (SSH, stunnel...).
 | `getChainInfo()` | `blockHeight` (connected tip), `headerHeight`, `bestBlockHash` |
 | `getBlock(hash)` | `hash`, `height`, `wire` (the block as relayed on the P2P network) |
 | `getTransaction(hash)` | `hash`, `wire`, `location` = `mempool` or `confirmed{blockHeight,index}` |
+| `submitTransaction(wire)` | `hash` of the transaction, once the mempool holds it |
 
 * **Hash byte order.** A hash is exactly 32 raw bytes in the node's internal
   order, i.e. the order inside serialized headers and transactions. That is the
@@ -75,9 +77,34 @@ non-loopback `rpc.bind`. Remote clients should tunnel (SSH, stunnel...).
 * **Errors are data.** Each result is `union { ok; error }` with a typed
   `ErrorCode`: `invalidArgument` (e.g. a hash that is not 32 bytes),
   `notFound`, `resourceExhausted` (overload or oversized result),
-  `unavailable` (stopping, cancelled), `unauthenticated`, `internal`. Cap'n Proto
+  `unavailable` (stopping, cancelled), `unauthenticated`, `internal`, and the
+  four verdicts of `submitTransaction` below. Cap'n Proto
   exceptions (`DISCONNECTED`, ...) only report transport problems: a closed
   connection, a message above the size limit.
+* `submitTransaction` takes exactly one transaction in its peer-to-peer wire
+  serialization (raw bytes, not hex), validates it and admits it to the mempool
+  through `block_chain::submit_transaction`, the entry of every transaction
+  from outside the node; from there it is relayed and mined. It answers `ok`
+  with the transaction's hash once the mempool holds it, also when it already
+  did, so sending a transaction again is safe. Otherwise the error says why:
+
+  | `ErrorCode` | The transaction |
+  | --- | --- |
+  | `invalidArgument` | is not one: the bytes do not decode, or something follows them |
+  | `missingInputs` | spends an output this node does not know as unspent: it never existed, its transaction has not arrived, or it is already spent in a block |
+  | `alreadyInChain` | is already in a block of the active chain |
+  | `mempoolConflict` | spends an input that a different transaction in the mempool spends |
+  | `rejected` | is invalid, or against this node's policy; `message` names the rule |
+
+  `unavailable` (the node is stopping, or the call was cancelled),
+  `resourceExhausted` and `internal` say nothing about the transaction. The
+  decision is the one `sendrawtransaction` makes
+  (`kth/node/rpc/tx_submission.hpp`), so the two cannot disagree. As there, a
+  confirmed transaction is recognized through the UTXO set, which knows it
+  only while one of its outputs is unspent; after that it is `missingInputs`.
+  Dropping the call cancels a submission that is still waiting its turn; one
+  that validation has already taken runs to its end, and the transaction may
+  be admitted although nobody reads the answer.
 * `getBlock` serves only validated blocks of the active chain at or below the
   connected tip, from the flat-file block store (`fetch_blocks_raw`). The read is
   blocking disk I/O, so it runs on the chain's own worker pool while the owner
@@ -111,9 +138,18 @@ All bounded, none queue without limit (`capnp_rpc::limits`, defaults in parenthe
 | calls in flight, total (16) and per connection (4) | the call is answered `resourceExhausted` at once, nothing is queued |
 | block bodies being read (2) | the `getBlock` is answered `resourceExhausted`; other calls go on |
 | answers written and not yet read by their clients, total (96 MiB) | further calls are answered `resourceExhausted` until clients read |
-| incoming message (16 KiB) | the connection is closed (Cap'n Proto's own traversal limit) |
+| incoming message (1 000 000 bytes + 16 KiB) | the connection is closed (Cap'n Proto's own traversal limit) |
 | block/transaction payload (48 MiB) | `resourceExhausted`; clients must accept at least this size (`ReaderOptions`) |
 | login (10 s, 3 failures) | the connection is closed |
+
+The incoming message limit is the largest transaction consensus allows
+(`max_tx_size`, 1 000 000 bytes) plus 16 KiB for the call around it, so that any
+valid transaction can be submitted. Cap'n Proto fixes it per connection when the
+connection is accepted, so it also applies before login: the four connections
+not logged in yet can make the node buffer about 1 MiB each. While its call
+runs, a submitted transaction is held as the received message, as the copy
+handed to the owner strand and as the decoded transaction, for at most 16 calls
+in flight.
 
 Memory for answers is bounded by those limits together: at most two block bodies
 are read at once (each held twice while its answer is built, as the read and as
@@ -156,12 +192,15 @@ What crosses the seam, and nothing else (`bridge.hpp`):
 * **KJ thread** (`kj_service.cpp`): never touches chain state or any asio object
   except `try_send` on the mailbox. It validates hashes, enforces connection,
   login, queued-answer and in-flight limits, and turns a call into a
-  `request_msg` carrying a cross-thread fulfiller. A connection's repeated
+  `request_msg` carrying a cross-thread fulfiller (and, for a submission, a
+  copy of the bytes, made once the call is admitted). A connection's repeated
   logins hand out the same `Chain` capability. The call's server-side promise waits on that, so the
   KJ loop never blocks.
 * **Owner strand** (`server.cpp`): the only place that calls the typed `reader`
   (which in production calls `block_chain`, reading only its published chain
-  view, header index and `fetch_*` queries, which are safe from any thread).
+  view, header index and `fetch_*` queries, which are safe from any thread, and
+  submitting through `submit_transaction`, which takes its own turn in the
+  chain's admission). A submission is decoded here, not on the KJ thread.
   It bounds the block bodies read at once. Each operation is a coroutine with
   its own cancellation signal, tracked in a table. Requests are admitted by the
   KJ thread before they are sent, so the table and the mailbox are bounded.
@@ -180,7 +219,7 @@ What crosses the seam, and nothing else (`bridge.hpp`):
   destructor also stops and joins, so abandoning `run()` cannot leave a thread.
 * P2P executor threads are never blocked: the owner strand only awaits; the KJ
   thread has its own loop and does not poll or wait on node executors.
-* Results cross the boundary as plain values (`data_chunk`, hashes), moved, never
+* Requests and results cross the boundary as plain values (`data_chunk`, hashes), moved, never
   shared. Cap'n Proto messages are built on the KJ thread only.
 
 Cost of the design: one extra thread, one extra copy of each payload into the
@@ -205,5 +244,10 @@ loopback: typed success, malformed hashes, handler failures and missing objects,
 payload limit, login/lockout/timeouts, request-size limit, bounded admission
 (total, per connection, connections), cancellation by dropped call and by closed
 connection, stop-before-run, shutdown with running work, non-loopback refusal,
-and the real `chain_reader` over a genesis chain. Handlers are injected through
+and the real `chain_reader` over a genesis chain. `submitTransaction` is covered
+at both levels: with injected handlers (the bytes reach the handler unchanged,
+every error code, the largest transaction against the request limit, admission
+and cancellation), and with the real `chain_reader` over a regtest chain with a
+matured coinbase (admitted, sent twice, undecodable, missing inputs, mempool
+conflict, rejected, already in a block). Handlers are injected through
 the `capnp_rpc::reader` interface.

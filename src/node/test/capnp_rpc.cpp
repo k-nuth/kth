@@ -76,6 +76,9 @@ struct fake_reader final : crpc::reader {
     std::function<crpc::result<crpc::transaction_data>(hash_digest const&)> transaction = [](hash_digest const&) {
         return crpc::transaction_data{data_chunk{9, 8, 7}, std::nullopt};
     };
+    std::function<crpc::result<crpc::submitted_transaction>(data_chunk const&)> submit = [](data_chunk const&) {
+        return crpc::submitted_transaction{filled(0x77)};
+    };
 
     // While true each call parks on the gate until released or cancelled.
     std::atomic<bool> hold{false};
@@ -145,6 +148,10 @@ struct fake_reader final : crpc::reader {
     ::asio::awaitable<crpc::result<crpc::transaction_data>> get_transaction(hash_digest const& hash) override {
         co_await enter();
         co_return transaction(hash);
+    }
+    ::asio::awaitable<crpc::result<crpc::submitted_transaction>> submit_transaction(data_chunk const& wire) override {
+        co_await enter();
+        co_return submit(wire);
     }
 };
 
@@ -277,6 +284,12 @@ kj::ArrayPtr<kj::byte const> bytes(hash_digest const& hash) {
 auto block_request(v1::Chain::Client& chain, hash_digest const& hash) {
     auto request = chain.getBlockRequest();
     request.setHash(bytes(hash));
+    return request;
+}
+
+auto submit_request(v1::Chain::Client& chain, data_chunk const& wire) {
+    auto request = chain.submitTransactionRequest();
+    request.setWire(kj::arrayPtr(wire.data(), wire.size()));
     return request;
 }
 
@@ -480,12 +493,132 @@ TEST_CASE("capnp rpc drops oversized requests", "[capnp rpc]") {
     client c(env, node.port());
     auto request = c.gateway.loginRequest();
     request.setUser(test_user);
-    std::string huge(256 * 1024, 'x');
+    std::string huge(2 * crpc::limits{}.max_request_bytes, 'x');
     request.setPassword(huge.c_str());
     CHECK(transport_fails(env, request.send()));
     // The server is still serving others.
     client other(env, node.port());
     CHECK(other.login() != nullptr);
+    CHECK(node.stop_and_join());
+}
+
+TEST_CASE("capnp rpc hands a submitted transaction to the handler and reports each refusal with its own code", "[capnp rpc]") {
+    // The handler answers by the first byte it is given, and keeps what it got.
+    std::mutex seen_mutex;
+    std::vector<data_chunk> seen;
+    harness node({}, [&](fake_reader& reader) {
+        reader.submit = [&](data_chunk const& wire) -> crpc::result<crpc::submitted_transaction> {
+            {
+                std::lock_guard const lock(seen_mutex);
+                seen.push_back(wire);
+            }
+            auto const refuse = [](crpc::status code, char const* why) {
+                return std::unexpected(crpc::failure{code, why});
+            };
+            if (wire.empty()) return refuse(crpc::status::invalid_argument, "not a transaction");
+            switch (wire.front()) {
+                case 1: return refuse(crpc::status::missing_inputs, "missing inputs");
+                case 2: return refuse(crpc::status::already_in_chain, "in a block");
+                case 3: return refuse(crpc::status::mempool_conflict, "conflict");
+                case 4: return refuse(crpc::status::rejected, "fee too low");
+                case 5: return refuse(crpc::status::unavailable, "node is stopping");
+                default: return crpc::submitted_transaction{filled(wire.front())};
+            }
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+
+    // Accepted: the hash the handler answered, 32 bytes as given.
+    data_chunk const accepted{0x5a, 0x01, 0x02, 0x03};
+    {
+        auto response = env.wait(submit_request(chain, accepted).send());
+        auto result = response.getResult();
+        REQUIRE(result.isOk());
+        auto hash = result.getOk().getHash();
+        CHECK(std::vector<uint8_t>(hash.begin(), hash.end()) == std::vector<uint8_t>(32, 0x5a));
+    }
+
+    auto refused = [&](data_chunk const& wire) {
+        auto response = env.wait(submit_request(chain, wire).send());
+        REQUIRE(response.getResult().isError());
+        return std::pair{response.getResult().getError().getCode(),
+            std::string(response.getResult().getError().getMessage().cStr())};
+    };
+    CHECK(refused({}) == std::pair{v1::ErrorCode::INVALID_ARGUMENT, std::string("not a transaction")});
+    CHECK(refused({1}) == std::pair{v1::ErrorCode::MISSING_INPUTS, std::string("missing inputs")});
+    CHECK(refused({2}) == std::pair{v1::ErrorCode::ALREADY_IN_CHAIN, std::string("in a block")});
+    CHECK(refused({3}) == std::pair{v1::ErrorCode::MEMPOOL_CONFLICT, std::string("conflict")});
+    CHECK(refused({4}) == std::pair{v1::ErrorCode::REJECTED, std::string("fee too low")});
+    CHECK(refused({5}) == std::pair{v1::ErrorCode::UNAVAILABLE, std::string("node is stopping")});
+
+    // Every call reached the handler with the bytes the client sent.
+    {
+        std::lock_guard const lock(seen_mutex);
+        REQUIRE(seen.size() == 7);
+        CHECK(seen[0] == accepted);
+        CHECK(seen[1].empty());
+        CHECK(seen[4] == data_chunk{3});
+    }
+    CHECK(node.stop_and_join());
+}
+
+TEST_CASE("capnp rpc takes a transaction of the largest size and drops a request above the limit", "[capnp rpc]") {
+    std::atomic<size_t> received{0};
+    harness node({}, [&](fake_reader& reader) {
+        reader.submit = [&](data_chunk const& wire) {
+            received = wire.size();
+            return crpc::submitted_transaction{filled(0x77)};
+        };
+    });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+
+    // The largest transaction consensus allows fits the default request limit.
+    data_chunk const largest(max_tx_size, 0x6a);
+    auto response = env.wait(submit_request(chain, largest).send());
+    CHECK(response.getResult().isOk());
+    CHECK(received == max_tx_size);
+
+    // Past the limit the message is not read: the connection is closed.
+    data_chunk const beyond(crpc::limits{}.max_request_bytes + 1, 0x6a);
+    CHECK(transport_fails(env, submit_request(chain, beyond).send()));
+    CHECK(node.reader.calls == 1);
+    client other(env, node.port());
+    CHECK(other.login() != nullptr);
+    CHECK(node.stop_and_join());
+}
+
+TEST_CASE("capnp rpc bounds and cancels submissions like any other call", "[capnp rpc]") {
+    crpc::limits limits;
+    limits.max_in_flight = 1;
+    limits.max_in_flight_per_connection = 1;
+    harness node(limits, [](fake_reader& reader) { reader.hold = true; });
+    kj_env env;
+    client c(env, node.port());
+    auto chain = c.chain();
+    data_chunk const wire{0x01, 0x02};
+
+    {
+        auto held = submit_request(chain, wire).send();
+        REQUIRE(eventually(env, node.reader, [&] { return node.reader.running == 1; }));
+        // The only slot is taken: refused at once, and never handed over.
+        auto refused = env.wait(submit_request(chain, wire).send());
+        REQUIRE(refused.getResult().isError());
+        CHECK(refused.getResult().getError().getCode() == v1::ErrorCode::RESOURCE_EXHAUSTED);
+        CHECK(node.reader.calls == 1);
+    }   // promise dropped: the handler is cancelled at its owner
+
+    REQUIRE(eventually(env, node.reader, [&] { return node.reader.cancelled == 1; }));
+    REQUIRE(eventually(env, node.reader, [&] { return node.reader.running == 0; }));
+
+    // The slot came back.
+    node.reader.hold = false;
+    CHECK(eventually(env, node.reader, [&] {
+        return env.wait(submit_request(chain, wire).send()).getResult().isOk();
+    }));
     CHECK(node.stop_and_join());
 }
 
@@ -782,6 +915,151 @@ TEST_CASE("capnp rpc serves the real chain through chain_reader", "[capnp rpc]")
     auto tx = env.wait(missing_tx.send());
     REQUIRE(tx.getResult().isError());
     CHECK(tx.getResult().getError().getCode() == v1::ErrorCode::NOT_FOUND);
+
+    server.stop();
+    REQUIRE(finished.wait_for(15s) == std::future_status::ready);
+    finished.get();
+    pool.join();
+}
+
+TEST_CASE("capnp rpc submits transactions to the real mempool and says why one is not admitted", "[capnp rpc]") {
+    test::chain_fixture fixture("capnp_rpc_submit_transaction");
+    REQUIRE(fixture.created());
+    REQUIRE(fixture.start());
+
+    auto connect = [&](std::vector<domain::chain::block> const& blocks, uint32_t start_height) {
+        auto const added = fixture.organizer().add_headers(test::headers_of(blocks));
+        REQUIRE(added.headers_added == blocks.size());
+        test::persist_headers(fixture, blocks, start_height);
+        test::connect_bodies(fixture, blocks, start_height);
+    };
+
+    // A hundred connected blocks, so the coinbase of block 1 has matured.
+    constexpr uint32_t trunk_len = 100;
+    auto const base_time = uint32_t(zulu_time()) - (trunk_len + 30) * test::block_spacing;
+    auto const block_time = [&](uint32_t height) { return base_time + height * test::block_spacing; };
+    std::vector<domain::chain::block> trunk;
+    auto previous = domain::chain::block::genesis_regtest().hash();
+    for (uint32_t height = 1; height <= trunk_len; ++height) {
+        trunk.push_back(test::mine_block(previous, height, block_time(height), 0, {}, 0));
+        previous = trunk.back().hash();
+    }
+    connect(trunk, 1);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == trunk_len);
+
+    crpc::chain_reader reader(fixture.chain());
+    ::asio::thread_pool pool(2);
+    node::rpc_settings settings;
+    settings.enabled = true;
+    settings.port = 0;
+    settings.user = test_user;
+    settings.password = test_password;
+    std::promise<uint16_t> listening;
+    crpc::server_options options;
+    options.on_listening = [&](uint16_t port) { listening.set_value(port); };
+    crpc::server server(settings, reader, pool.get_executor(), options);
+    auto finished = ::asio::co_spawn(pool, server.run(), ::asio::use_future);
+    auto ready = listening.get_future();
+    REQUIRE(ready.wait_for(10s) == std::future_status::ready);
+
+    kj_env env;
+    client c(env, ready.get());
+    auto chain = c.chain();
+
+    // The answer to a submission: the hash the mempool holds, or the error code.
+    struct outcome {
+        bool ok;
+        hash_digest hash;
+        v1::ErrorCode code;
+        std::string message;
+    };
+    auto const submit_wire = [&](data_chunk const& wire) {
+        auto response = env.wait(submit_request(chain, wire).send());
+        auto result = response.getResult();
+        if (result.isOk()) {
+            auto hash = result.getOk().getHash();
+            REQUIRE(hash.size() == 32);
+            outcome out{true, {}, v1::ErrorCode::INTERNAL, {}};
+            std::copy(hash.begin(), hash.end(), out.hash.begin());
+            return out;
+        }
+        return outcome{false, {}, result.getError().getCode(),
+            std::string(result.getError().getMessage().cStr())};
+    };
+    auto const submit = [&](domain::chain::transaction const& tx) {
+        return submit_wire(to_data_chunk(tx, /*wire*/ true));
+    };
+    auto const& mempool = fixture.chain().mempool_ref();
+    auto const flags = fixture.chain().chain_settings().enabled_flags();
+
+    // Two spends of the same matured coinbase.
+    auto const& coinbase = trunk.front().transactions().front();
+    auto const funds = coinbase.outputs()[0].value();
+    auto const payment = test::spend_p2pkh(coinbase, 0, funds - 1000, flags);
+    auto const rival = test::spend_p2pkh(coinbase, 0, funds - 2000, flags);
+    REQUIRE(payment.hash() != rival.hash());
+
+    // Bytes that are not exactly one transaction never reach the mempool.
+    auto trailing = to_data_chunk(payment, /*wire*/ true);
+    trailing.push_back(0x00);
+    for (auto const& bad : {data_chunk{}, data_chunk{0x00}, data_chunk(64, 0xff), trailing}) {
+        auto const answer = submit_wire(bad);
+        CHECK( ! answer.ok);
+        CHECK(answer.code == v1::ErrorCode::INVALID_ARGUMENT);
+    }
+    CHECK(mempool.size() == 0);
+
+    // A spend of an output neither the chain nor the mempool holds.
+    hash_digest unknown{};
+    unknown[0] = 0x01;
+    domain::chain::input::list ins;
+    ins.emplace_back(domain::chain::output_point{unknown, 0}, domain::chain::script{}, 0xffffffffu);
+    domain::chain::output::list outs;
+    outs.emplace_back(1000u, test::miner_script(), domain::chain::token_data_opt{});
+    outs.emplace_back(1000u, test::miner_script(), domain::chain::token_data_opt{});
+    domain::chain::transaction const orphan{2u, 0u, std::move(ins), std::move(outs)};
+    CHECK(submit(orphan).code == v1::ErrorCode::MISSING_INPUTS);
+    CHECK(mempool.size() == 0);
+
+    // Admitted, with its hash; and the hash again for the transaction the
+    // mempool already holds.
+    auto const first = submit(payment);
+    REQUIRE(first.ok);
+    CHECK(first.hash == payment.hash());
+    CHECK(mempool.contains(payment.hash()));
+    auto const again = submit(payment);
+    REQUIRE(again.ok);
+    CHECK(again.hash == payment.hash());
+    CHECK(mempool.size() == 1);
+
+    // Another spend of a coin a pooled transaction spends.
+    auto const conflict = submit(rival);
+    CHECK( ! conflict.ok);
+    CHECK(conflict.code == v1::ErrorCode::MEMPOOL_CONFLICT);
+    CHECK(mempool.size() == 1);
+    CHECK( ! mempool.contains(rival.hash()));
+
+    // A transaction the node refuses on its merits: a spend of a coinbase that
+    // has not matured, and a coinbase.
+    auto const& young = trunk.back().transactions().front();
+    auto const premature = submit(test::spend_p2pkh(young, 0, young.outputs()[0].value() - 1000, flags));
+    CHECK( ! premature.ok);
+    CHECK(premature.code == v1::ErrorCode::REJECTED);
+    CHECK(premature.message == code(error::coinbase_maturity).message());
+    CHECK(submit(test::coinbase_tx(trunk_len + 3, 7, 1000)).code == v1::ErrorCode::REJECTED);
+    CHECK(mempool.size() == 1);
+
+    // A block confirms the payment. Its output is unspent: the chain holds it.
+    std::vector<domain::chain::block> const confirming{
+        test::mine_block(previous, trunk_len + 1, block_time(trunk_len + 1), 0, {payment}, 0)};
+    connect(confirming, trunk_len + 1);
+    REQUIRE(fixture.chain().chain_view()->connected_tip_height == trunk_len + 1);
+    CHECK(submit(payment).code == v1::ErrorCode::ALREADY_IN_CHAIN);
+    CHECK( ! submit(payment).ok);
+    // The rival's coin is spent now, and no block holds the rival.
+    CHECK(submit(rival).code == v1::ErrorCode::MISSING_INPUTS);
+    // A coinbase a block holds is in the chain all the same.
+    CHECK(submit(trunk[1].transactions().front()).code == v1::ErrorCode::ALREADY_IN_CHAIN);
 
     server.stop();
     REQUIRE(finished.wait_for(15s) == std::future_status::ready);

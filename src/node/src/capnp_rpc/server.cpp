@@ -247,6 +247,9 @@ void server::impl::begin_shutdown() {
                 case op_kind::transaction:
                     answer = to_reply(co_await handlers.get_transaction(request.hash));
                     break;
+                case op_kind::submit_transaction:
+                    answer = to_reply(co_await handlers.submit_transaction(request.payload));
+                    break;
             }
         } catch (std::exception const& error) {
             // Asio operations report cancellation with their own codes
