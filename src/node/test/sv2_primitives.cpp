@@ -103,8 +103,10 @@ TEST_CASE("sv2 read_bytes_u8 fails when the payload is truncated", "[sv2 primiti
     REQUIRE_FALSE(read_bytes_u8(source).has_value());
 }
 
-TEST_CASE("sv2 STR0_255 round-trips and preserves embedded NUL bytes", "[sv2 primitives]") {
-    std::string const text("ab\0cd", 5);   // interior NUL
+TEST_CASE("sv2 STR0_255 round-trips every printable ASCII byte", "[sv2 primitives]") {
+    std::string text;
+    for (int byte = 0x20; byte <= 0x7e; ++byte) text.push_back(char(byte));
+    REQUIRE(text.size() == 95);
 
     data_chunk buf(1 + text.size());
     byte_writer sink(buf);
@@ -113,8 +115,54 @@ TEST_CASE("sv2 STR0_255 round-trips and preserves embedded NUL bytes", "[sv2 pri
     byte_reader source(buf);
     auto const got = read_string_u8(source);
     REQUIRE(got.has_value());
-    REQUIRE(got->size() == 5);
     REQUIRE(*got == text);
+}
+
+TEST_CASE("sv2 STR0_255 takes 0x20 to 0x7E and refuses the bytes on either side", "[sv2 primitives]") {
+    // Each byte sits between two letters, so the position of the bad byte is
+    // not the first or the last one.
+    auto writes = [](uint8_t byte) {
+        std::string const text{'a', char(byte), 'z'};
+        data_chunk buf(1 + text.size());
+        byte_writer sink(buf);
+        return write_string_u8(sink, text).has_value();
+    };
+    auto reads = [](uint8_t byte) {
+        data_chunk const bytes{0x03, 'a', byte, 'z'};
+        byte_reader source(bytes);
+        auto const got = read_string_u8(source);
+        if ( ! got) {
+            REQUIRE(got.error() == error::bad_stream);
+            return false;
+        }
+        REQUIRE(*got == std::string{'a', char(byte), 'z'});
+        return true;
+    };
+    for (uint8_t const byte : {uint8_t{0x20}, uint8_t{0x7e}}) {
+        CAPTURE(int(byte));
+        REQUIRE(is_printable_ascii(std::string(1, char(byte))));
+        REQUIRE(writes(byte));
+        REQUIRE(reads(byte));
+    }
+    for (uint8_t const byte : {uint8_t{0x00}, uint8_t{0x1f}, uint8_t{0x7f}, uint8_t{0x80}, uint8_t{0xff}}) {
+        CAPTURE(int(byte));
+        REQUIRE_FALSE(is_printable_ascii(std::string(1, char(byte))));
+        REQUIRE_FALSE(writes(byte));
+        REQUIRE_FALSE(reads(byte));
+    }
+}
+
+TEST_CASE("sv2 STR0_255 round-trips an empty string", "[sv2 primitives]") {
+    REQUIRE(is_printable_ascii(""));
+    data_chunk buf(1);
+    byte_writer sink(buf);
+    REQUIRE(write_string_u8(sink, "").has_value());
+    REQUIRE(buf == data_chunk{0x00});
+
+    byte_reader source(buf);
+    auto const got = read_string_u8(source);
+    REQUIRE(got.has_value());
+    REQUIRE(got->empty());
 }
 
 TEST_CASE("sv2 SEQ0_255[U256] round-trips behind a U8 count", "[sv2 primitives]") {

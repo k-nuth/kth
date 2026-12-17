@@ -612,6 +612,23 @@ TEST_CASE("sv2 session discards messages of unknown extensions", "[sv2 template_
         coinbase_output_constraints::message_type, to_data_chunk(coinbase_output_constraints{100, 2})));
 }
 
+TEST_CASE("sv2 session closes on a setup whose text is not printable ASCII", "[sv2 template_provider]") {
+    // The last byte of the device id is the last byte of the payload.
+    auto message = setup();
+    message.device_id = "rig~";
+    {
+        template_provider_session session;
+        auto const result = process(session, message);
+        REQUIRE_FALSE(result.close);
+        REQUIRE(response<setup_connection_success>(result.response).used_version == 2);
+    }
+    auto bytes = to_data_chunk(message);
+    REQUIRE(bytes.back() == 0x7e);
+    bytes.back() = 0x7f;
+    template_provider_session session;
+    require_closed(process(session, 0, setup_connection::message_type, bytes));
+}
+
 TEST_CASE("sv2 session closes on malformed, server-only and undefined messages", "[sv2 template_provider]") {
     auto rejects = [](uint8_t type, data_chunk const& payload, bool with_constraints) {
         auto session = ready_session(with_constraints);
