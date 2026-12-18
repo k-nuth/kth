@@ -189,12 +189,24 @@ Key files need POSIX owner-only permissions. A build for Windows refuses
   the connection is closed.
   No Template Distribution flags are defined yet.
 - After `SetupConnection.Success`, and before `CoinbaseOutputConstraints`, a
-  client may send `RequestExtensions` (extension 0x0001). BCH large templates,
-  described below, is the only extension implemented on Template Distribution,
-  and none is required. A request without it is answered with
-  `RequestExtensions.Error` listing every requested extension as unsupported,
-  and the connection continues as standard SV2. A malformed request, or one
-  after `CoinbaseOutputConstraints`, closes the connection.
+  client sends `RequestExtensions` (extension 0x0001). BCH large templates,
+  described below, is the only extension implemented on Template Distribution.
+  This node sends transaction data, so by default it requires `0x4C54`
+  (CHIP-2026-12, Serving Bitcoin Cash rule 1). A request without it is
+  answered with `RequestExtensions.Error` listing every requested extension as
+  unsupported and `0x4C54` as required, and the connection closes.
+  `CoinbaseOutputConstraints` with no `RequestExtensions` before it gets the
+  same error with request id 0. No template is sent on such a connection.
+- `sv2.backward_compatible` (default false) serves such a client while clients
+  catch up (CHIP-2026-12 Backward Compatibility). The request without `0x4C54`
+  is then answered with `RequestExtensions.Error` listing every requested
+  extension as unsupported and none as required, and the connection continues
+  as standard SV2. The node logs a warning for each such connection: templates
+  of more than 65,535 transactions, replies larger than 16,777,215 bytes and
+  coinbase fields of more than 65,535 bytes fail there, with
+  `template-too-large` for transaction data.
+- A malformed request, or one after `CoinbaseOutputConstraints`, closes the
+  connection.
 - The client sends `CoinbaseOutputConstraints` right after setup. Each constraints
   message gets a `NewTemplate` for the current tip, followed by `SetNewPrevHash`
   naming that template. Template IDs strictly increase within each connection.

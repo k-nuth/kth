@@ -64,10 +64,18 @@ struct template_provider_session {
     // the tip just replaced (CHIP 0x4C54, chunking rules).
     static constexpr size_t max_open_solutions = 4;
 
+    // Whether a client that does not negotiate BCH large templates (0x4C54)
+    // is served. This server sends transaction data, so by default it serves
+    // Bitcoin Cash and refuses such a client (CHIP-2026-12, Serving Bitcoin
+    // Cash rule 1). backward_compatible serves it within the core limits and
+    // logs a warning (Backward Compatibility rules 1 to 3).
+    enum class serving { bitcoin_cash, backward_compatible };
+
     // `network` sets the consensus bounds sent in TemplateLimits.
     explicit template_provider_session(
-        domain::config::network network = domain::config::network::mainnet)
-        : network_(network)
+        domain::config::network network = domain::config::network::mainnet,
+        serving mode = serving::bitcoin_cash)
+        : network_(network), serving_(mode)
     {}
 
     // Include the header and the widest CompactSize counts as well as the
@@ -138,6 +146,8 @@ private:
     enum class state { awaiting_setup, ready, closed };
 
     result close();
+    // RequestExtensions.Error requiring 0x4C54, then the connection closes.
+    result refuse_without_large_templates(uint16_t request_id, std::vector<uint16_t> unsupported);
 
     struct entry {
         uint64_t id;
@@ -188,6 +198,7 @@ private:
     [[nodiscard]] data_chunk page_frame(std::vector<transaction_const_ptr> const& txs);
 
     domain::config::network network_;
+    serving serving_;
     state state_ = state::awaiting_setup;
     std::optional<coinbase_output_constraints> constraints_;
     std::optional<hash_digest> previous_;

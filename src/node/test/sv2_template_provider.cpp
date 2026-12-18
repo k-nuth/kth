@@ -102,8 +102,15 @@ Message response(data_chunk const& bytes) {
 }
 
 // A session that has completed setup and, if asked, sent its constraints.
+// Core Template Distribution without BCH large templates, which only
+// backward-compatible serving offers.
+template_provider_session compatible_session() {
+    return template_provider_session{domain::config::network::mainnet,
+        template_provider_session::serving::backward_compatible};
+}
+
 template_provider_session ready_session(bool with_constraints = true) {
-    template_provider_session session;
+    auto session = compatible_session();
     REQUIRE_FALSE(process(session, setup()).close);
     if (with_constraints) {
         REQUIRE_FALSE(process(session, coinbase_output_constraints{100, 2}).close);
@@ -329,10 +336,13 @@ struct listener_fixture {
     }
 };
 
+// Most listener tests exercise core Template Distribution, which a client
+// without BCH large templates gets only under backward-compatible serving.
 node::sv2_settings loopback_settings() {
     node::sv2_settings settings;
     settings.enabled = true;
     settings.port = 0;
+    settings.backward_compatible = true;
     return settings;
 }
 
@@ -522,9 +532,11 @@ submit_solution solution_message(template_pair const& job, domain::chain::block 
         block.header().nonce(), std::move(bytes)};
 }
 
-// A session that negotiated BCH large templates, then sent its constraints.
+// A session that negotiated BCH large templates, then sent its constraints,
+// as serving Bitcoin Cash, the default, requires.
 template_provider_session large_session() {
-    auto session = ready_session(false);
+    template_provider_session session;
+    REQUIRE_FALSE(process(session, setup()).close);
     auto const granted = process(session, request_extensions{1, {large_templates_extension}});
     REQUIRE_FALSE(granted.close);
     REQUIRE(response<request_extensions_success>(granted.response).supported_extensions
@@ -674,7 +686,7 @@ std::vector<hash_digest> client_merkle_path(std::vector<data_chunk> const& list)
 // Session rules, without sockets.
 
 TEST_CASE("sv2 session negotiates version 2 and keeps the latest constraints", "[sv2 template_provider]") {
-    template_provider_session session;
+    auto session = compatible_session();
     REQUIRE_FALSE(session.constraints().has_value());
     auto message = setup();
     message.min_version = 1;
@@ -786,9 +798,10 @@ TEST_CASE("sv2 session discards messages of unknown extensions", "[sv2 template_
 
 TEST_CASE("sv2 session answers extension negotiation only before constraints", "[sv2 template_provider]") {
     auto session = ready_session(false);
-    // None of these is implemented on Template Distribution and nothing is
-    // required, so the answer lists each as unsupported (extension 0x0001,
-    // section 4.1), and the connection stays standard.
+    // None of these is implemented on Template Distribution. Serving
+    // backward-compatibly, nothing is required, so the answer lists each as
+    // unsupported (extension 0x0001, section 4.1), and the connection stays
+    // standard.
     auto const refused = process(session, request_extensions{3, {0x0002, requested_payout_outputs_extension}});
     REQUIRE_FALSE(refused.close);
     auto const error = response<request_extensions_error>(refused.response);
@@ -819,6 +832,68 @@ TEST_CASE("sv2 session answers extension negotiation only before constraints", "
     require_silent(process(discarded, static_cast<uint16_t>(extensions_negotiation_type | message_header::channel_msg_flag),
         request_extensions::message_type, to_data_chunk(request_extensions{1, {}})));
     require_silent(process(discarded, coinbase_output_constraints{100, 2}));
+}
+
+TEST_CASE("sv2 session serving Bitcoin Cash requires BCH large templates before it serves", "[sv2 template_provider]") {
+    // CHIP-2026-12, Serving Bitcoin Cash rule 1: a request without 0x4C54
+    // gets RequestExtensions.Error that echoes what it asked for and requires
+    // 0x4C54, and the connection closes.
+    {
+        template_provider_session session;
+        REQUIRE_FALSE(process(session, setup()).close);
+        auto const refused = process(session, request_extensions{3, {0x0002, requested_payout_outputs_extension}});
+        REQUIRE(refused.close);
+        auto const error = response<request_extensions_error>(refused.response);
+        REQUIRE(error.request_id == 3);
+        REQUIRE(error.unsupported_extensions == std::vector<uint16_t>{0x0002, requested_payout_outputs_extension});
+        REQUIRE(error.required_extensions == std::vector<uint16_t>{large_templates_extension});
+        require_closed(process(session, coinbase_output_constraints{100, 2}));
+    }
+    {
+        template_provider_session session;
+        REQUIRE_FALSE(process(session, setup()).close);
+        auto const refused = process(session, request_extensions{4, {}});
+        REQUIRE(refused.close);
+        auto const error = response<request_extensions_error>(refused.response);
+        REQUIRE(error.request_id == 4);
+        REQUIRE(error.unsupported_extensions.empty());
+        REQUIRE(error.required_extensions == std::vector<uint16_t>{large_templates_extension});
+    }
+    // Constraints with no RequestExtensions before them: no request_id to
+    // answer, so the error carries 0, and no template is ever sent.
+    {
+        template_provider_session session;
+        REQUIRE_FALSE(process(session, setup()).close);
+        auto const refused = process(session, coinbase_output_constraints{100, 2});
+        REQUIRE(refused.close);
+        auto const error = response<request_extensions_error>(refused.response);
+        REQUIRE(error.request_id == 0);
+        REQUIRE(error.unsupported_extensions.empty());
+        REQUIRE(error.required_extensions == std::vector<uint16_t>{large_templates_extension});
+        REQUIRE_FALSE(session.constraints().has_value());
+        require_closed(session.set_template(empty_template()));
+    }
+    // With 0x4C54 among other ids, only 0x4C54 is granted and the client is
+    // served.
+    {
+        template_provider_session session;
+        REQUIRE_FALSE(process(session, setup()).close);
+        auto const granted = process(session, request_extensions{5, {0x0002, large_templates_extension}});
+        REQUIRE_FALSE(granted.close);
+        auto const success = response<request_extensions_success>(granted.response);
+        REQUIRE(success.request_id == 5);
+        REQUIRE(success.supported_extensions == std::vector<uint16_t>{large_templates_extension});
+        require_silent(process(session, coinbase_output_constraints{100, 2}));
+        REQUIRE(template_messages(session.set_template(empty_template())).limits);
+    }
+    // Serving backward-compatibly, the same client without 0x4C54 is served
+    // within the core limits.
+    {
+        auto session = compatible_session();
+        REQUIRE_FALSE(process(session, setup()).close);
+        require_silent(process(session, coinbase_output_constraints{100, 2}));
+        REQUIRE_FALSE(template_messages(session.set_template(empty_template())).limits);
+    }
 }
 
 TEST_CASE("sv2 session closes on a setup whose text is not printable ASCII", "[sv2 template_provider]") {
@@ -1644,6 +1719,34 @@ TEST_CASE("sv2 listener reports its port and serves a client whose frames arrive
 
     fixture.stop();
     fixture.require_closed(*client);
+}
+
+TEST_CASE("sv2 listener serving Bitcoin Cash refuses a client without BCH large templates", "[sv2 template_provider]") {
+    auto settings = loopback_settings();
+    settings.backward_compatible = false;
+    listener_fixture fixture(settings);
+    auto const port = fixture.start();
+
+    auto client = fixture.connect(port);
+    fixture.write(*client, frame(setup()));
+    (void)fixture.receive<setup_connection_success>(*client);
+    fixture.write(*client, frame(coinbase_output_constraints{120, 3}));
+    auto const refused = fixture.receive<request_extensions_error>(*client);
+    REQUIRE(refused.request_id == 0);
+    REQUIRE(refused.unsupported_extensions.empty());
+    REQUIRE(refused.required_extensions == std::vector<uint16_t>{large_templates_extension});
+    fixture.require_closed(*client);
+
+    // A client that asks for 0x4C54 right after setup is served.
+    auto next = fixture.connect(port);
+    fixture.write(*next, frame(setup()));
+    (void)fixture.receive<setup_connection_success>(*next);
+    fixture.write(*next, frame(request_extensions{1, {large_templates_extension}}));
+    REQUIRE(fixture.receive<request_extensions_success>(*next).supported_extensions
+        == std::vector<uint16_t>{large_templates_extension});
+    fixture.write(*next, frame(coinbase_output_constraints{120, 3}));
+    REQUIRE(receive_template(fixture, *next, true).limits);
+    fixture.stop();
 }
 
 TEST_CASE("sv2 listener keeps a connection that sends an unknown extension message", "[sv2 template_provider]") {

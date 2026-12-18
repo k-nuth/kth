@@ -394,6 +394,15 @@ template_provider_session::result template_provider_session::close() {
     return {{}, true};
 }
 
+template_provider_session::result template_provider_session::refuse_without_large_templates(
+    uint16_t request_id, std::vector<uint16_t> unsupported) {
+    spdlog::info("[sv2] Refusing a Template Distribution client without BCH large templates (0x4C54); "
+        "sv2.backward_compatible would serve it");
+    state_ = state::closed;
+    return {frame(request_extensions_error{request_id, std::move(unsupported),
+        {large_templates_extension}}), true};
+}
+
 template_provider_session::result template_provider_session::process(
     message_header const& header, byte_span payload) {
     if (state_ == state::closed || header.msg_length > max_payload()
@@ -432,10 +441,12 @@ template_provider_session::result template_provider_session::process(
 
     // Extensions Negotiation (extension 0x0001) comes right after setup, before
     // any Template Distribution message. BCH large templates is the only
-    // extension implemented here and none is required; a request without it
-    // is answered with all it asked for as unsupported. The extension's other
-    // messages are only a server's; they are discarded with those of
-    // extensions this server lacks.
+    // extension implemented here. A request without it is answered with all it
+    // asked for as unsupported. Serving Bitcoin Cash, that answer also requires
+    // 0x4C54 and the connection closes (CHIP-2026-12, Serving Bitcoin Cash
+    // rule 1); serving backward-compatibly, nothing is required and the
+    // connection goes on. The extension's other messages are only a server's;
+    // they are discarded with those of extensions this server lacks.
     if (header.extension_type == extensions_negotiation_type
         && header.msg_type == request_extensions::message_type) {
         auto const request = parse<request_extensions>(payload);
@@ -448,6 +459,9 @@ template_provider_session::result template_provider_session::process(
         if (large_templates_) {
             return {frame(request_extensions_success{request->request_id,
                 {large_templates_extension}}), false};
+        }
+        if (serving_ == serving::bitcoin_cash) {
+            return refuse_without_large_templates(request->request_id, requested);
         }
         return {frame(request_extensions_error{request->request_id, requested, {}}), false};
     }
@@ -489,6 +503,18 @@ template_provider_session::result template_provider_session::process(
             auto const constraints = parse<coinbase_output_constraints>(payload);
             if ( ! constraints) {
                 return close();
+            }
+            // The first constraints start the service, so a client that has
+            // not negotiated 0x4C54 by then is refused or warned once. Without
+            // a RequestExtensions there is no request_id to answer: it is 0.
+            if ( ! constraints_ && ! large_templates_) {
+                if (serving_ == serving::bitcoin_cash) {
+                    return refuse_without_large_templates(0, {});
+                }
+                spdlog::warn("[sv2] Serving a Template Distribution client without BCH large templates "
+                    "(0x4C54), as sv2.backward_compatible allows: templates of more than 65,535 "
+                    "transactions, replies larger than 16,777,215 bytes and coinbase fields of more "
+                    "than 65,535 bytes fail on this connection (template-too-large)");
             }
             // The same constraints again change nothing: the work this
             // client holds already leaves that room.
@@ -711,7 +737,9 @@ template_provider::template_provider(sv2_settings const& settings,
 
     // Taken before the first await so two connections cannot share a salt.
     auto const connection_salt = next_salt_++;
-    template_provider_session session{network_};
+    template_provider_session session{network_, settings_.backward_compatible
+        ? template_provider_session::serving::backward_compatible
+        : template_provider_session::serving::bitcoin_cash};
     // Set by dispatch when the first frame is a Mining Protocol
     // SetupConnection and mining is on; the connection then never uses
     // `session`. Only dispatch changes either.

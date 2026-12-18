@@ -981,6 +981,9 @@ TEST_CASE("sv2 mining closes a connection that opens no channel by its deadline"
 TEST_CASE("sv2 mining channel deadline spares channel and template connections", "[sv2 mining]") {
     auto settings = loopback_settings();
     settings.mining.open_channel_timeout_seconds = 1;
+    // The Template Distribution client below is core SV2, without BCH large
+    // templates, so only backward-compatible serving gives it templates.
+    settings.backward_compatible = true;
     listener_fixture fixture(settings);
     (void)seed_chain(fixture, 5);
     auto const port = fixture.start();

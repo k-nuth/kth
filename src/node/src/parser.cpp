@@ -406,6 +406,10 @@ void add_settings(CLI::App& app, configuration& cfg) {
         "(default 2592000, 30 days); each also starts an hour before the clock. The node signs one "
         "at start-up and another at the first handshake once less than half of this lifetime is "
         "left.");
+    app.add_option("--sv2.backward_compatible", cfg.sv2.backward_compatible,
+        "Serve Template Distribution clients that do not negotiate BCH large templates (0x4C54), "
+        "logging a warning for each (default false). Templates of more than 65,535 transactions "
+        "then fail on those connections with template-too-large.");
     app.add_option("--sv2.mining.enabled", cfg.sv2.mining.enabled,
         "Accept Mining Protocol clients on the Stratum V2 listener.");
     app.add_option("--sv2.mining.address", cfg.sv2.mining.address,
