@@ -436,7 +436,7 @@ list. The Mining connection asks for `0x4C54` before it opens the channel, so a
 coinbase above 65,535 bytes can be sent as `0x06`. A pool that does not answer
 by the response deadline gets the channel opened without `0x4C54`. The whole
 coinbase, prefix and extranonce included, is at most `max_tx_size` (1,000,000
-bytes). The node's own Mining Server grants `0x4C54` to miners that ask for
+bytes). The Mining Server of the node grants `0x4C54` to miners that ask for
 it and sends them such a suffix as `0x07` chunks. An extended channel of a
 miner without it whose coinbase suffix is above 65,535 bytes gets no new job
 and keeps its previous one.
@@ -462,8 +462,8 @@ leaves to each pool.
 
 BCH large templates (`large_templates_extension`, `0x4C54`) lift the two
 transaction-list limits standard Job Declaration has. Those limits fit Bitcoin
-blocks; Bitcoin Cash's adaptive block size limit (ABLA) admits more. With the
-extension on:
+blocks; the adaptive block size limit of Bitcoin Cash (ABLA) admits more. With
+the extension on:
 
 - A template of more than 65,535 transactions is declared in pages.
   `DeclareMiningJob.Transactions` (`0x01`: request id, then `SEQ0_64K[U256]`)
