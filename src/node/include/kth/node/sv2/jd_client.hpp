@@ -51,7 +51,8 @@ struct jd_notice {
     blockchain::mining_template solo{};
 };
 
-// Own both upstreams together. A refusal or disconnect closes the other one.
+// Own both upstreams together, and the verify node when one is set. A refusal
+// or disconnect closes the others.
 // One exception: unanswered RequestExtensions closes only that JDS socket and
 // replaces it once, and does not close the pool. The listener and its solo
 // mining sessions have independent lifetimes.
@@ -102,13 +103,26 @@ struct jd_client {
 
 private:
     ::asio::awaitable<void> run_owned();
-    // negotiation_timeout is set only when this JDS socket was closed because
-    // RequestExtensions went unanswered. The caller then opens one replacement.
-    // A null pointer means a later deadline is terminal, so the replacement
+    // Why the first JDS socket closed without ending JD mining. The caller
+    // then opens one replacement connection.
+    enum class jds_replacement {
+        none,
+        // RequestExtensions went unanswered. The replacement does not ask.
+        without_extensions,
+        // SetupConnection.Error refused coinbase-only for DECLARE_TX_DATA. The
+        // replacement is set up for full-template declarations
+        // (CHIP-2026-12 Refusal and Fallback).
+        full_template
+    };
+    // A null `replacement` means every close is terminal, so the replacement
     // itself cannot open a third connection.
     ::asio::awaitable<void> serve(jd_connection& connection, jd_session& session,
-        char const* name, bool* negotiation_timeout = nullptr);
+        char const* name, jds_replacement* replacement = nullptr);
     ::asio::awaitable<void> serve_declaration();
+    // Returns at once when no verify node is set.
+    ::asio::awaitable<void> serve_verify();
+    // The pool, the JDS and the verify node when one is set.
+    [[nodiscard]] bool upstreams_ready() const;
     // Frames go to the socket declaration_io_ names: declaration_ until
     // negotiation silence publishes the replacement.
     [[nodiscard]] bool send_declaration(data_chunk frame);
@@ -153,6 +167,9 @@ private:
     std::atomic<jd_connection*> declaration_io_;
     jd_session mining_session_;
     jd_session declaration_session_;
+    // Both empty unless sv2.jd.verify_address is set.
+    std::unique_ptr<jd_connection> verify_;
+    std::unique_ptr<jd_session> verify_session_;
     jd_declaration jobs_;
     blockchain::block_chain* const chain_;
     mining::work_bell* const work_;

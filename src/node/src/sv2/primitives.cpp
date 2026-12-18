@@ -4,6 +4,8 @@
 
 #include <kth/node/sv2/primitives.hpp>
 
+#include <algorithm>
+
 #include <kth/node/sv2/framing.hpp>
 
 namespace kth::node::sv2 {
@@ -50,7 +52,17 @@ expect<byte_span> read_bytes_u24(byte_reader& source) {
     return source.read_bytes(*size);
 }
 
+bool is_printable_ascii(std::string_view text) {
+    return std::all_of(text.begin(), text.end(), [](char character) {
+        auto const byte = uint8_t(character);
+        return byte >= 0x20 && byte <= 0x7e;
+    });
+}
+
 expect<void> write_string_u8(byte_writer& sink, std::string_view value) {
+    if ( ! is_printable_ascii(value)) {
+        return std::unexpected(error::operation_failed);
+    }
     return write_bytes_u8(sink, byte_span{
         reinterpret_cast<uint8_t const*>(value.data()), value.size()});
 }
@@ -58,7 +70,11 @@ expect<void> write_string_u8(byte_writer& sink, std::string_view value) {
 expect<std::string> read_string_u8(byte_reader& source) {
     auto const bytes = read_bytes_u8(source);
     if ( ! bytes) return std::unexpected(bytes.error());
-    return std::string(bytes->begin(), bytes->end());
+    std::string text(bytes->begin(), bytes->end());
+    if ( ! is_printable_ascii(text)) {
+        return std::unexpected(error::bad_stream);
+    }
+    return text;
 }
 
 expect<void> write_hash_seq_u8(byte_writer& sink, std::vector<hash_digest> const& items) {
@@ -107,6 +123,20 @@ expect<std::vector<data_chunk>> read_bytes_seq_u16(byte_reader& source) {
         items.emplace_back(bytes->begin(), bytes->end());
     }
     return items;
+}
+
+field_chunks chunk_field(byte_span field, size_t room) {
+    field_chunks out;
+    size_t offset = 0;
+    while (field.size() - offset > b0_64k_max) {
+        size_t const size = std::min(room, field.size() - offset);
+        auto const piece = field.subspan(offset, size);
+        out.chunks.emplace_back(piece.begin(), piece.end());
+        offset += size;
+    }
+    auto const rest = field.subspan(offset);
+    out.tail.assign(rest.begin(), rest.end());
+    return out;
 }
 
 } // namespace kth::node::sv2

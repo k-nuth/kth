@@ -75,6 +75,12 @@ struct mining_session {
     [[nodiscard]]
     double nominal_hash_rate() const;
 
+    // The largest frame payload this connection accepts: 1 MiB, or the whole
+    // U24 once BCH large templates (0x4C54) were granted (CHIP-2026-12 frame
+    // size rule 1).
+    [[nodiscard]]
+    uint32_t max_payload() const;
+
 private:
     enum class state { awaiting_setup, ready, closed };
 
@@ -85,6 +91,7 @@ private:
     };
 
     [[nodiscard]] result close();
+    [[nodiscard]] result negotiate(message_header const& header, byte_span payload);
     [[nodiscard]] result finish_open(mining::open_request const& request);
     [[nodiscard]] result finish_share(uint8_t message_type, byte_span payload);
     [[nodiscard]] result emit(std::vector<mining::work_job> const& jobs,
@@ -97,6 +104,10 @@ private:
     state state_ = state::awaiting_setup;
     bool standard_only_ = false;
     bool channel_opened_ = false;
+    // Granted by RequestExtensions before the first channel. Jobs whose
+    // coinbase suffix is above 65,535 bytes then reach Extended Channels as
+    // NewExtendedMiningJob.CoinbaseSuffix (0x07) chunks.
+    bool large_templates_ = false;
     std::vector<pending_channel> pending_;
     std::optional<blockchain::mining_template> current_;
     std::optional<hash_digest> template_prev_;

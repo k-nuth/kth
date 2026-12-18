@@ -18,6 +18,7 @@
 #include <kth/infrastructure/utility/byte_reader.hpp>
 #include <kth/infrastructure/utility/byte_writer.hpp>
 #include <kth/infrastructure/utility/data.hpp>
+#include <kth/node/sv2/framing.hpp>
 
 // Stratum V2 Mining Protocol messages (sv2-spec 05, message types in 08).
 // channel_message is the channel_msg bit from the message-type table. The
@@ -248,6 +249,38 @@ struct new_extended_mining_job {
     [[nodiscard]] size_t serialized_size() const;
     [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
     [[nodiscard]] static expect<new_extended_mining_job> from_data(byte_reader& source);
+};
+
+// SetCustomMiningJob.CoinbaseOutputs (0x4C54 message 0x06, channel bit set).
+// Pieces of the coinbase outputs, sent before SetCustomMiningJob.
+struct set_custom_mining_job_coinbase_outputs {
+    static constexpr uint8_t message_type = 0x06;
+    static constexpr bool channel_message = true;
+    static constexpr uint16_t extension_id = large_templates_extension;
+
+    uint32_t channel_id = 0;
+    uint32_t request_id = 0;
+    data_chunk chunk;
+
+    [[nodiscard]] size_t serialized_size() const { return 4 + 4 + 3 + chunk.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<set_custom_mining_job_coinbase_outputs> from_data(byte_reader& source);
+};
+
+// NewExtendedMiningJob.CoinbaseSuffix (0x4C54 message 0x07, channel bit set).
+// Pieces of the coinbase suffix, sent before NewExtendedMiningJob.
+struct new_extended_mining_job_coinbase_suffix {
+    static constexpr uint8_t message_type = 0x07;
+    static constexpr bool channel_message = true;
+    static constexpr uint16_t extension_id = large_templates_extension;
+
+    uint32_t channel_id = 0;
+    uint32_t job_id = 0;
+    data_chunk chunk;
+
+    [[nodiscard]] size_t serialized_size() const { return 4 + 4 + 3 + chunk.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<new_extended_mining_job_coinbase_suffix> from_data(byte_reader& source);
 };
 
 // Mining Protocol SetNewPrevHash (0x20). Not the Template Distribution message

@@ -72,7 +72,11 @@ jd_session waiting(jd_peer peer = jd_peer::mining, bool full_template = true) {
 
 jd_session opening() {
     auto session = waiting();
-    auto const response = process(session, setup_connection_success{2, 0});
+    auto const asked = process(session, setup_connection_success{2, 0});
+    REQUIRE(session.awaiting_extensions());
+    auto const extensions = single<request_extensions>(asked.response);
+    REQUIRE(extensions.requested_extensions == std::vector<uint16_t>{large_templates_extension});
+    auto const response = process(session, request_extensions_success{1, {large_templates_extension}});
     REQUIRE_FALSE(response.close);
     REQUIRE_FALSE(response.ready);
     REQUIRE_FALSE(response.response.empty());
@@ -118,18 +122,23 @@ void finish_extensions(jd_session& session, bool grant, bool full_template = tru
     REQUIRE_FALSE(session.payout_outputs());
     auto const request = single<request_extensions>(asked.response);
     REQUIRE(request.request_id == 1);
-    // Full-template also asks for BCH large templates; coinbase-only has no list to page.
-    REQUIRE(request.requested_extensions == (full_template
-        ? std::vector<uint16_t>{requested_payout_outputs_extension, large_templates_extension}
-        : std::vector<uint16_t>{requested_payout_outputs_extension}));
-    if (grant) {
-        require_silent(process(session, request_extensions_success{1,
-            {requested_payout_outputs_extension}}));
-    } else {
+    // Both modes ask for payout outputs and 0x4C54. Coinbase-only uses the
+    // second id for coinbase chunks, not for transaction pages.
+    REQUIRE(request.requested_extensions == std::vector<uint16_t>{
+        requested_payout_outputs_extension, large_templates_extension});
+    // A full-template JDS that serves Bitcoin Cash grants 0x4C54; without it
+    // the connection closes (see the test of that rule below).
+    std::vector<uint16_t> granted;
+    if (grant) granted.push_back(requested_payout_outputs_extension);
+    if (full_template) granted.push_back(large_templates_extension);
+    if (granted.empty()) {
         require_silent(process(session, request_extensions_error{1, {}, {}}));
+    } else {
+        require_silent(process(session, request_extensions_success{1, granted}));
     }
     REQUIRE(session.ready());
     REQUIRE(session.payout_outputs() == grant);
+    REQUIRE(session.large_templates() == full_template);
     REQUIRE_FALSE(session.channel());
 }
 
@@ -141,17 +150,21 @@ jd_session awaiting_extensions_in(bool full_template) {
     REQUIRE(session.awaiting_extensions());
     auto const request = single<request_extensions>(asked.response);
     REQUIRE(request.request_id == 1);
-    // Only full-template has a transaction list for BCH large templates to page.
-    auto const expected = full_template
-        ? std::vector<uint16_t>{requested_payout_outputs_extension, large_templates_extension}
-        : std::vector<uint16_t>{requested_payout_outputs_extension};
-    REQUIRE(request.requested_extensions == expected);
+    // Both modes ask for 0x4C54: full-template pages its transaction list,
+    // and either mode can receive a coinbase above one B0_64K field.
+    REQUIRE(request.requested_extensions == std::vector<uint16_t>{
+        requested_payout_outputs_extension, large_templates_extension});
     return session;
 }
 
 // No parameter, so refuse_incomplete can take it as a factory.
 jd_session awaiting_extensions() {
     return awaiting_extensions_in(true);
+}
+
+// Coinbase-only, where 0x4C54 is optional.
+jd_session awaiting_coinbase_only_extensions() {
+    return awaiting_extensions_in(false);
 }
 
 template <typename Message, typename Factory>
@@ -199,10 +212,14 @@ TEST_CASE("sv2 jd setup selects the requested mode and opens one extended upstre
         REQUIRE_FALSE(result.close);
         REQUIRE_FALSE(result.ready);
         REQUIRE_FALSE(session.ready());
-        REQUIRE_FALSE(session.awaiting_extensions());
+        REQUIRE(session.awaiting_extensions());
         REQUIRE_FALSE(session.payout_outputs());
-        REQUIRE_FALSE(session.restart_without_extensions());
-        auto const request = single<open_extended_mining_channel>(result.response);
+        auto const extensions = single<request_extensions>(result.response);
+        REQUIRE(extensions.requested_extensions == std::vector<uint16_t>{large_templates_extension});
+        auto const channel = process(session, request_extensions_success{1, {large_templates_extension}});
+        REQUIRE_FALSE(channel.close);
+        REQUIRE_FALSE(session.ready());
+        auto const request = single<open_extended_mining_channel>(channel.response);
         REQUIRE(request.request_id == 1);
         REQUIRE(request.user_identity == "worker");
         REQUIRE(request.nominal_hash_rate == 0.f);
@@ -311,8 +328,10 @@ TEST_CASE("sv2 jd extended channel replies must match and leave bounded extranon
 
 TEST_CASE("sv2 jd upstream request fits eight bytes and accepts larger grants", "[sv2 jd]") {
     auto session = waiting();
-    auto const result = process(session, setup_connection_success{2, 0});
-    auto const request = single<open_extended_mining_channel>(result.response);
+    auto const asked = process(session, setup_connection_success{2, 0});
+    auto const channel = process(session, request_extensions_success{1, {large_templates_extension}});
+    (void)asked;
+    auto const request = single<open_extended_mining_channel>(channel.response);
     REQUIRE(request.min_extranonce_size == 8);
     for (uint16_t size = 8; size <= 32; ++size) {
         CAPTURE(size);
@@ -333,31 +352,62 @@ TEST_CASE("sv2 jd upstream request fits eight bytes and accepts larger grants", 
     REQUIRE(refused.error == "invalid upstream extended channel");
 }
 
-TEST_CASE("sv2 jd names full-template when a JDS refuses coinbase-only setup", "[sv2 jd]") {
-    // SetupConnection.Error carries the flags behind the refusal. DECLARE_TX_DATA
-    // (bit 0) from a JDS means it accepts only full-template declarations.
+TEST_CASE("sv2 jd sets the next JDS connection up in full-template after a coinbase-only refusal", "[sv2 jd]") {
+    // CHIP-2026-12 Refusal and Fallback: SetupConnection.Error with
+    // unsupported-feature-flags and DECLARE_TX_DATA (bit 0) means this JDS
+    // accepts only full-template declarations.
     auto coinbase_only = waiting(jd_peer::declaration, false);
+    REQUIRE_FALSE(coinbase_only.full_template_required());
+    REQUIRE_FALSE(coinbase_only.restart_full_template());
     auto const refused = process(coinbase_only, setup_connection_error{1, "unsupported-feature-flags"});
     require_closed(coinbase_only, refused);
     REQUIRE(refused.error == "upstream refused setup (unsupported-feature-flags); "
-        "this JDS requires full-template (sv2.jd.mode = full-template)");
+        "this JDS requires full-template declarations");
+    REQUIRE(coinbase_only.full_template_required());
 
-    // The hint is only for the JDS, and only when this node did not offer the flag.
-    for (auto const& [peer, full] : {std::pair{jd_peer::declaration, true}, std::pair{jd_peer::mining, false}}) {
-        auto setup = waiting(peer, full);
-        auto const plain = process(setup, setup_connection_error{1, "unsupported-feature-flags"});
-        require_closed(setup, plain);
-        REQUIRE(plain.error == "upstream refused setup (unsupported-feature-flags)");
+    // A new connection, never this one: start() again sets DECLARE_TX_DATA
+    // and asks for both extensions again.
+    REQUIRE(coinbase_only.restart_full_template());
+    REQUIRE_FALSE(coinbase_only.full_template_required());
+    REQUIRE_FALSE(coinbase_only.restart_full_template());
+    auto const setup = single<setup_connection>(coinbase_only.start());
+    REQUIRE(setup.protocol == setup_connection::protocol_job_declaration);
+    REQUIRE(setup.flags == 1u);
+    finish_extensions(coinbase_only, true);
+
+    // Only that refusal, on the JDS, of a node that did not offer the flag.
+    struct refusal {
+        jd_peer peer;
+        bool full;
+        setup_connection_error error;
+    };
+    for (auto const& [peer, full, error] : {
+            refusal{jd_peer::declaration, true, {1, "unsupported-feature-flags"}},
+            refusal{jd_peer::mining, false, {1, "unsupported-feature-flags"}},
+            refusal{jd_peer::declaration, false, {0, "unsupported-feature-flags"}},
+            refusal{jd_peer::declaration, false, {2, "unsupported-feature-flags"}},
+            refusal{jd_peer::declaration, false, {1, "protocol-version-mismatch"}}}) {
+        CAPTURE(full, error.flags, error.error_code);
+        auto session = waiting(peer, full);
+        auto const plain = process(session, error);
+        require_closed(session, plain);
+        REQUIRE(plain.error == "upstream refused setup (" + error.error_code + ")");
+        REQUIRE_FALSE(session.full_template_required());
+        REQUIRE_FALSE(session.restart_full_template());
     }
+    // Other flags beside DECLARE_TX_DATA still name it.
+    auto flags = waiting(jd_peer::declaration, false);
+    (void)process(flags, setup_connection_error{3, "unsupported-feature-flags"});
+    REQUIRE(flags.full_template_required());
 }
 
 TEST_CASE("sv2 jd refusal diagnostics retain bounded printable upstream error codes", "[sv2 jd]") {
-    std::string const controls{'\0', '\t', '\n', '\r', '\x1b', '\x7f'};
     auto const cases = std::vector<std::pair<std::string, std::string>>{
         {"min-extranonce-size-too-large", "min-extranonce-size-too-large"},
         {"unsupported-feature-flags", "unsupported-feature-flags"},
         {" ~", " ~"}, {"", ""},
-        {controls + "\xc3\xa9", "????????"},
+        {std::string(64, 'x'), std::string(64, 'x')},
+        {std::string(65, 'x'), std::string(64, 'x')},
         {std::string(255, 'x'), std::string(64, 'x')}};
     for (auto const& [code, printable] : cases) {
         CAPTURE(code.size());
@@ -366,17 +416,32 @@ TEST_CASE("sv2 jd refusal diagnostics retain bounded printable upstream error co
             auto const refused = process(setup, setup_connection_error{0, code});
             require_closed(setup, refused);
             REQUIRE(refused.error == "upstream refused setup (" + printable + ")");
-            REQUIRE(std::all_of(refused.error.begin(), refused.error.end(), [](unsigned char byte) {
-                return byte >= 0x20 && byte <= 0x7e;
-            }));
         }
         auto channel = opening();
         auto const refused = process(channel, open_mining_channel_error{1, code});
         require_closed(channel, refused);
         REQUIRE(refused.error == "upstream refused extended channel (" + printable + ")");
-        REQUIRE(std::all_of(refused.error.begin(), refused.error.end(), [](unsigned char byte) {
-            return byte >= 0x20 && byte <= 0x7e;
-        }));
+    }
+    // A code that is not printable ASCII is not a STR0_255: the frame is
+    // malformed. The code is the last field, so its last byte is patched.
+    for (uint8_t const byte : {uint8_t{0x00}, uint8_t{0x1f}, uint8_t{0x7f}, uint8_t{0x80}}) {
+        CAPTURE(int(byte));
+        for (auto const peer : {jd_peer::mining, jd_peer::declaration}) {
+            auto setup = waiting(peer);
+            auto bytes = to_data_chunk(setup_connection_error{0, "x"});
+            bytes.back() = byte;
+            auto const refused = process(setup, extension<setup_connection_error>(),
+                setup_connection_error::message_type, bytes);
+            require_closed(setup, refused);
+            REQUIRE(refused.error == "malformed upstream setup error");
+        }
+        auto channel = opening();
+        auto bytes = to_data_chunk(open_mining_channel_error{1, "x"});
+        bytes.back() = byte;
+        auto const refused = process(channel, extension<open_mining_channel_error>(),
+            open_mining_channel_error::message_type, bytes);
+        require_closed(channel, refused);
+        REQUIRE(refused.error == "invalid upstream channel error");
     }
 }
 
@@ -475,7 +540,7 @@ TEST_CASE("sv2 jd extensions are discarded only within the frame length bound", 
     require_silent(process(channel, 0xc000, 0x14, {1}), false);
     auto active = ready();
     require_silent(process(active, 0xc000, 0x21, {1}));
-    auto jd = waiting(jd_peer::declaration);
+    auto jd = waiting(jd_peer::declaration, false);
     auto const asked = process(jd, setup_connection_success{2, 0});
     REQUIRE_FALSE(asked.close);
     REQUIRE_FALSE(asked.ready);
@@ -493,50 +558,170 @@ TEST_CASE("sv2 jd extensions are discarded only within the frame length bound", 
     require_closed(undefined, process(undefined, message_header::channel_msg_flag, 0xff, {}));
 }
 
+TEST_CASE("sv2 jd closes on a frame of a BCH extension the upstream did not grant", "[sv2 jd]") {
+    // CHIP-2026-12 handshake rule 5, with or without the channel bit, before
+    // the grant and after it. Ids outside the rule stay discarded.
+    for (uint16_t const id : {large_templates_extension, requested_payout_outputs_extension,
+            merge_mining_disclosure_extension}) {
+        for (uint16_t const bit : {uint16_t{0}, message_header::channel_msg_flag}) {
+            CAPTURE(id, bit);
+            auto const wire = static_cast<uint16_t>(id | bit);
+            auto setup = waiting();
+            REQUIRE(setup.ungranted(id));
+            require_closed(setup, process(setup, wire, 0x00, {1}));
+            auto asking = waiting(jd_peer::declaration);
+            (void)process(asking, setup_connection_success{2, 0});
+            REQUIRE(asking.awaiting_extensions());
+            require_closed(asking, process(asking, wire, 0x00, {1}));
+            auto refused = waiting(jd_peer::declaration, false);
+            finish_extensions(refused, false, false);
+            require_closed(refused, process(refused, wire, 0x00, {1}));
+        }
+    }
+    // Granted on the JDS: 0x5052 and 0x4C54 are the declaration's to read.
+    auto granted = waiting(jd_peer::declaration);
+    (void)process(granted, setup_connection_success{2, 0});
+    require_silent(process(granted, request_extensions_success{1,
+        {requested_payout_outputs_extension, large_templates_extension}}));
+    REQUIRE_FALSE(granted.ungranted(requested_payout_outputs_extension));
+    REQUIRE_FALSE(granted.ungranted(large_templates_extension));
+    REQUIRE(granted.ungranted(merge_mining_disclosure_extension));
+    // Never granted on Mining: 0x5052 and 0x4D4D.
+    auto mining = ready();
+    REQUIRE_FALSE(mining.ungranted(large_templates_extension));
+    REQUIRE(mining.ungranted(requested_payout_outputs_extension));
+    REQUIRE(mining.ungranted(merge_mining_disclosure_extension));
+    require_closed(mining, process(mining, 0xcd4d, 0x01, {1}));
+    for (uint16_t const id : {uint16_t{0x0002}, uint16_t{0x4000}, uint16_t{0x4c53}, uint16_t{0x4c55}}) {
+        CAPTURE(id);
+        REQUIRE_FALSE(waiting().ungranted(id));
+    }
+}
+
+TEST_CASE("sv2 jd takes pool coinbase suffix chunks within the CHIP bounds", "[sv2 jd]") {
+    auto const chunk = [](uint32_t job, size_t size, uint32_t channel = 7) {
+        return new_extended_mining_job_coinbase_suffix{channel, job, data_chunk(size, 0x51)};
+    };
+    auto const job = [](uint32_t id, size_t suffix) {
+        return new_extended_mining_job{7, id, std::nullopt, 0x20000000, true, {}, {1}, data_chunk(suffix, 2)};
+    };
+    // The whole coinbase: prefix, the extranonce prefix and space, and suffix.
+    size_t const fixed = 1 + opened().extranonce_prefix.size() + size_t{opened().extranonce_size};
+    SECTION("seventeen chunks and the job are taken, an eighteenth chunk closes") {
+        auto session = ready();
+        for (size_t index = 0; index < coinbase_chunk_cap; ++index) {
+            CAPTURE(index);
+            require_silent(process(session, chunk(11, 1)));
+        }
+        auto over = ready();
+        for (size_t index = 0; index < coinbase_chunk_cap; ++index) require_silent(process(over, chunk(11, 1)));
+        require_closed(over, process(over, chunk(11, 1)));
+        require_silent(process(session, job(11, 1)));
+        // The job ended the sequence; the next one counts from zero.
+        for (size_t index = 0; index < coinbase_chunk_cap; ++index) require_silent(process(session, chunk(12, 1)));
+    }
+    SECTION("SetNewPrevHash or another job drops an unfinished sequence") {
+        auto session = ready();
+        for (size_t index = 0; index < coinbase_chunk_cap; ++index) require_silent(process(session, chunk(11, 1)));
+        require_silent(process(session, mining_set_new_prev_hash{7, 11, target(), 1, 0x207fffff}));
+        for (size_t index = 0; index < coinbase_chunk_cap; ++index) require_silent(process(session, chunk(11, 1)));
+        for (size_t index = 0; index < coinbase_chunk_cap; ++index) require_silent(process(session, chunk(12, 1)));
+        // A job of another id drops it too: its chunks do not count here.
+        require_silent(process(session, job(13, 1)));
+        require_silent(process(session, job(12, 1)));
+    }
+    SECTION("chunks and the job hold the coinbase to 1,000,000 bytes") {
+        for (size_t const extra : {size_t{0}, size_t{1}}) {
+            CAPTURE(extra);
+            auto chunks = ready();
+            require_silent(process(chunks, chunk(11, max_coinbase_tx_size - 1)));
+            auto const last = process(chunks, chunk(11, 1 + extra));
+            if (extra == 0) require_silent(last);
+            else require_closed(chunks, last);
+
+            auto whole = ready();
+            require_silent(process(whole, chunk(11, max_coinbase_tx_size - fixed - 1)));
+            auto const ended = process(whole, job(11, 1 + extra));
+            if (extra == 0) require_silent(ended);
+            else require_closed(whole, ended);
+        }
+        auto single_chunk = ready();
+        require_closed(single_chunk, process(single_chunk, chunk(11, max_coinbase_tx_size + 1)));
+    }
+    SECTION("malformed, misaddressed or misplaced chunks close") {
+        // The writer refuses an empty chunk, so the frame is built by hand:
+        // channel 7, job 11 and a zero U24 length.
+        auto empty = ready();
+        require_closed(empty, process(empty, extension<new_extended_mining_job_coinbase_suffix>(),
+            new_extended_mining_job_coinbase_suffix::message_type,
+            data_chunk{7, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0}));
+        auto other = ready();
+        require_closed(other, process(other, chunk(11, 1, 8)));
+        // The group channel is this channel's too.
+        auto group = ready();
+        require_silent(process(group, chunk(11, 1, 9)));
+        auto bare = ready();
+        require_closed(bare, process(bare, large_templates_extension,
+            new_extended_mining_job_coinbase_suffix::message_type, to_data_chunk(chunk(11, 1))));
+        auto client_message = ready();
+        require_closed(client_message, process(client_message, static_cast<uint16_t>(
+            large_templates_extension | message_header::channel_msg_flag), 0x06, to_data_chunk(chunk(11, 1))));
+    }
+    SECTION("without the grant a chunk closes") {
+        auto session = waiting();
+        (void)process(session, setup_connection_success{2, 0});
+        (void)process(session, request_extensions_error{1, {}, {}});
+        require_silent(process(session, opened()));
+        REQUIRE(session.ungranted(large_templates_extension));
+        require_closed(session, process(session, chunk(11, 1)));
+    }
+}
+
 TEST_CASE("sv2 jd declaration negotiates requested payout outputs and a refusal keeps the session open", "[sv2 jd]") {
-    auto granted = awaiting_extensions();
+    // Coinbase-only, so the answers here need not grant 0x4C54.
+    auto granted = awaiting_coinbase_only_extensions();
     require_silent(process(granted, request_extensions_success{1,
         {0x00aa, requested_payout_outputs_extension}}));
     REQUIRE(granted.ready());
     REQUIRE(granted.payout_outputs());
     REQUIRE_FALSE(granted.channel());
 
-    auto omitted = awaiting_extensions();
+    auto omitted = awaiting_coinbase_only_extensions();
     require_silent(process(omitted, request_extensions_success{1, {0x00aa}}));
     REQUIRE(omitted.ready());
     REQUIRE_FALSE(omitted.payout_outputs());
 
-    auto refused = awaiting_extensions();
+    auto refused = awaiting_coinbase_only_extensions();
     require_silent(process(refused, request_extensions_error{1,
         {requested_payout_outputs_extension}, {}}));
     REQUIRE(refused.ready());
     REQUIRE_FALSE(refused.payout_outputs());
 
-    auto required = awaiting_extensions();
+    auto required = awaiting_coinbase_only_extensions();
     auto const closed = process(required, request_extensions_error{1, {}, {0x0002}});
     require_closed(required, closed);
     REQUIRE(closed.error == "upstream requires an unsupported extension");
 
-    auto wrong_id = awaiting_extensions();
+    auto wrong_id = awaiting_coinbase_only_extensions();
     require_closed(wrong_id, process(wrong_id, request_extensions_success{2,
         {requested_payout_outputs_extension}}));
-    auto wrong_error = awaiting_extensions();
+    auto wrong_error = awaiting_coinbase_only_extensions();
     require_closed(wrong_error, process(wrong_error, request_extensions_error{9, {}, {}}));
 
-    auto channel_bit = awaiting_extensions();
+    auto channel_bit = awaiting_coinbase_only_extensions();
     auto const payload = to_data_chunk(request_extensions_success{1,
         {requested_payout_outputs_extension}});
     require_closed(channel_bit, process(channel_bit,
         static_cast<uint16_t>(extensions_negotiation_type | message_header::channel_msg_flag),
         request_extensions_success::message_type, payload));
 
-    auto unexpected = awaiting_extensions();
+    auto unexpected = awaiting_coinbase_only_extensions();
     require_closed(unexpected, process(unexpected, extensions_negotiation_type, 0x7f, {}));
 
-    auto early = awaiting_extensions();
+    auto early = awaiting_coinbase_only_extensions();
     require_closed(early, process(early, allocate_mining_job_token_success{1, {1}, {}}));
 
-    auto unknown = awaiting_extensions();
+    auto unknown = awaiting_coinbase_only_extensions();
     require_silent(process(unknown, 0x4000, 0x01, {1, 2, 3}), false);
     REQUIRE(unknown.awaiting_extensions());
     REQUIRE_FALSE(unknown.payout_outputs());
@@ -544,7 +729,7 @@ TEST_CASE("sv2 jd declaration negotiates requested payout outputs and a refusal 
         {requested_payout_outputs_extension}}));
     REQUIRE(unknown.payout_outputs());
 
-    auto restarted = awaiting_extensions();
+    auto restarted = awaiting_coinbase_only_extensions();
     REQUIRE(restarted.restart_without_extensions());
     REQUIRE_FALSE(restarted.ready());
     REQUIRE_FALSE(restarted.awaiting_extensions());
@@ -552,7 +737,7 @@ TEST_CASE("sv2 jd declaration negotiates requested payout outputs and a refusal 
     REQUIRE_FALSE(restarted.restart_without_extensions());
     auto const setup = single<setup_connection>(restarted.start());
     REQUIRE(setup.protocol == setup_connection::protocol_job_declaration);
-    REQUIRE(setup.flags == 1u);
+    REQUIRE(setup.flags == 0u);
     auto const restarted_setup = process(restarted, setup_connection_success{2, 0});
     REQUIRE_FALSE(restarted_setup.close);
     REQUIRE(restarted_setup.ready);
@@ -564,9 +749,9 @@ TEST_CASE("sv2 jd declaration negotiates requested payout outputs and a refusal 
     REQUIRE_FALSE(restarted.restart_without_extensions());
 
     refuse_incomplete(request_extensions_success{1, {requested_payout_outputs_extension}},
-        awaiting_extensions);
+        awaiting_coinbase_only_extensions);
     refuse_incomplete(request_extensions_error{1, {requested_payout_outputs_extension}, {0x0002}},
-        awaiting_extensions);
+        awaiting_coinbase_only_extensions);
 }
 
 TEST_CASE("sv2 jd SetGroupChannel regroups this extended channel and ignores the rest", "[sv2 jd]") {
@@ -588,7 +773,10 @@ TEST_CASE("sv2 jd SetGroupChannel regroups this extended channel and ignores the
         set_group_channel::message_type, to_data_chunk(set_group_channel{42, {7}})));
 }
 
-TEST_CASE("sv2 jd declaration negotiates BCH large templates in full-template only", "[sv2 jd]") {
+TEST_CASE("sv2 jd full-template requires BCH large templates and coinbase-only takes it when granted", "[sv2 jd]") {
+    // CHIP-2026-12 Serving Bitcoin Cash rules 3 and 4: a full-template client
+    // asks for 0x4C54 and stops when it is not granted. Coinbase-only takes
+    // it when granted and goes on without it.
     auto granted = awaiting_extensions();
     require_silent(process(granted, request_extensions_success{1, {large_templates_extension}}));
     REQUIRE(granted.ready());
@@ -601,18 +789,40 @@ TEST_CASE("sv2 jd declaration negotiates BCH large templates in full-template on
     REQUIRE(both.payout_outputs());
     REQUIRE(both.large_templates());
 
-    auto omitted = awaiting_extensions();
-    require_silent(process(omitted, request_extensions_success{1, {requested_payout_outputs_extension}}));
-    REQUIRE(omitted.payout_outputs());
-    REQUIRE_FALSE(omitted.large_templates());
+    for (bool const full_template : {true, false}) {
+        CAPTURE(full_template);
+        auto omitted = awaiting_extensions_in(full_template);
+        REQUIRE(omitted.requires_large_templates() == full_template);
+        auto const without = process(omitted, request_extensions_success{1, {requested_payout_outputs_extension}});
+        auto refused = awaiting_extensions_in(full_template);
+        auto const declined = process(refused, request_extensions_error{1, {large_templates_extension}, {}});
+        if (full_template) {
+            require_closed(omitted, without);
+            REQUIRE(without.error == "JDS did not grant BCH large templates (0x4C54), which full-template declarations require");
+            require_closed(refused, declined);
+            REQUIRE(declined.error == "JDS refused BCH large templates (0x4C54), which full-template declarations require");
+        } else {
+            require_silent(without);
+            REQUIRE(omitted.ready());
+            REQUIRE(omitted.payout_outputs());
+            REQUIRE_FALSE(omitted.large_templates());
+            require_silent(declined);
+            REQUIRE(refused.ready());
+            REQUIRE_FALSE(refused.large_templates());
+        }
+        // A pool that requires an extension this node lacks closes either way.
+        auto required = awaiting_extensions_in(full_template);
+        auto const demanded = process(required, request_extensions_error{1, {}, {0x0002}});
+        require_closed(required, demanded);
+        REQUIRE(demanded.error == "upstream requires an unsupported extension");
+    }
 
-    auto refused = awaiting_extensions();
-    require_silent(process(refused, request_extensions_error{1, {large_templates_extension}, {}}));
-    REQUIRE(refused.ready());
-    REQUIRE_FALSE(refused.large_templates());
-
-    // Silence replaces the connection with one that never negotiates.
-    auto restarted = awaiting_extensions();
+    // Silence: coinbase-only replaces the connection with one that never
+    // negotiates. Full-template has no such connection to go to.
+    auto silent = awaiting_extensions();
+    REQUIRE_FALSE(silent.restart_without_extensions());
+    REQUIRE(silent.awaiting_extensions());
+    auto restarted = awaiting_extensions_in(false);
     REQUIRE(restarted.restart_without_extensions());
     REQUIRE_FALSE(restarted.large_templates());
     (void)restarted.start();
@@ -620,10 +830,119 @@ TEST_CASE("sv2 jd declaration negotiates BCH large templates in full-template on
     REQUIRE(restarted.ready());
     REQUIRE_FALSE(restarted.large_templates());
 
-    // Coinbase-only does not ask, and a pool that lists it anyway does not
-    // turn it on.
+    // Coinbase-only asks for 0x4C54 and a grant turns it on. The transaction
+    // pages stay unused: that mode never sends DeclareMiningJob.
     auto coinbase_only = awaiting_extensions_in(false);
     require_silent(process(coinbase_only, request_extensions_success{1, {large_templates_extension}}));
     REQUIRE(coinbase_only.ready());
-    REQUIRE_FALSE(coinbase_only.large_templates());
+    REQUIRE(coinbase_only.large_templates());
+
+    // Only the JDS: the pool and the verify node do not declare transactions.
+    REQUIRE_FALSE(jd_session(jd_peer::mining, "pool.example", 8442, "worker", true).requires_large_templates());
+    REQUIRE_FALSE(jd_session(jd_peer::verify, "verify.example", 8444, "worker", true).requires_large_templates());
+}
+
+TEST_CASE("sv2 jd mining connection opens its channel without 0x4C54 when the pool is silent", "[sv2 jd]") {
+    jd_session session(jd_peer::mining, "pool.example", 8442, "worker", false);
+    (void)session.start();
+    auto const asked = process(session, setup_connection_success{2, 0});
+    REQUIRE(session.awaiting_extensions());
+    (void)single<request_extensions>(asked.response);
+
+    auto const request = session.open_channel_without_extensions();
+    REQUIRE(request);
+    REQUIRE(single<open_extended_mining_channel>(*request).request_id == 1);
+    REQUIRE_FALSE(session.awaiting_extensions());
+    REQUIRE_FALSE(session.large_templates());
+    // The wait is over, so a second call has nothing to open.
+    REQUIRE_FALSE(session.open_channel_without_extensions());
+
+    // A late grant does not turn 0x4C54 on and does not close the connection.
+    require_silent(process(session, request_extensions_success{1, {large_templates_extension}}), false);
+    REQUIRE_FALSE(session.large_templates());
+    require_silent(process(session, opened()));
+    REQUIRE(session.ready());
+    REQUIRE_FALSE(session.large_templates());
+
+    // The declaration connection replaces its socket instead.
+    auto declaration = awaiting_extensions();
+    REQUIRE_FALSE(declaration.open_channel_without_extensions());
+    REQUIRE(declaration.awaiting_extensions());
+}
+
+TEST_CASE("sv2 jd verify node connection is coinbase-only and needs Requested Payout Outputs", "[sv2 jd]") {
+    // A full-template client still declares nothing to the verify node.
+    for (bool const full_template : {false, true}) {
+        CAPTURE(full_template);
+        jd_session session(jd_peer::verify, "verify.example", 8444, "worker", full_template);
+        auto const setup = single<setup_connection>(session.start());
+        REQUIRE(setup.protocol == setup_connection::protocol_job_declaration);
+        REQUIRE(setup.flags == 0u);
+        REQUIRE(setup.endpoint_host == "verify.example");
+        REQUIRE(setup.endpoint_port == 8444);
+        REQUIRE(setup.vendor == knuth_vendor());
+        finish_extensions(session, true);
+        REQUIRE(session.payout_outputs());
+        // A Job Declaration frame on the verify connection is not one it serves.
+        require_closed(session, process(session, allocate_mining_job_token_success{1, {1}, {}}));
+    }
+
+    // Without the grant there is nothing to verify with: the connection closes.
+    auto omitted = waiting(jd_peer::verify);
+    (void)process(omitted, setup_connection_success{2, 0});
+    auto const not_listed = process(omitted, request_extensions_success{1, {0x00aa}});
+    require_closed(omitted, not_listed);
+    REQUIRE(not_listed.error == "verify node did not grant Requested Payout Outputs");
+    auto refused = waiting(jd_peer::verify);
+    (void)process(refused, setup_connection_success{2, 0});
+    auto const declined = process(refused, request_extensions_error{1,
+        {requested_payout_outputs_extension}, {}});
+    require_closed(refused, declined);
+    REQUIRE(declined.error == "verify node did not grant Requested Payout Outputs");
+    auto required = waiting(jd_peer::verify);
+    (void)process(required, setup_connection_success{2, 0});
+    auto const demanded = process(required, request_extensions_error{1, {}, {0x0002}});
+    require_closed(required, demanded);
+    REQUIRE(demanded.error == "upstream requires an unsupported extension");
+
+    // No coinbase-only refusal hint: the verify node is not the JDS.
+    auto setup_refused = waiting(jd_peer::verify, false);
+    auto const answer = process(setup_refused, setup_connection_error{1, "unsupported-feature-flags"});
+    require_closed(setup_refused, answer);
+    REQUIRE(answer.error == "upstream refused setup (unsupported-feature-flags)");
+    // Setup flags are refused as on the JDS.
+    auto flagged = waiting(jd_peer::verify);
+    require_closed(flagged, process(flagged, setup_connection_success{2, 1}));
+}
+
+TEST_CASE("sv2 jd verify node connection takes BCH large templates for chunked answers", "[sv2 jd]") {
+    auto both = waiting(jd_peer::verify);
+    auto const asked = process(both, setup_connection_success{2, 0});
+    REQUIRE(single<request_extensions>(asked.response).requested_extensions == std::vector<uint16_t>{
+        requested_payout_outputs_extension, large_templates_extension});
+    require_silent(process(both, request_extensions_success{1,
+        {requested_payout_outputs_extension, large_templates_extension}}));
+    REQUIRE(both.ready());
+    REQUIRE(both.payout_outputs());
+    REQUIRE(both.large_templates());
+
+    auto payout_only = waiting(jd_peer::verify);
+    (void)process(payout_only, setup_connection_success{2, 0});
+    require_silent(process(payout_only, request_extensions_success{1, {requested_payout_outputs_extension}}));
+    REQUIRE(payout_only.ready());
+    REQUIRE(payout_only.payout_outputs());
+    REQUIRE_FALSE(payout_only.large_templates());
+    // An ungranted 0x4C54 frame closes, as on the JDS.
+    auto const ungranted = process(payout_only, large_templates_extension,
+        allocate_mining_job_token_coinbase_outputs::message_type,
+        to_data_chunk(allocate_mining_job_token_coinbase_outputs{1, {0x01}}));
+    require_closed(payout_only, ungranted);
+    REQUIRE(ungranted.error == "upstream sent a frame of an extension it did not grant");
+
+    // 0x4C54 alone is no reason for this connection.
+    auto large_only = waiting(jd_peer::verify);
+    (void)process(large_only, setup_connection_success{2, 0});
+    auto const refused = process(large_only, request_extensions_success{1, {large_templates_extension}});
+    require_closed(large_only, refused);
+    REQUIRE(refused.error == "verify node did not grant Requested Payout Outputs");
 }

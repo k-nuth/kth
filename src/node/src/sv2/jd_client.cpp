@@ -71,14 +71,10 @@ std::optional<Message> parse(byte_span payload) {
 }
 
 // jd_session.cpp keeps the same helper in an anonymous namespace, so this
-// translation unit cannot call it. Upstream text stays on one ASCII line.
+// translation unit cannot call it. The reader takes printable ASCII only
+// (STR0_255), so upstream text is already one line; keep it short.
 std::string printable_error_code(std::string const& code) {
-    auto text = code.substr(0, 64);
-    for (auto& character : text) {
-        auto const byte = static_cast<unsigned char>(character);
-        if (byte < 0x20 || byte > 0x7e) character = '?';
-    }
-    return text;
+    return code.substr(0, 64);
 }
 
 // Shares found before the pool names the custom job. Past this, drop rather
@@ -155,10 +151,24 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
     , hash_rate_wake_(owner_)
     , ready_(owner_, 1)
     , publications_(owner_, 1)
-{}
+{
+    if (settings.jd.verify_address.empty()) return;
+    auto const verify = endpoint(settings.jd.verify_address);
+    verify_ = std::make_unique<jd_connection>(owner_, verify.host, verify.port,
+        authority(settings.jd.verify_authority_public_key),
+        std::chrono::seconds(settings.jd.response_timeout_seconds), handshakes);
+    verify_session_ = std::make_unique<jd_session>(jd_peer::verify, verify.host,
+        verify.port, settings.jd.user_identity, false);
+    jobs_.use_verification(true);
+}
+
+bool jd_client::upstreams_ready() const {
+    return mining_session_.ready() && declaration_session_.ready()
+        && ( ! verify_session_ || verify_session_->ready());
+}
 
 ::asio::awaitable<void> jd_client::serve(jd_connection& connection,
-    jd_session& session, char const* name, bool* negotiation_timeout) {
+    jd_session& session, char const* name, jds_replacement* replacement) {
     using namespace ::asio::experimental::awaitable_operators;
 
     ::asio::steady_timer deadline(owner_);
@@ -179,7 +189,14 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         if ( ! header) return false;
         auto const payload = source.read_bytes(source.remaining_size());
         if ( ! payload) return false;
-        auto const peer = &session == &mining_session_ ? jd_peer::mining : jd_peer::declaration;
+        auto const peer = &session == &mining_session_ ? jd_peer::mining
+            : &session == &declaration_session_ ? jd_peer::declaration : jd_peer::verify;
+        // Before any routing: payout and large template frames below go to
+        // the declaration without the session (CHIP-2026-12 handshake rule 5).
+        if (session.ungranted(header->extension())) {
+            failure = "upstream sent a frame of an extension it did not grant";
+            return false;
+        }
         // Share replies name one submission. Success leaves the job in place.
         // An error falls back only for a share on the accepted declaration
         // (sv2-spec 6.2); a stale or unknown sequence must not end JD mining.
@@ -196,7 +213,7 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
             return true;
         }
         bool const payout = header->extension() == requested_payout_outputs_extension
-            && peer == jd_peer::declaration;
+            && peer != jd_peer::mining;
         bool const large = header->extension() == large_templates_extension
             && peer == jd_peer::declaration;
         if (session.ready() && ((header->extension() == 0
@@ -214,8 +231,23 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
             jobs_.use_payout_outputs(session.payout_outputs());
             jobs_.use_large_templates(session.large_templates());
         }
+        if (peer == jd_peer::mining && session.ready()) {
+            jobs_.use_mining_large_templates(session.large_templates());
+        }
+        if (peer == jd_peer::verify && session.ready()) {
+            jobs_.use_verify_large_templates(session.large_templates());
+        }
+        // Once the upstream granted BCH large templates, its frames may take
+        // the whole U24 payload.
+        if (session.large_templates()) connection.allow_large_frames();
         if (result.close) {
             failure = result.error;
+            // Never a second SetupConnection on the refused socket: the
+            // caller opens a new one.
+            if (replacement && peer == jd_peer::declaration && session.full_template_required()) {
+                replace_jds = true;
+                *replacement = jds_replacement::full_template;
+            }
             return false;
         }
         // The channel request carried the sum noted before it was built. One
@@ -235,10 +267,11 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         }
         if (session.ready()) {
             deadline.cancel();
-            if ( ! published_ && mining_session_.ready() && declaration_session_.ready()) {
+            if ( ! published_ && upstreams_ready()) {
                 published_ = true;
                 (void)ready_.try_send(std::error_code{}, 1);
-                spdlog::info("[sv2 jd] Both upstreams ready; starting local declarations");
+                spdlog::info(verify_ ? "[sv2 jd] Pool, JDS and verify node ready; starting local declarations"
+                    : "[sv2 jd] Both upstreams ready; starting local declarations");
                 wake_declarations();
             }
         }
@@ -267,15 +300,32 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
             auto [error] = co_await deadline.async_wait(::asio::as_tuple(::asio::use_awaitable));
             if (done || session.ready()) co_return;
             if (error == ::asio::error::operation_aborted) continue;
+            // Full-template needs 0x4C54, so silence is not answered with a
+            // connection without it (CHIP-2026-12 Serving Bitcoin Cash rule 4).
+            if (&session == &declaration_session_ && session.awaiting_extensions()
+                && session.requires_large_templates()) {
+                failure = "no RequestExtensions answer; full-template declarations require BCH large templates (0x4C54)";
+                connection.stop();
+                co_return;
+            }
             // Unanswered RequestExtensions must not be followed by a Job
             // Declaration frame on this socket. Close only it. A null pointer
             // is the replacement connection, which never negotiates, or the
             // pool: both stay on the terminal path below.
-            if (negotiation_timeout && &session == &declaration_session_
+            if (replacement && &session == &declaration_session_
                 && session.awaiting_extensions()) {
                 replace_jds = true;
+                *replacement = jds_replacement::without_extensions;
                 connection.stop();
                 co_return;
+            }
+            // The pool's Mining endpoint dropped RequestExtensions. Mine on it
+            // without 0x4C54 rather than falling back to solo.
+            if (&session == &mining_session_ && session.awaiting_extensions()) {
+                auto request = session.open_channel_without_extensions();
+                spdlog::info("[sv2 jd] Pool: no RequestExtensions answer; opening the channel without 0x4C54");
+                deadline.expires_after(response_timeout_);
+                if (request && connection.send(std::move(*request))) continue;
             }
             timed_out = true;
             connection.stop();
@@ -283,10 +333,7 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         }
     };
     co_await (exchange() && response_deadline());
-    if (replace_jds) {
-        *negotiation_timeout = true;
-        co_return;
-    }
+    if (replace_jds) co_return;
     if ( ! published_) {
         published_ = true;
         (void)ready_.try_send(std::make_error_code(std::errc::connection_aborted), 0);
@@ -296,14 +343,21 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
 }
 
 ::asio::awaitable<void> jd_client::serve_declaration() {
-    // The first connection negotiates. Silence returns here with the pool still
-    // up and that run() already joined, so the JDS has seen the close.
-    bool negotiation_timeout = false;
-    co_await serve(declaration_, declaration_session_, "JDS", &negotiation_timeout);
-    if ( ! negotiation_timeout || stopped_) co_return;
-    // serve() sets negotiation_timeout only after awaiting_extensions() was
-    // true, then returns without another session message. The restart holds.
-    KTH_CONTRACT(declaration_session_.restart_without_extensions());
+    // The first connection negotiates. Silence, or a refusal of coinbase-only,
+    // returns here with the pool still up and that run() already joined, so
+    // the JDS has seen the close.
+    auto replacement = jds_replacement::none;
+    co_await serve(declaration_, declaration_session_, "JDS", &replacement);
+    if (replacement == jds_replacement::none || stopped_) co_return;
+    // serve() names a replacement only after awaiting_extensions(), or after
+    // the setup refusal closed the session, then returns without another
+    // session message. The restart holds.
+    if (replacement == jds_replacement::without_extensions) {
+        KTH_CONTRACT(declaration_session_.restart_without_extensions());
+    } else {
+        KTH_CONTRACT(declaration_session_.restart_full_template());
+        jobs_.use_full_template();
+    }
     // Same endpoint as the connection that just closed. run() is one-shot, so
     // this is a new object rather than a second run of declaration_.
     jds_replacement_ = std::make_unique<jd_connection>(owner_, jds_host_, jds_port_,
@@ -315,8 +369,17 @@ jd_client::jd_client(sv2_settings const& settings, ::asio::any_io_executor execu
         jds_replacement_->stop();
         co_return;
     }
-    spdlog::info("[sv2 jd] No RequestExtensions answer within sv2.jd.response_timeout_seconds; replacing the JDS connection");
+    if (replacement == jds_replacement::without_extensions) {
+        spdlog::info("[sv2 jd] No RequestExtensions answer within sv2.jd.response_timeout_seconds; replacing the JDS connection");
+    } else {
+        spdlog::info("[sv2 jd] The JDS requires full-template declarations; opening a new JDS connection with DECLARE_TX_DATA");
+    }
     co_await serve(*jds_replacement_, declaration_session_, "JDS");
+}
+
+::asio::awaitable<void> jd_client::serve_verify() {
+    if ( ! verify_) co_return;
+    co_await serve(*verify_, *verify_session_, "verify node");
 }
 
 bool jd_client::send_declaration(data_chunk frame) {
@@ -353,7 +416,7 @@ bool jd_client::send_declaration(data_chunk frame) {
         co_await declare_templates();
     };
     co_await (serve(mining_, mining_session_, "pool")
-        && serve_declaration()
+        && serve_declaration() && serve_verify()
         && declarations() && receive_work() && report_hash_rate());
 }
 
@@ -429,7 +492,8 @@ bool jd_client::dispatch(jd_declaration::result result) {
         wake_declarations();
     }
     if (( ! result.declaration.empty() && ! send_declaration(std::move(result.declaration)))
-        || ( ! result.mining.empty() && ! mining_.send(std::move(result.mining)))) {
+        || ( ! result.mining.empty() && ! mining_.send(std::move(result.mining)))
+        || ( ! result.verify.empty() && ( ! verify_ || ! verify_->send(std::move(result.verify))))) {
         spdlog::warn("[sv2 jd] Upstream output queue refused declaration; continuing solo mining");
         stop();
         return false;
@@ -463,7 +527,7 @@ bool jd_client::dispatch(jd_declaration::result result) {
             stop();
             co_return;
         }
-        if (chain_ && mining_session_.ready() && declaration_session_.ready() && jobs_.pending()) {
+        if (chain_ && upstreams_ready() && jobs_.pending()) {
             auto const view = chain_->chain_view();
             if (view && jobs_.has_template()
                 && view->tip_hash != jobs_.template_value().previous_block_hash) {
@@ -474,7 +538,7 @@ bool jd_client::dispatch(jd_declaration::result result) {
                 retire_cached();
             }
         }
-        if (chain_ && mining_session_.ready() && declaration_session_.ready() && ! jobs_.pending()) {
+        if (chain_ && upstreams_ready() && ! jobs_.pending()) {
             auto const view = chain_->chain_view();
             // The pool had no payout outputs for this tip a moment ago. The
             // tip is the same, so nothing else would declare it again.
@@ -571,6 +635,7 @@ void jd_client::stop() {
     auto* const declaration = declaration_io_.load();
     declaration->stop();
     if (declaration != &declaration_) declaration_.stop();
+    if (verify_) verify_->stop();
     (void)ready_.try_send(std::make_error_code(std::errc::operation_canceled), 0);
     ready_.cancel();
     ready_.close();

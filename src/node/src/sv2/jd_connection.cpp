@@ -117,6 +117,10 @@ void jd_connection::stop() {
     (void)stopping_.try_send(std::error_code{}, 1);
 }
 
+void jd_connection::allow_large_frames() {
+    receive_cap_ = u24_max;
+}
+
 ::asio::awaitable<std::string> jd_connection::run(
     std::function<bool()> ready, std::function<bool(data_chunk)> received) {
     if (started_.exchange(true)) co_return "upstream connection already started";
@@ -265,6 +269,7 @@ void jd_connection::stop() {
                 co_return;
             }
             partial += size;
+            transport->set_max_receive_payload(receive_cap_);
             auto fed = transport->feed(byte_span(encrypted).first(size));
             // The frames that authenticated are handled before a failure
             // after them is acted on.

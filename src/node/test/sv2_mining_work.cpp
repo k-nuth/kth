@@ -337,12 +337,12 @@ TEST_CASE("Mining rejects malformed templates and coinbases before advertising w
         paid.push_back(outputs(1).front());
     }
     SECTION("no outputs") { tmpl.coinbase_value = 0; paid.clear(); }
-    SECTION("too many outputs") { tmpl.coinbase_value = 0; paid.assign(257, outputs(0).front()); }
-    SECTION("output bytes bound") {
-        paid.front().set_script(domain::chain::script(data_chunk(65536, 0), false));
+    SECTION("too many outputs") {
+        tmpl.coinbase_value = 0;
+        paid.assign(1000000 / 9 + 1, outputs(0).front());
     }
-    SECTION("suffix field bound") {
-        paid.front().set_script(domain::chain::script(data_chunk(65516, 0), false));
+    SECTION("output bytes bound") {
+        paid.front().set_script(domain::chain::script(data_chunk(1000000, 0), false));
     }
     SECTION("height range") { tmpl.height = std::numeric_limits<size_t>::max(); }
     SECTION("height push field bound") { tmpl.height = uint64_t{1} << 55; }

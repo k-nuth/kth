@@ -233,6 +233,10 @@ Key files need POSIX owner-only permissions. A build for Windows refuses
   message type the protocol does not define, or a client payload over 1 MiB.
   Once BCH large templates is granted, payloads up to the whole `U24` length of
   16,777,215 bytes are read, plus the Noise tag on an encrypted connection.
+  A text field (`STR0_255`, such as the vendor or device id of
+  `SetupConnection`) holds printable ASCII only, bytes `0x20` to `0x7E`
+  (specification section 3.1). Any other byte makes the frame malformed, and
+  the node never sends one.
 
 BCH large templates (`large_templates_extension`, `0x4C54`), the extension Job
 Declaration uses below, also lift the limits of `RequestTransactionData.Success`
@@ -364,8 +368,9 @@ Distribution; without `sv2.noise` its frames are plaintext too.
   misses a share target harder than the network's, which a device maximum can
   set: the share itself is still refused as `difficulty-too-low`.
 - Each connection allows 32 open channels and 1024 channel-open requests.
-  Client frames are limited to 1 MiB, and job and duplicate histories are
-  bounded. After 1024 accepted shares on one job, that channel receives fresh
+  Client frames are limited to 1 MiB, or the whole U24 payload once BCH large
+  templates are granted, and job and duplicate histories are bounded. After
+  1024 accepted shares on one job, that channel receives fresh
   work with a different coinbase, without waiting for the next tip. A slow
   connection has its own bounded input queue; found blocks are submitted
   before waiting for the miner to read their acknowledgements.
@@ -377,8 +382,27 @@ Distribution; without `sv2.noise` its frames are plaintext too.
   and submitted even once that history is full. A share on an older job of
   the tip gets `stale-share`.
 
-Mining errors are printable strings (SV2 section 3.5 allows implementation
-specific codes):
+- `RequestExtensions` (extension `0x0001`) is answered at once when it comes
+  after setup and before the first channel; later, or malformed, it closes the
+  connection. BCH large templates (`0x4C54`) is the one extension granted, and
+  none is required; a request without it gets `RequestExtensions.Error` with
+  every id it asked for. With `0x4C54` granted, an Extended Channel job whose
+  coinbase suffix is above 65,535 bytes is sent as
+  `NewExtendedMiningJob.CoinbaseSuffix` (`0xCC54` `0x07`) chunks, each filling
+  a frame, then `NewExtendedMiningJob` with the rest. Without it that job is
+  withheld and the channel keeps its previous one. Standard Channels receive
+  only the merkle root either way.
+- A frame of `0x4C54`, `0x5052` or `0x4D4D` from a client closes the
+  connection (CHIP-2026-12 handshake rule 5). This server takes no custom
+  jobs, so `0x4C54` `0x06` is never valid here, granted or not.
+
+Mining errors are printable strings. Core Stratum V2 leaves the list of codes
+to each implementation (section 3.5). CHIP-2026-12 (Stratum V2 for Bitcoin
+Cash, Error Codes) defines four for Bitcoin Cash connections, and this node
+uses them as written: `unsupported-feature-flags` on `SetupConnection.Error`,
+and `stale-template-id`, `template-id-not-found` and `template-too-large` on
+`RequestTransactionData.Error`, described above. The other codes are those of
+this node:
 
 | Message | Code | Meaning |
 |---|---|---|
@@ -435,7 +459,8 @@ sv2.jd.response_timeout_seconds    = 10
 Addresses are `host:port` or `[IPv6]:port`, with an explicit port from 1 to
 65535. DNS labels are at most 63 bytes and the whole hostname at most 253;
 URLs, paths, credentials and whitespace are refused. Identities are 1 to 255
-UTF-8 bytes. Authority keys use the same Base58Check encoding described above.
+printable ASCII bytes, `0x20` to `0x7E`, as every `STR0_255` must be.
+Authority keys use the same Base58Check encoding described above.
 Each upstream always uses Noise, including when the local listener explicitly
 uses plaintext. A different signing authority, a certificate outside its
 validity window or an unauthenticated frame ends that attempt.
@@ -472,15 +497,38 @@ is not sent again. One naming another channel, including the group channel, or
 a malformed one ends the attempt like any other invalid upstream message.
 
 `full-template` sets `DECLARE_TX_DATA` (specification section 6.2) on the JD
-connection. `coinbase-only` leaves that flag clear. The Mining connection does
-not negotiate extensions. After `SetupConnection.Success` on the first Job
-Declaration connection, and before any other Job Declaration message, the node
-sends `RequestExtensions` (extension 0x0001) asking for Requested Payout Outputs
-and, in `full-template`, BCH large templates.
+connection. `coinbase-only` leaves that flag clear. After `SetupConnection.Success`
+on the first Job Declaration connection, and before any other Job Declaration
+message, the node sends `RequestExtensions` (extension 0x0001) asking for
+Requested Payout Outputs and BCH large templates. Coinbase-only uses large
+templates for coinbase chunks (`0x0A`, `0x5052` `0x07`), not for the transaction
+list. The Mining connection asks for `0x4C54` before it opens the channel, so a
+coinbase above 65,535 bytes can be sent as `0x06`. A pool that does not answer
+by the response deadline gets the channel opened without `0x4C54`. The whole
+coinbase, prefix and extranonce included, is at most `max_tx_size` (1,000,000
+bytes). The node's own Mining Server grants `0x4C54` to miners that ask for
+it and sends them such a suffix as `0x07` chunks. An extended channel of a
+miner without it whose coinbase suffix is above 65,535 bytes gets no new job
+and keeps its previous one.
+
+`full-template` requires BCH large templates (CHIP-2026-12 Serving Bitcoin
+Cash rules 3 and 4). A JDS that answers without `0x4C54`, refuses it, or does
+not answer within `sv2.jd.response_timeout_seconds` ends the attempt with an
+error that names `0x4C54`, and the node mines solo. It opens no Job
+Declaration connection without the extension in that mode.
 The identifier is `requested_payout_outputs_extension` (`0x5052`), an
 experimental identifier that is not in the SV2 extension registry. sv2-spec
 PR #249 proposed the extension as `0x0004` and was closed; changing the
-constant is the whole switch if it is ever registered.
+constant is the whole switch if it is ever registered. The extension, its
+messages and its error codes are those of CHIP-2026-12 (Stratum V2 for
+Bitcoin Cash, Requested Payout Outputs). The node reads the codes the CHIP
+defines (`invalid-mining-job-token`, `stale-payout-outputs`,
+`invalid-request`, `payout-outputs-too-large`, `payout-outputs-unavailable`,
+`unknown-anchor` and `verify-rate-limited`) as described below, and treats
+any other code on a payout reply as a refusal. `stale-chain-tip` and
+`template-unavailable` below are not payout codes: they come on
+`DeclareMiningJob.Error` and `SetCustomMiningJob.Error`, whose codes SV2
+leaves to each pool.
 
 BCH large templates (`large_templates_extension`, `0x4C54`) lift the two
 transaction-list limits standard Job Declaration has. Those limits fit Bitcoin
@@ -499,19 +547,44 @@ extension on:
   longest prefix that does, and the JDS asks again for the rest. A Bitcoin
   Cash transaction is at most 1,000,000 bytes, so every reply carries at
   least one.
+- Coinbase chunks received (`0x0A`, `0x5052` `0x07`) are held to the CHIP
+  bounds: at most 17 chunks, `max(16, ceil(1,000,000 / 65,535) + 1)`, and at
+  most 1,000,000 bytes, the consensus coinbase size, with the tail of the
+  ending message counted. The size is checked before the bytes are kept, and a
+  chunk or tail past either bound ends the attempt.
 
-The extension's frames have the channel bit clear and are ignored until it is
-negotiated. Coinbase-only does not ask for it: it sends no transaction list.
+A frame of `0x4C54`, `0x5052` or `0x4D4D` that the upstream did not grant on
+that connection closes it (CHIP-2026-12 handshake rule 5), before the grant as
+after it; other extension ids stay ignored. Coinbase-only asks for `0x4C54` as
+well, and still sends no transaction list.
 
 `RequestExtensions.Success` that includes the identifier turns the extension
 on for every later declaration. `RequestExtensions.Error` with an empty
 required list, or a success that omits the identifier, leaves it off on that
-same connection. No answer within `sv2.jd.response_timeout_seconds` is not a
-refusal and does not fall back to solo: that Job Declaration socket is closed
-and one new connection completes `SetupConnection` without sending
-`RequestExtensions`. The pool connection stays up, and declarations use the
-base coinbase. A required extension this node does not implement closes the
-attempt and falls back to solo.
+same connection. In `coinbase-only`, no answer within
+`sv2.jd.response_timeout_seconds` is not a refusal and does not fall back to
+solo: that Job Declaration socket is closed and one new connection completes
+`SetupConnection` without sending `RequestExtensions`. The pool connection
+stays up, and declarations use the base coinbase. In `full-template` the same
+silence ends the attempt, as above. A required extension this node does not
+implement closes the attempt and falls back to solo.
+
+A JDS that takes only full-template declarations refuses a coinbase-only
+`SetupConnection` with `SetupConnection.Error`, code
+`unsupported-feature-flags` and flag `DECLARE_TX_DATA` (CHIP-2026-12 Refusal
+and Fallback). That socket is closed and never set up a second time. One new
+connection sets up with `DECLARE_TX_DATA`, asks for the extensions again, and
+declares full templates from then on, so it needs `0x4C54` as any
+full-template connection does. The pool connection stays up. Any other setup
+refusal, or one on that new connection, falls back to solo.
+
+On the Mining connection, a pool with `0x4C54` granted may send a coinbase
+suffix above 65,535 bytes as `NewExtendedMiningJob.CoinbaseSuffix` (`0xCC54`
+`0x07`) chunks before the job. Work selection never mines pool jobs, so only
+their size is kept: a sequence of more than 17 chunks, an empty chunk, one for
+another channel, or a job whose whole coinbase passes 1,000,000 bytes closes
+the connection. `SetNewPrevHash`, or chunks of another job, drop an unfinished
+sequence.
 
 With the extension off, each new template asks the JDS for
 `AllocateMiningJobToken` and builds the coinbase from the allocation's
@@ -555,8 +628,10 @@ falls back to solo rather than retrying.
 a request in flight, the reply already owed is consumed, then the node
 allocates a new token and requests again. `stale-payout-outputs` on a token
 from before that notice is the same race. A notice on every reply cannot
-allocate forever: eight restarts are allowed and the next one falls back to
-solo.
+allocate forever: eight new tokens in a row are allowed, then the declaration
+waits as on any answer that says to try later, keeps the installed job, and is
+declared again with the next template. Staleness alone never falls back to
+solo or fails over to another pool.
 
 With a job installed, the notice means the pool's payouts have moved under
 that job, and a pool counts shares on a job only for as long as it keeps it.
@@ -583,6 +658,37 @@ A declared or custom job can meet the same difference one step later.
 were requested, with `stale-payout-outputs`, ends the attempt the same way:
 no fallback, and the tip is declared again after the wait. Every other code
 on those two messages is a refusal.
+
+`sv2.jd.verify_address` and `sv2.jd.verify_authority_public_key`, set
+together or not at all, name a second node of the pool, one that did not
+issue the tokens, pinned like the other two. With them set, the node opens a
+third connection: a Coinbase-Only Job Declaration `SetupConnection` (no
+`DECLARE_TX_DATA`), then `RequestExtensions` for Requested Payout Outputs,
+which that node must grant, and BCH large templates, which it may. Declarations
+start once the pool, the JDS and the verify node are all ready.
+
+Every `RequestPayoutOutputs.Success` that passes the checks above then goes
+to the verify node before anything is declared. `VerifyPayoutOutputs` carries
+the fields of the request, with the configured identity as `user_identifier`
+after the token, and only one is in flight at a time. The job is declared
+only when `VerifyPayoutOutputs.Success` equals the answer of the pool byte for
+byte: flags, version, input sequence, lock time, outputs and
+`coinbase_prefix`. Until then downstream miners keep the work they had, and a
+different answer falls back to solo. `VerifyPayoutOutputs.Error` with
+`verify-rate-limited`, `unknown-anchor` or `stale-payout-outputs` ends the
+attempt like a stale answer above: no fallback, and the tip is declared again
+after the same waits. Any other code, a malformed reply, no answer within
+`sv2.jd.response_timeout_seconds` or a closed verify connection falls back to
+solo. A `PayoutOutputsStale` from the JDS during verification is handled as
+for a request in flight.
+
+With `0x4C54` granted on the verify connection, outputs above 65,535 bytes
+may come first as `PayoutOutputs.Chunk` (`0x5052` `0x07`), as from the pool,
+and are rebuilt before the comparison. The same bounds apply: 17 chunks and
+1,000,000 bytes with the tail counted, and a chunk that is empty, names
+another request or comes after the answer ends the attempt. The grant of the
+JDS does not count for this connection: without its own, a chunk from the
+verify node falls back to solo, and its frames stay within 1 MiB.
 
 Either way, `full-template` then sends `DeclareMiningJob` with the coinbase
 prefix and suffix and the transaction list, answers `ProvideMissingTransactions`
@@ -668,12 +774,13 @@ extended channel and each declaration step have deadlines using
 enabled. A healthy idle
 connection has no outstanding response deadline. OS DNS resolution
 cancellation still needs validation on Linux; numeric IP addresses avoid the
-resolver's OS lookup. Received payloads are at most 1 MiB. Sent messages may
-fill a whole SV2 frame, whose U24 length allows 2^24 - 1 bytes. In
-`full-template` without BCH large templates, a template of more than 65,535
-transactions (the SEQ0_64K list in `DeclareMiningJob`), or a
-`ProvideMissingTransactions.Success` larger than one frame, is not declared:
-that template is mined solo and the log says why. `coinbase-only` has neither limit. The output queue holds at most eight
+resolver's OS lookup. Received payloads are at most 1 MiB until the upstream
+grants `0x4C54`; from then on a frame may carry the whole U24 payload, 2^24 - 1
+bytes. Sent messages may
+fill a whole SV2 frame, whose U24 length allows 2^24 - 1 bytes.
+`full-template` runs only with BCH large templates, so a template of more than
+65,535 transactions is declared in pages and a reply larger than one frame is
+sent in parts, as above. `coinbase-only` has neither limit. The output queue holds at most eight
 frames. Shares that arrive before the custom
 job id is known are retained up to 32 and then dropped. An output queue that
 refuses a declaration, a share or a hash rate update ends the attempt and

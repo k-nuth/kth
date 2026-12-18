@@ -205,23 +205,28 @@ TEST_CASE("sv2 JD settings survive network selection config copying and command 
         "--sv2.jd.mining_authority_public_key", "pool-pin",
         "--sv2.jd.jds_address", "[::1]:3334",
         "--sv2.jd.jds_authority_public_key", "jds-pin",
+        "--sv2.jd.verify_address", "verify.example:3335",
+        "--sv2.jd.verify_authority_public_key", "verify-pin",
         "--sv2.jd.user_identity", "account.worker", "--sv2.jd.mode", "full-template",
         "--sv2.jd.response_timeout_seconds", "12"};
     std::ostringstream error;
-    REQUIRE(parser.parse(18, argv, error));
+    REQUIRE(parser.parse(22, argv, error));
     auto const& selected = parser.configured.sv2.jd;
     CHECK(selected.enabled);
     CHECK(selected.mining_address == "pool.example:3333");
     CHECK(selected.mining_authority_public_key == "pool-pin");
     CHECK(selected.jds_address == "[::1]:3334");
     CHECK(selected.jds_authority_public_key == "jds-pin");
+    CHECK(selected.verify_address == "verify.example:3335");
+    CHECK(selected.verify_authority_public_key == "verify-pin");
     CHECK(selected.user_identity == "account.worker");
     CHECK(selected.mode == "full-template");
     CHECK(selected.response_timeout_seconds == 12u);
 
     config_file file("sv2_jd", "sv2.jd.enabled=true\nsv2.jd.mining_address=pool.example:4444\n"
         "sv2.jd.mining_authority_public_key=configured-pool-pin\nsv2.jd.jds_address=jds.example:4445\n"
-        "sv2.jd.jds_authority_public_key=configured-jds-pin\nsv2.jd.user_identity=configured-worker\n"
+        "sv2.jd.jds_authority_public_key=configured-jds-pin\nsv2.jd.verify_address=verify.example:4446\n"
+        "sv2.jd.verify_authority_public_key=configured-verify-pin\nsv2.jd.user_identity=configured-worker\n"
         "sv2.jd.mode=full-template\nsv2.jd.response_timeout_seconds=19");
     node::parser from_file(domain::config::network::regtest);
     REQUIRE(from_file.parse_from_file(file.path(), error));
@@ -231,6 +236,8 @@ TEST_CASE("sv2 JD settings survive network selection config copying and command 
     CHECK(copied.sv2.jd.mining_authority_public_key == "configured-pool-pin");
     CHECK(copied.sv2.jd.jds_address == "jds.example:4445");
     CHECK(copied.sv2.jd.jds_authority_public_key == "configured-jds-pin");
+    CHECK(copied.sv2.jd.verify_address == "verify.example:4446");
+    CHECK(copied.sv2.jd.verify_authority_public_key == "configured-verify-pin");
     CHECK(copied.sv2.jd.user_identity == "configured-worker");
     CHECK(copied.sv2.jd.mode == "full-template");
     CHECK(copied.sv2.jd.response_timeout_seconds == 19u);

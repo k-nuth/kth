@@ -4,11 +4,14 @@
 
 #include <test_helpers.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include <kth/node/sv2/jd_messages.hpp>
+#include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/primitives.hpp>
 
 using namespace kth;
@@ -536,4 +539,147 @@ TEST_CASE("sv2 tdp BCH solution pieces and template limits keep their field orde
     REQUIRE(parsed.max_tx_size == 1000000);
     REQUIRE(parsed.max_coinbase_size == 1000000);
     REQUIRE(parsed.min_tx_size == 65);
+}
+
+TEST_CASE("sv2 jd coinbase chunks are non-empty B0_16M pieces", "[sv2 jd]") {
+    declare_mining_job_coinbase_suffix suffix;
+    suffix.request_id = 0x11;
+    suffix.chunk = {0xaa, 0xbb};
+    REQUIRE(suffix.message_type == 0x05);
+    REQUIRE(require_codec(suffix).chunk == suffix.chunk);
+    suffix.chunk.clear();
+    require_refused(suffix);
+
+    allocate_mining_job_token_coinbase_outputs outputs;
+    outputs.request_id = 0x22;
+    outputs.chunk = {1, 2, 3};
+    REQUIRE(outputs.message_type == 0x0a);
+    REQUIRE(require_codec(outputs).chunk == outputs.chunk);
+    outputs.chunk.clear();
+    require_refused(outputs);
+
+    payout_outputs_chunk payout;
+    payout.request_id = 0x33;
+    payout.chunk.assign(65536, 0x7e);
+    REQUIRE(payout.message_type == 0x07);
+    REQUIRE(payout.extension_id == requested_payout_outputs_extension);
+    REQUIRE(require_codec(payout).chunk.size() == 65536);
+    payout.chunk.clear();
+    require_refused(payout);
+
+    set_custom_mining_job_coinbase_outputs custom;
+    custom.channel_id = 7;
+    custom.request_id = 9;
+    custom.chunk = {0x01};
+    REQUIRE(custom.message_type == 0x06);
+    REQUIRE(custom.extension_id == large_templates_extension);
+    REQUIRE(require_codec(custom).chunk == custom.chunk);
+    custom.chunk.clear();
+    require_refused(custom);
+}
+
+TEST_CASE("sv2 jd payout verification messages keep the payout layouts", "[sv2 jd]") {
+    REQUIRE(verify_payout_outputs::message_type == 0x04);
+    REQUIRE(verify_payout_outputs_success::message_type == 0x05);
+    REQUIRE(verify_payout_outputs_error::message_type == 0x06);
+    REQUIRE(verify_payout_outputs::extension_id == requested_payout_outputs_extension);
+    REQUIRE(verify_payout_outputs_success::extension_id == requested_payout_outputs_extension);
+    REQUIRE(verify_payout_outputs_error::extension_id == requested_payout_outputs_extension);
+    REQUIRE_FALSE(verify_payout_outputs::channel_message);
+    REQUIRE_FALSE(verify_payout_outputs_success::channel_message);
+    REQUIRE_FALSE(verify_payout_outputs_error::channel_message);
+    REQUIRE(error_verify_rate_limited == "verify-rate-limited");
+    REQUIRE(error_unknown_anchor == "unknown-anchor");
+
+    // The layout of RequestPayoutOutputs with user_identifier right after the token.
+    request_payout_outputs request;
+    request.request_id = 0x04030201u;
+    request.mining_job_token = {0xaa, 0xbb};
+    request.available_payout_value = 0x0807060504030201ull;
+    request.height = 101;
+    request.prev_hash = marked_hash(1);
+    request.nbits = 0x207fffffu;
+    request.coinbase_script_head = {0x01, 0x65};
+    request.operator_name = "Op";
+    request.node_subversion = "/Knuth:1.5.2/";
+    verify_payout_outputs verify;
+    verify.request_id = request.request_id;
+    verify.mining_job_token = request.mining_job_token;
+    verify.user_identifier = "acct.w1";
+    verify.available_payout_value = request.available_payout_value;
+    verify.height = request.height;
+    verify.prev_hash = request.prev_hash;
+    verify.nbits = request.nbits;
+    verify.coinbase_script_head = request.coinbase_script_head;
+    verify.operator_name = request.operator_name;
+    verify.node_subversion = request.node_subversion;
+    auto const request_bytes = to_data_chunk(request);
+    auto const verify_bytes = to_data_chunk(verify);
+    // The request id and the token, then the identifier, then the rest as is.
+    auto const head = std::ptrdiff_t(4 + 1 + 2);
+    data_chunk const identifier{0x07, 'a', 'c', 'c', 't', '.', 'w', '1'};
+    auto const after = head + std::ptrdiff_t(identifier.size());
+    REQUIRE(verify_bytes.size() == request_bytes.size() + identifier.size());
+    REQUIRE(std::equal(request_bytes.begin(), request_bytes.begin() + head, verify_bytes.begin()));
+    REQUIRE(std::equal(identifier.begin(), identifier.end(), verify_bytes.begin() + head));
+    REQUIRE(std::equal(request_bytes.begin() + head, request_bytes.end(), verify_bytes.begin() + after));
+    auto const parsed = require_codec(verify);
+    REQUIRE(parsed.user_identifier == "acct.w1");
+    REQUIRE(parsed.mining_job_token == verify.mining_job_token);
+    REQUIRE(parsed.available_payout_value == verify.available_payout_value);
+    REQUIRE(parsed.height == 101);
+    REQUIRE(parsed.prev_hash == verify.prev_hash);
+    REQUIRE(parsed.nbits == verify.nbits);
+    REQUIRE(parsed.coinbase_script_head == verify.coinbase_script_head);
+    REQUIRE(parsed.operator_name == "Op");
+    REQUIRE(parsed.node_subversion == "/Knuth:1.5.2/");
+    // A RequestPayoutOutputs is not a VerifyPayoutOutputs: the identifier is missing.
+    REQUIRE_FALSE(from_data_chunk<verify_payout_outputs>(request_bytes).has_value());
+
+    // The identifier is a STR0_255: 255 bytes fit, 256 do not.
+    auto maximum = verify;
+    maximum.user_identifier.assign(b0_255_max, 'u');
+    REQUIRE(require_codec(maximum).user_identifier.size() == b0_255_max);
+    auto oversized = verify;
+    oversized.user_identifier.assign(b0_255_max + 1, 'u');
+    require_refused(oversized);
+    auto control = verify;
+    control.user_identifier = "acct\x1f";
+    require_refused(control);
+
+    // 0x05 and 0x06 are the bytes of 0x01 and 0x02.
+    request_payout_outputs_success pool;
+    pool.request_id = 7;
+    pool.flags = exact_outputs_flag;
+    pool.coinbase_tx_version = 2;
+    pool.coinbase_tx_input_sequence = 0xfffffffeu;
+    pool.coinbase_tx_locktime = 100;
+    pool.coinbase_tx_outputs = {0x01, 0x51};
+    pool.coinbase_prefix = {0x01, 0x65, 0x02, 'P', '2'};
+    verify_payout_outputs_success const agreed{7, exact_outputs_flag, 2, 0xfffffffeu, 100,
+        {0x01, 0x51}, {0x01, 0x65, 0x02, 'P', '2'}};
+    REQUIRE(to_data_chunk(agreed) == to_data_chunk(pool));
+    REQUIRE(require_codec(agreed).same_outputs(pool));
+    auto const refused = require_codec(verify_payout_outputs_error{7, std::string(error_unknown_anchor)});
+    REQUIRE(to_data_chunk(refused) == to_data_chunk(request_payout_outputs_error{7,
+        std::string(error_unknown_anchor)}));
+    REQUIRE(refused.error_code == error_unknown_anchor);
+    require_refused(verify_payout_outputs_success{1, 0, 0, 0, 0, data_chunk(b0_64k_max + 1), {}});
+    require_refused(verify_payout_outputs_error{1, std::string(b0_255_max + 1, 'e')});
+
+    // The request id is not compared; every other field is, to the last byte.
+    auto other_id = agreed;
+    other_id.request_id = 8;
+    REQUIRE(other_id.same_outputs(pool));
+    std::vector<verify_payout_outputs_success> differing(6, agreed);
+    differing[0].flags = 0;
+    differing[1].coinbase_tx_version = 1;
+    differing[2].coinbase_tx_input_sequence = 0xffffffffu;
+    differing[3].coinbase_tx_locktime = 101;
+    differing[4].coinbase_tx_outputs.back() = 0x52;
+    differing[5].coinbase_prefix.push_back('!');
+    for (size_t i = 0; i < differing.size(); ++i) {
+        CAPTURE(i);
+        REQUIRE_FALSE(differing[i].same_outputs(pool));
+    }
 }

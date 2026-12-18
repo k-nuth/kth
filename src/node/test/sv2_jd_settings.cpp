@@ -84,7 +84,8 @@ TEST_CASE("sv2 JD validation keeps dormant settings inert and accepts both expli
     settings.jd.user_identity = std::string(255, 'x');
     settings.jd.response_timeout_seconds = 600;
     CHECK(validate_jd_settings(settings, error));
-    settings.jd.user_identity = "\xc2\xa3\xe2\x82\xac\xf0\x90\x80\x80";
+    // Printable ASCII from the space to the tilde.
+    settings.jd.user_identity = " account.worker~";
     CHECK(validate_jd_settings(settings, error));
 }
 
@@ -129,7 +130,11 @@ TEST_CASE("sv2 JD validation refuses missing prerequisites and malformed upstrea
         settings.jd.jds_authority_public_key = value;
         check(settings, "sv2.jd.jds_authority_public_key");
     }
-    for (auto const& value : {std::string{}, std::string(256, 'x'), std::string(1, '\x80'),
+    // A STR0_255 holds printable ASCII only: one below the space, one above the
+    // tilde, and any UTF-8, valid or not, is refused.
+    for (auto const& value : {std::string{}, std::string(256, 'x'), std::string(1, '\x1f'),
+        std::string(1, '\x7f'), std::string("\xc2\xa3\xe2\x82\xac\xf0\x90\x80\x80"),
+        std::string("worker\x00", 7), std::string(1, '\x80'),
         std::string("\xc0\x80"), std::string("\xc2"), std::string("\xc2x"),
         std::string("\xe0\x80\x80"), std::string("\xf0\x80\x80\x80"),
         std::string("\xed\xa0\x80"), std::string("\xf4\x90\x80\x80"), std::string(1, '\xf5')}) {
@@ -147,4 +152,50 @@ TEST_CASE("sv2 JD validation refuses missing prerequisites and malformed upstrea
         settings.jd.response_timeout_seconds = timeout;
         check(settings, "sv2.jd.response_timeout_seconds");
     }
+}
+
+TEST_CASE("sv2 JD validation takes the verify node in full or not at all", "[sv2 jd]") {
+    auto const valid = configured_jd();
+    std::string error;
+    // Unset is the default and valid.
+    REQUIRE(valid.jd.verify_address.empty());
+    REQUIRE(valid.jd.verify_authority_public_key.empty());
+    CHECK(validate_jd_settings(valid, error));
+    auto settings = valid;
+    settings.jd.verify_address = "verify.example:3335";
+    settings.jd.verify_authority_public_key = valid.jd.jds_authority_public_key;
+    CHECK(validate_jd_settings(settings, error));
+    settings.jd.verify_address = "[::1]:65535";
+    CHECK(validate_jd_settings(settings, error));
+    auto check = [&](node::sv2_settings const& value, char const* setting) {
+        CHECK_FALSE(validate_jd_settings(value, error));
+        CHECK(error.find(setting) != std::string::npos);
+    };
+
+    // One without the other.
+    settings = valid;
+    settings.jd.verify_address = "verify.example:3335";
+    check(settings, "sv2.jd.verify_address and sv2.jd.verify_authority_public_key must be set together");
+    settings = valid;
+    settings.jd.verify_authority_public_key = valid.jd.jds_authority_public_key;
+    check(settings, "sv2.jd.verify_address and sv2.jd.verify_authority_public_key must be set together");
+
+    for (auto const* value : {"verify.example:0", "verify.example", "verify.example:65536", " :3"}) {
+        CAPTURE(value);
+        settings = valid;
+        settings.jd.verify_address = value;
+        settings.jd.verify_authority_public_key = valid.jd.jds_authority_public_key;
+        check(settings, "sv2.jd.verify_address must be");
+    }
+    for (auto const& value : {std::string("not-an-authority"), std::string(129, 'x')}) {
+        settings = valid;
+        settings.jd.verify_address = "verify.example:3335";
+        settings.jd.verify_authority_public_key = value;
+        check(settings, "sv2.jd.verify_authority_public_key must be");
+    }
+    // Dormant when Job Declaration is off, like every other JD setting.
+    settings = valid;
+    settings.jd.enabled = false;
+    settings.jd.verify_address = "verify.example";
+    CHECK(validate_jd_settings(settings, error));
 }

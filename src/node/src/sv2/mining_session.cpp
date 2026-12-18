@@ -6,13 +6,16 @@
 
 #include <algorithm>
 #include <string>
-#include <string_view>
 #include <utility>
 
 #include <kth/domain/chain/output.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_messages.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
+#include <kth/node/sv2/primitives.hpp>
 #include <kth/node/sv2/template_provider.hpp>
+
+#include <spdlog/spdlog.h>
 
 namespace kth::node::sv2 {
 
@@ -23,12 +26,16 @@ constexpr uint16_t protocol_version = 2;
 template <typename Message>
 uint16_t channel_extension() {
     // SetupConnection messages are shared with Template Distribution and do
-    // not carry the Mining Protocol channel_message constant.
+    // not carry the Mining Protocol channel_message constant. An extension
+    // message adds its id under that bit.
+    uint16_t value = 0;
+    if constexpr (requires { Message::extension_id; }) value = Message::extension_id;
     if constexpr (requires { Message::channel_message; }) {
-        return Message::channel_message ? message_header::channel_msg_flag : 0;
-    } else {
-        return 0;
+        if (Message::channel_message) {
+            value = static_cast<uint16_t>(value | message_header::channel_msg_flag);
+        }
     }
+    return value;
 }
 
 template <typename Message>
@@ -46,13 +53,6 @@ std::optional<Message> parse(byte_span payload) {
     auto message = Message::from_data(source);
     if ( ! message || ! source.is_exhausted()) return std::nullopt;
     return std::move(*message);
-}
-
-bool printable_ascii(std::string_view text) {
-    for (unsigned char const byte : text) {
-        if (byte < 0x20 || byte > 0x7e) return false;
-    }
-    return true;
 }
 
 template <typename Message>
@@ -94,6 +94,10 @@ double mining_session::nominal_hash_rate() const {
     return engine_.nominal_hash_rate();
 }
 
+uint32_t mining_session::max_payload() const {
+    return large_templates_ ? u24_max : template_provider_session::max_payload_size;
+}
+
 domain::chain::output::list mining_session::coinbase_outputs(uint64_t value) const {
     // This connection pays one output. The engine takes a list so a later
     // payout split can pass several without another job builder.
@@ -114,7 +118,23 @@ data_chunk mining_session::job_frames(mining::work_job const& job) const {
         message.version_rolling_allowed = job.version_rolling_allowed;
         message.merkle_path = job.merkle_path;
         message.coinbase_tx_prefix = job.coinbase_tx_prefix;
-        message.coinbase_tx_suffix = job.coinbase_tx_suffix;
+        // Without 0x4C54 a suffix above one B0_64K field can not reach an
+        // Extended Channel. Standard Channels still get the job: they receive
+        // only the root.
+        if (job.coinbase_tx_suffix.size() > b0_64k_max && ! large_templates_) {
+            spdlog::warn("[sv2 mining] Coinbase suffix of {} bytes does not fit an extended job without 0x4C54; channel {} keeps its previous job",
+                job.coinbase_tx_suffix.size(), job.channel_id);
+            return bytes;
+        }
+        // With it, the bytes past one B0_64K go first as 0x07 chunks, and the
+        // job carries the rest (CHIP-2026-12 0x4C54 chunking rules 2 to 4).
+        new_extended_mining_job_coinbase_suffix sample{job.channel_id, job.job_id, {}};
+        auto split = chunk_field(job.coinbase_tx_suffix, u24_max - sample.serialized_size());
+        for (auto& piece : split.chunks) {
+            sample.chunk = std::move(piece);
+            append_frame(bytes, sample);
+        }
+        message.coinbase_tx_suffix = std::move(split.tail);
         append_frame(bytes, message);
     } else {
         new_mining_job message;
@@ -277,9 +297,28 @@ mining_session::result mining_session::apply_pool(mining::declared_work const& w
     return emit(*jobs, work.tmpl);
 }
 
+mining_session::result mining_session::negotiate(message_header const& header, byte_span payload) {
+    // Extensions Negotiation comes right after setup, before any channel.
+    // BCH large templates is the one extension granted here and none is
+    // required; a request without it is answered with all it asked for as
+    // unsupported (CHIP-2026-12 handshake rules 1 and 2). The extension's
+    // other messages are only a server's.
+    if (header.channel_msg() || header.msg_type != request_extensions::message_type) return {};
+    auto const request = parse<request_extensions>(payload);
+    if ( ! request || channel_opened_ || ! pending_.empty()) return close();
+    auto const& requested = request->requested_extensions;
+    large_templates_ = std::find(requested.begin(), requested.end(), large_templates_extension)
+        != requested.end();
+    if (large_templates_) {
+        return {frame(request_extensions_success{request->request_id, {large_templates_extension}}),
+            false, false, {}};
+    }
+    return {frame(request_extensions_error{request->request_id, requested, {}}), false, false, {}};
+}
+
 mining_session::result mining_session::process(message_header const& header, byte_span payload) {
     if (state_ == state::closed
-        || header.msg_length > template_provider_session::max_payload_size
+        || header.msg_length > max_payload()
         || header.msg_length != payload.size()) {
         return close();
     }
@@ -311,6 +350,14 @@ mining_session::result mining_session::process(message_header const& header, byt
         return {frame(setup_connection_success{protocol_version, 0}), false, false, {}, {}};
     }
 
+    if (header.extension() == extensions_negotiation_type) return negotiate(header, payload);
+    // A frame of a BCH extension closes the connection when it was not
+    // granted (CHIP-2026-12 handshake rule 5). Granted 0x4C54 has one client
+    // message on Mining, 0x06 for a custom job, and this server takes no
+    // custom jobs, so every BCH extension frame from a client closes.
+    if (needs_grant(header.extension())) return close();
+    // Messages of an extension this server does not implement are discarded
+    // (sv2-spec 3.2.1).
     if (header.extension() != 0) return {};
     if (header.channel_msg() != (
             header.msg_type == update_channel::message_type
@@ -364,7 +411,8 @@ mining_session::result mining_session::process(message_header const& header, byt
         }
         case close_channel::message_type: {
             auto const message = parse<close_channel>(payload);
-            if ( ! message || ! printable_ascii(message->reason_code)) return close();
+            // The reader refuses a reason that is not printable ASCII.
+            if ( ! message) return close();
             // No error is defined for an unknown id. The next message still runs.
             (void)engine_.close(message->channel_id);
             auto const removed = std::remove_if(pending_.begin(), pending_.end(),

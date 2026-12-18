@@ -252,13 +252,19 @@ TEST_CASE("JD coinbase refuses payout changes tokens and oversized output data",
     auto const count = source.read_variable_little_endian();
     REQUIRE(count.has_value());
     REQUIRE(*count == 256);
-    pool_outputs.push_back(pool_outputs.back());
+    // The count cap is the consensus transaction size divided by the smallest
+    // output. One past that is refused. A script that fits in 1,000,000 bytes
+    // is kept; the wire splits it when the B0_64K field cannot.
+    pool_outputs.assign(1000000 / 9 + 1, pool_outputs.back());
     REQUIRE_FALSE(make_declared_work(tmpl, pool_outputs, 1, {}, 24));
     for (auto const script_size : {size_t{65520}, size_t{65536}}) {
         domain::chain::output::list large{{tmpl.coinbase_value,
             domain::chain::script(data_chunk(script_size, 0x51), false), std::nullopt}};
-        REQUIRE_FALSE(make_declared_work(tmpl, large, 1, {}, 24));
+        REQUIRE(make_declared_work(tmpl, large, 1, {}, 24));
     }
+    domain::chain::output::list over{{tmpl.coinbase_value,
+        domain::chain::script(data_chunk(1000000, 0x51), false), std::nullopt}};
+    REQUIRE_FALSE(make_declared_work(tmpl, over, 1, {}, 24));
 }
 
 TEST_CASE("JD coinbase refuses invalid templates and respects exact block size", "[sv2 jd]") {
@@ -579,6 +585,38 @@ TEST_CASE("sv2 JD payout work keeps its scriptSig and extranonce within limits",
     REQUIRE_FALSE(make_payout_work(tmpl, split, 7, {}, 33, prefix, 2, 0xfffffffeu, 99));
     REQUIRE_FALSE(make_payout_work(tmpl, split, 7, data_chunk(33, 0x12), jd_min_extranonce_size, prefix,
         2, 0xfffffffeu, 99));
+}
+
+TEST_CASE("sv2 JD work holds a coinbase of max_tx_size bytes and refuses one byte more", "[sv2 jd]") {
+    // The whole coinbase is a transaction: consensus bounds it at
+    // max_tx_size, prefix and extranonce included, not only its outputs.
+    auto const tmpl = mining_template();
+    // One output whose script fills the coinbase. Its length varint is five
+    // bytes for every script size used here.
+    auto const paying = [&](size_t script_bytes) {
+        return domain::chain::output::list{{tmpl.coinbase_value,
+            domain::chain::script(data_chunk(script_bytes, 0x6a), false), std::nullopt}};
+    };
+    auto const prefix = answered_prefix(tmpl.height, 7);
+    auto const check = [&](auto const& build) {
+        auto const size = [](declared_work const& work) {
+            return work.coinbase_tx_prefix.size() + 24 + work.coinbase_tx_suffix.size();
+        };
+        auto const probe = build(900000);
+        REQUIRE(probe);
+        REQUIRE(size(*probe) < max_tx_size);
+        auto const full_script = 900000 + (max_tx_size - size(*probe));
+        auto const full = build(full_script);
+        REQUIRE(full);
+        REQUIRE(size(*full) == max_tx_size);
+        REQUIRE_FALSE(build(full_script + 1));
+    };
+    check([&](size_t script_bytes) {
+        return make_payout_work(tmpl, paying(script_bytes), 7, {}, 24, prefix, 2, 0xfffffffeu, 99);
+    });
+    check([&](size_t script_bytes) {
+        return make_declared_work(tmpl, paying(script_bytes), 7, {}, 24);
+    });
 }
 
 TEST_CASE("sv2 JD downstream reserve fits an eight-byte pool grant", "[sv2 jd]") {

@@ -60,6 +60,11 @@ struct KND_API sv2_settings {
         std::string mining_authority_public_key;
         std::string jds_address;
         std::string jds_authority_public_key;
+        /// Optional: a second node of the pool that did not issue the token,
+        /// which recomputes each set of payout outputs (VerifyPayoutOutputs)
+        /// before the job is declared. Set both or neither.
+        std::string verify_address;
+        std::string verify_authority_public_key;
         std::string user_identity;
         /// coinbase-only or full-template.
         std::string mode = "coinbase-only";

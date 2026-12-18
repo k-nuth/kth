@@ -96,20 +96,6 @@ bool mining_setup(message_header const& header, byte_span payload) {
         && message->protocol == setup_connection::protocol_mining;
 }
 
-// Extension 0x4D4D, CashTokens merge-mining disclosure: a Mining Protocol
-// extension, never granted on Template Distribution.
-constexpr uint16_t merge_mining_disclosure_extension = 0x4D4D;
-
-// The largest coinbase a solution may rebuild from its pieces. Bitcoin Cash
-// bounds a coinbase as any transaction, by the consensus maximum.
-constexpr uint64_t max_coinbase_size = max_tx_size;
-
-// The most pieces one coinbase sequence may have (CHIP 0x4C54, chunking rule
-// 5): max(16, ceil(max_coinbase_size / 65535) + 1), 17 for 1,000,000 bytes.
-constexpr size_t coinbase_chunk_cap(uint64_t coinbase_size) {
-    return std::max(size_t(16), size_t((coinbase_size + 65534) / 65535) + 1);
-}
-
 // How many of the latest SubmitSolution template_ids a session remembers, so
 // that a piece sent after its solution closes the connection.
 constexpr size_t max_submitted = 2 * template_provider_session::max_templates;
@@ -221,7 +207,7 @@ data_chunk template_provider_session::limits_frame(uint64_t id,
     blockchain::mining_template const& value) const {
     auto const min_tx_size = domain::chain::chain_state::is_descartes_enabled(value.height, network_)
         ? min_transaction_size_descartes : min_transaction_size_euclid;
-    return frame(template_limits{id, value.size_limit, max_tx_size, max_coinbase_size,
+    return frame(template_limits{id, value.size_limit, max_tx_size, max_coinbase_tx_size,
         uint32_t(min_tx_size)});
 }
 
@@ -582,8 +568,8 @@ template_provider_session::result template_provider_session::add_coinbase_piece(
     }
     // The count cap (rule 5), and the rebuilt size before it grows (rule 6).
     auto const& chunk = piece->coinbase_tx_chunk;
-    if (open->count == coinbase_chunk_cap(max_coinbase_size)
-        || open->coinbase.size() + chunk.size() > max_coinbase_size) {
+    if (open->count == coinbase_chunk_cap
+        || open->coinbase.size() + chunk.size() > max_coinbase_tx_size) {
         return close();
     }
     open->coinbase.insert(open->coinbase.end(), chunk.begin(), chunk.end());
@@ -607,7 +593,7 @@ template_provider_session::result template_provider_session::submit(byte_span pa
     }
     submitted_.push_back(id);
     if (submitted_.size() > max_submitted) submitted_.pop_front();
-    if (coinbase_bytes.size() + solution->coinbase_tx.size() > max_coinbase_size) {
+    if (coinbase_bytes.size() + solution->coinbase_tx.size() > max_coinbase_tx_size) {
         return close();
     }
     auto const* item = find_solvable(id);
@@ -822,15 +808,20 @@ template_provider::template_provider(sv2_settings const& settings,
                     keys.error());
             }
         }
+        // A connection that was granted BCH large templates, Mining or
+        // Template Distribution, takes frames of the whole U24 payload
+        // (CHIP-2026-12 frame size rule 1). Frames are read and dispatched on
+        // one strand, so a grant applies to the frames read after it.
+        auto const receive_cap = [&] {
+            return miner ? miner->max_payload() : session.max_payload();
+        };
         // After a failed handshake nothing is read: the end is its only input.
         while ( ! credentials_ || transport) {
             if (transport) {
                 auto [read_error, size] = co_await socket.async_read_some(
                     ::asio::buffer(encrypted), ::asio::as_tuple(::asio::use_awaitable));
                 if (read_error) break;
-                // A connection that negotiated BCH large templates takes
-                // frames up to the whole U24 payload from then on.
-                transport->set_max_receive_payload(session.max_payload());
+                transport->set_max_receive_payload(receive_cap());
                 auto received = transport->feed(byte_span(encrypted).first(size));
                 // The frames that authenticated go to dispatch before a
                 // failure after them is acted on. One whose header does not
@@ -865,7 +856,7 @@ template_provider::template_provider(sv2_settings const& settings,
                 ::asio::buffer(header_bytes), ::asio::as_tuple(::asio::use_awaitable));
             if (header_error) break;
             auto const header = from_data_chunk<message_header>(header_bytes);
-            if ( ! header || header->msg_length > session.max_payload()) break;
+            if ( ! header || header->msg_length > receive_cap()) break;
 
             data_chunk payload(header->msg_length);
             auto [payload_error, payload_size] = co_await ::asio::async_read(socket,

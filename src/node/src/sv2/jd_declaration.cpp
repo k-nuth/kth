@@ -21,8 +21,16 @@ namespace kth::node::sv2 {
 
 namespace {
 
-// A stale notice on every reply must not allocate forever.
+// A stale notice on every reply must not allocate without end. After this
+// many new tokens in a row the declaration waits, as on any reply that says
+// to try later, and is declared again from the next start().
 constexpr uint32_t max_payout_restarts = 8;
+
+// Whether the chunks already held plus the tail of the ending message fit
+// one coinbase.
+[[nodiscard]] bool fits_coinbase(data_chunk const& chunks, data_chunk const& tail) {
+    return tail.size() <= max_coinbase_tx_size && chunks.size() <= max_coinbase_tx_size - tail.size();
+}
 
 template <typename Message>
 data_chunk frame(Message const& message) {
@@ -31,6 +39,21 @@ data_chunk frame(Message const& message) {
         Message::message_type, static_cast<uint32_t>(payload.size())});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
+}
+
+// Bytes that do not fit a B0_64K field go out as chunks. The returned tail is
+// what the core message still carries, and it is at most 65,535 bytes.
+template <typename Message>
+data_chunk chunk_prefix(Message sample, data_chunk const& field, data_chunk& tail) {
+    auto split = chunk_field(field, u24_max - sample.serialized_size());
+    data_chunk frames;
+    for (auto& piece : split.chunks) {
+        sample.chunk = std::move(piece);
+        auto const bytes = frame(sample);
+        frames.insert(frames.end(), bytes.begin(), bytes.end());
+    }
+    tail = std::move(split.tail);
+    return frames;
 }
 
 template <typename Message>
@@ -47,7 +70,29 @@ std::optional<Message> parse(byte_span payload) {
 std::optional<uint32_t> reply_request_id(jd_peer peer, message_header const& header,
     byte_span payload) {
     if (header.extension() == requested_payout_outputs_extension) {
-        if (peer != jd_peer::declaration || header.channel_msg()) return std::nullopt;
+        if (header.channel_msg()) return std::nullopt;
+        if (peer == jd_peer::verify) {
+            switch (header.msg_type) {
+                case verify_payout_outputs_success::message_type:
+                    if (auto message = parse<verify_payout_outputs_success>(payload)) {
+                        return message->request_id;
+                    }
+                    return std::nullopt;
+                case verify_payout_outputs_error::message_type:
+                    if (auto message = parse<verify_payout_outputs_error>(payload)) {
+                        return message->request_id;
+                    }
+                    return std::nullopt;
+                case payout_outputs_chunk::message_type:
+                    if (auto message = parse<payout_outputs_chunk>(payload)) {
+                        return message->request_id;
+                    }
+                    return std::nullopt;
+                default:
+                    return std::nullopt;
+            }
+        }
+        if (peer != jd_peer::declaration) return std::nullopt;
         switch (header.msg_type) {
             case request_payout_outputs_success::message_type:
                 if (auto message = parse<request_payout_outputs_success>(payload)) {
@@ -59,17 +104,26 @@ std::optional<uint32_t> reply_request_id(jd_peer peer, message_header const& hea
                     return message->request_id;
                 }
                 return std::nullopt;
+            case payout_outputs_chunk::message_type:
+                if (auto message = parse<payout_outputs_chunk>(payload)) {
+                    return message->request_id;
+                }
+                return std::nullopt;
             default:
                 return std::nullopt;
         }
     }
     if (header.extension() == large_templates_extension) {
-        if (peer != jd_peer::declaration || header.channel_msg()
-            || header.msg_type != provide_missing_transactions_positions::message_type) {
-            return std::nullopt;
+        if (peer != jd_peer::declaration || header.channel_msg()) return std::nullopt;
+        if (header.msg_type == provide_missing_transactions_positions::message_type) {
+            if (auto message = parse<provide_missing_transactions_positions>(payload)) {
+                return message->request_id;
+            }
         }
-        if (auto message = parse<provide_missing_transactions_positions>(payload)) {
-            return message->request_id;
+        if (header.msg_type == allocate_mining_job_token_coinbase_outputs::message_type) {
+            if (auto message = parse<allocate_mining_job_token_coinbase_outputs>(payload)) {
+                return message->request_id;
+            }
         }
         return std::nullopt;
     }
@@ -124,7 +178,7 @@ std::optional<domain::chain::output::list> pool_outputs(byte_span bytes, uint64_
     auto const count = source.read_variable_little_endian();
     // A serialized output needs at least a value and a script length. Bound
     // the count before any allocation, even for a short malicious response.
-    if ( ! count || *count == 0 || *count > 256 || *count > source.remaining_size() / 9) {
+    if ( ! count || *count == 0 || *count > source.remaining_size() / 9) {
         return std::nullopt;
     }
     domain::chain::output::list outputs;
@@ -144,7 +198,7 @@ std::optional<domain::chain::output::list> pool_outputs(byte_span bytes, uint64_
 std::optional<domain::chain::output::list> payout_outputs(byte_span bytes, uint64_t revenue) {
     byte_reader source(bytes);
     auto const count = source.read_variable_little_endian();
-    if ( ! count || *count == 0 || *count > 256 || *count > source.remaining_size() / 9) {
+    if ( ! count || *count == 0 || *count > source.remaining_size() / 9) {
         return std::nullopt;
     }
     domain::chain::output::list outputs;
@@ -161,6 +215,26 @@ std::optional<domain::chain::output::list> payout_outputs(byte_span bytes, uint6
     return outputs;
 }
 
+// RequestPayoutOutputs and VerifyPayoutOutputs name the same template, token
+// and script head, so the verify node recomputes what the pool answered.
+template <typename Request>
+Request payout_request(uint32_t request_id, data_chunk const& token,
+    blockchain::mining_template const& value, data_chunk const& script_head) {
+    Request message;
+    message.request_id = request_id;
+    message.mining_job_token = token;
+    message.available_payout_value = value.coinbase_value;
+    message.height = uint32_t(value.height);
+    message.prev_hash = value.previous_block_hash;
+    message.nbits = value.bits;
+    // The pool writes the coinbase tag after this head. This node has no
+    // setting that names its operator, so operator_name stays empty; the node
+    // line comes from the user agent its peers and getnetworkinfo see.
+    message.coinbase_script_head = script_head;
+    message.node_subversion = get_user_agent({});
+    return message;
+}
+
 } // namespace
 
 jd_declaration::jd_declaration(std::string identity, bool full_template)
@@ -170,7 +244,8 @@ jd_declaration::jd_declaration(std::string identity, bool full_template)
 
 bool jd_declaration::pending() const {
     return state_ == state::allocating || state_ == state::requesting
-        || state_ == state::declaring || state_ == state::installing;
+        || state_ == state::verifying || state_ == state::declaring
+        || state_ == state::installing;
 }
 
 void jd_declaration::use_payout_outputs(bool enabled) {
@@ -178,9 +253,50 @@ void jd_declaration::use_payout_outputs(bool enabled) {
     payout_outputs_ = enabled;
 }
 
+void jd_declaration::use_verification(bool enabled) {
+    if (pending()) return;
+    verification_ = enabled;
+}
+
 void jd_declaration::use_large_templates(bool enabled) {
     if (pending()) return;
     large_templates_ = enabled;
+}
+
+void jd_declaration::use_mining_large_templates(bool enabled) {
+    if (pending()) return;
+    mining_large_templates_ = enabled;
+}
+
+void jd_declaration::use_verify_large_templates(bool enabled) {
+    if (pending()) return;
+    verify_large_templates_ = enabled;
+}
+
+void jd_declaration::use_full_template() {
+    if (pending()) return;
+    full_template_ = true;
+}
+
+void jd_declaration::clear_chunks() {
+    allocation_chunks_.clear();
+    payout_chunks_.clear();
+    verify_chunks_.clear();
+    allocation_chunk_count_ = 0;
+    payout_chunk_count_ = 0;
+    verify_chunk_count_ = 0;
+}
+
+jd_declaration::result jd_declaration::append_chunk(data_chunk& stored, size_t& count, data_chunk chunk) {
+    if (count >= coinbase_chunk_cap) return fail("too many coinbase chunks");
+    // The rebuilt outputs are part of a coinbase, so they are bounded by the
+    // consensus coinbase size, checked before they grow (chunking rule 6).
+    if (chunk.size() > max_coinbase_tx_size || stored.size() > max_coinbase_tx_size - chunk.size()) {
+        return fail("coinbase chunks exceed the consensus coinbase size");
+    }
+    stored.insert(stored.end(), chunk.begin(), chunk.end());
+    ++count;
+    return {};
 }
 
 std::optional<mining::declared_work> const& jd_declaration::work() const {
@@ -213,7 +329,10 @@ void jd_declaration::supersede() {
     retired_request_ids_.push_back(request_id_);
     state_ = state::idle;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     transactions_.clear();
+    clear_chunks();
 }
 
 bool jd_declaration::retired(uint32_t id) const {
@@ -236,7 +355,10 @@ void jd_declaration::note_target(hash_digest const& target) {
 jd_declaration::result jd_declaration::fail(std::string reason) {
     state_ = state::failed;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     transactions_.clear();
+    clear_chunks();
     // template_ stays. Fallback republishes that selection with the solo payout.
     result out;
     out.error = std::move(reason);
@@ -299,8 +421,11 @@ jd_declaration::result jd_declaration::send_allocation() {
     restart_ = false;
     token_.clear();
     script_head_.clear();
+    clear_chunks();
     reservation_ = 0;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     state_ = state::allocating;
     result out;
     out.declaration = frame(allocate_mining_job_token{identity_, request_id_});
@@ -309,7 +434,10 @@ jd_declaration::result jd_declaration::send_allocation() {
 }
 
 jd_declaration::result jd_declaration::retry_allocation() {
-    if (restarts_ >= max_payout_restarts) return fail("payout output request was not settled");
+    // Staleness is a tip or anchor race, never a pool failure: the client
+    // keeps its installed job and does not fail over on it (CHIP-2026-12,
+    // 0x5052 PayoutOutputsStale).
+    if (restarts_ >= max_payout_restarts) return defer();
     ++restarts_;
     return send_allocation();
 }
@@ -332,7 +460,10 @@ jd_declaration::result jd_declaration::defer() {
     state_ = state::idle;
     restart_ = false;
     work_.reset();
+    payout_.reset();
+    unverified_work_.reset();
     transactions_.clear();
+    clear_chunks();
     // template_ stays, as after fail(): the solo payout keeps that selection.
     result out;
     out.deferred = true;
@@ -346,7 +477,13 @@ jd_declaration::result jd_declaration::declare_work(data_chunk token) {
     message.mining_job_token = std::move(token);
     message.version = template_.version;
     message.coinbase_tx_prefix = work_->coinbase_tx_prefix;
-    message.coinbase_tx_suffix = work_->coinbase_tx_suffix;
+    declare_mining_job_coinbase_suffix suffix_chunk;
+    suffix_chunk.request_id = request_id_;
+    data_chunk suffix_frames;
+    if (work_->coinbase_tx_suffix.size() > b0_64k_max && ! large_templates_) {
+        return fail("coinbase suffix exceeds 65535 bytes without 0x4C54");
+    }
+    suffix_frames = chunk_prefix(suffix_chunk, work_->coinbase_tx_suffix, message.coinbase_tx_suffix);
     // BCH has no SegWit: the spec's wtxid list carries ordinary transaction
     // ids in the Template Provider's CTOR order, with no witness commitment.
     auto const& txs = template_.selection.txs;
@@ -355,7 +492,7 @@ jd_declaration::result jd_declaration::declare_work(data_chunk token) {
     // the last 1 to 65535. start() refused a longer list without 0x4C54.
     auto const tail = txs.empty() ? size_t{0} : (txs.size() - 1) % b0_64k_max + 1;
     auto const paged = txs.size() - tail;
-    data_chunk frames;
+    data_chunk frames = std::move(suffix_frames);
     for (size_t begin = 0; begin < paged; begin += b0_64k_max) {
         declare_mining_job_transactions page;
         page.request_id = request_id_;
@@ -386,18 +523,8 @@ jd_declaration::result jd_declaration::request_payout(data_chunk token, size_t r
     reservation_ = reservation;
     script_head_ = std::move(*head);
     token_epoch_ = notice_epoch_;
-    request_payout_outputs message;
-    message.request_id = request_id_;
-    message.mining_job_token = token_;
-    message.available_payout_value = template_.coinbase_value;
-    message.height = static_cast<uint32_t>(template_.height);
-    message.prev_hash = template_.previous_block_hash;
-    message.nbits = template_.bits;
-    // The pool writes the coinbase tag after this head. This node has no
-    // setting that names its operator, so operator_name stays empty; the node
-    // line comes from the user agent its peers and getnetworkinfo see.
-    message.coinbase_script_head = script_head_;
-    message.node_subversion = get_user_agent({});
+    auto const message = payout_request<request_payout_outputs>(request_id_, token_,
+        template_, script_head_);
     if (message.serialized_size() > jd_message_max_payload) {
         return fail("payout request exceeds the local frame limit");
     }
@@ -420,12 +547,21 @@ jd_declaration::result jd_declaration::install(data_chunk token) {
     message.coinbase_tx_version = work_->coinbase_version;
     message.coinbase_prefix = work_->coinbase_prefix;
     message.coinbase_tx_input_sequence = work_->coinbase_input_sequence;
-    message.coinbase_tx_outputs = work_->coinbase_tx_outputs;
+    set_custom_mining_job_coinbase_outputs output_chunk;
+    output_chunk.channel_id = channel_.channel_id;
+    output_chunk.request_id = request_id_;
+    data_chunk output_frames;
+    if (work_->coinbase_tx_outputs.size() > b0_64k_max && ! mining_large_templates_) {
+        return fail("coinbase outputs exceed 65535 bytes without 0x4C54 on the mining connection");
+    }
+    output_frames = chunk_prefix(output_chunk, work_->coinbase_tx_outputs, message.coinbase_tx_outputs);
     message.coinbase_tx_locktime = work_->coinbase_locktime;
     message.merkle_path = work_->merkle_path;
     state_ = state::installing;
+    auto const job = frame(message);
+    output_frames.insert(output_frames.end(), job.begin(), job.end());
     result out;
-    out.mining = frame(message);
+    out.mining = std::move(output_frames);
     out.progress = true;
     return out;
 }
@@ -497,7 +633,80 @@ jd_declaration::result jd_declaration::accept_payout(request_payout_outputs_succ
     if ( ! work_) return fail("payout coinbase or template exceeds mining limits");
     work_->upstream_channel_id = channel_.channel_id;
     work_->upstream_target = channel_.target;
+    if (verification_) return verify_payout(success);
     return declare_work(token_);
+}
+
+jd_declaration::result jd_declaration::verify_payout(request_payout_outputs_success const& success) {
+    // A second node, which did not issue the token, recomputes the outputs
+    // (CHIP-2026-12 0x5052 VerifyPayoutOutputs). Downstream miners get none
+    // of them, and the pool gets no job, until both answers agree.
+    auto message = payout_request<verify_payout_outputs>(request_id_, token_,
+        template_, script_head_);
+    message.user_identifier = identity_;
+    if (message.serialized_size() > jd_message_max_payload) {
+        return fail("payout verification exceeds the local frame limit");
+    }
+    payout_ = success;
+    unverified_work_ = std::exchange(work_, std::nullopt);
+    state_ = state::verifying;
+    result out;
+    out.verify = frame(message);
+    out.progress = true;
+    return out;
+}
+
+jd_declaration::result jd_declaration::process_verify(message_header const& header, byte_span payload) {
+    if (header.channel_msg()) return fail("unexpected payout verification message or direction");
+    if (state_ != state::verifying) return fail("unexpected payout verification response");
+    // Outputs above one B0_64K field come first as PayoutOutputs.Chunk, as
+    // from the pool, once the verify node granted 0x4C54.
+    if (header.msg_type == payout_outputs_chunk::message_type) {
+        if ( ! verify_large_templates_) return fail("payout verification chunk without 0x4C54");
+        auto const message = parse<payout_outputs_chunk>(payload);
+        if ( ! message || message->request_id != request_id_) {
+            return fail("invalid payout verification chunk");
+        }
+        return append_chunk(verify_chunks_, verify_chunk_count_, message->chunk);
+    }
+    if (header.msg_type == verify_payout_outputs_success::message_type) {
+        auto message = parse<verify_payout_outputs_success>(payload);
+        if ( ! message || message->request_id != request_id_) {
+            return fail("invalid payout verification success");
+        }
+        if (restart_) return retry_allocation();
+        if ( ! fits_coinbase(verify_chunks_, message->coinbase_tx_outputs)) {
+            return fail("verified payout outputs exceed the consensus coinbase size");
+        }
+        message->coinbase_tx_outputs.insert(message->coinbase_tx_outputs.begin(),
+            verify_chunks_.begin(), verify_chunks_.end());
+        clear_chunks();
+        if ( ! message->same_outputs(*payout_)) {
+            return fail("the verify node computed other payout outputs than the pool");
+        }
+        payout_.reset();
+        work_ = std::exchange(unverified_work_, std::nullopt);
+        // A SetTarget that arrived while verifying applies to this job.
+        work_->upstream_target = channel_.target;
+        return declare_work(token_);
+    }
+    if (header.msg_type == verify_payout_outputs_error::message_type) {
+        auto const message = parse<verify_payout_outputs_error>(payload);
+        if ( ! message || message->request_id != request_id_) {
+            return fail("invalid payout verification error");
+        }
+        if (restart_) return retry_allocation();
+        // The node limits verify requests, does not hold the payout anchor of
+        // this token yet, or saw it move. None of these says the outputs are
+        // wrong, and each passes by itself: declare again after a wait.
+        auto const& code = message->error_code;
+        if (code == error_verify_rate_limited || code == error_unknown_anchor
+            || code == error_stale_payout_outputs) {
+            return defer();
+        }
+        return fail("payout outputs verification refused: " + code);
+    }
+    return fail("unexpected payout verification message");
 }
 
 jd_declaration::result jd_declaration::refuse_payout(request_payout_outputs_error const& error) {
@@ -522,10 +731,22 @@ jd_declaration::result jd_declaration::process_payout(jd_peer peer,
         return fail("unexpected payout message or direction");
     }
     if (state_ != state::requesting) return fail("unexpected payout response");
+    if (header.msg_type == payout_outputs_chunk::message_type) {
+        if ( ! large_templates_) return fail("payout chunk without 0x4C54");
+        auto const message = parse<payout_outputs_chunk>(payload);
+        if ( ! message || message->request_id != request_id_) return fail("invalid payout chunk");
+        return append_chunk(payout_chunks_, payout_chunk_count_, message->chunk);
+    }
     if (header.msg_type == request_payout_outputs_success::message_type) {
-        auto const message = parse<request_payout_outputs_success>(payload);
+        auto message = parse<request_payout_outputs_success>(payload);
         if ( ! message || message->request_id != request_id_) return fail("invalid payout outputs success");
         if (restart_) return retry_allocation();
+        if ( ! fits_coinbase(payout_chunks_, message->coinbase_tx_outputs)) {
+            return fail("payout outputs exceed the consensus coinbase size");
+        }
+        message->coinbase_tx_outputs.insert(message->coinbase_tx_outputs.begin(),
+            payout_chunks_.begin(), payout_chunks_.end());
+        clear_chunks();
         return accept_payout(*message);
     }
     if (header.msg_type == request_payout_outputs_error::message_type) {
@@ -580,9 +801,12 @@ jd_declaration::result jd_declaration::supply(std::vector<uint32_t> const& posit
 
 jd_declaration::result jd_declaration::process(jd_peer peer,
     message_header const& header, byte_span payload) {
-    // Inbound cap. Received JD messages are small. Outbound frames are checked
-    // against jd_frame_max_payload when they are built.
-    if (header.msg_length != payload.size() || payload.size() > jd_message_max_payload) {
+    // Without 0x4C54, received JD messages stay within 1 MiB. With it, a frame
+    // may use the full U24 length. Outbound frames are checked when built.
+    // The JDS and the verify node each grant it on their own connection.
+    bool const large = peer == jd_peer::verify ? verify_large_templates_ : large_templates_;
+    size_t const inbound_cap = large ? jd_frame_max_payload : jd_message_max_payload;
+    if (header.msg_length != payload.size() || payload.size() > inbound_cap) {
         return fail("invalid declaration frame length");
     }
     // A replaced declaration's reply can arrive after the next start().
@@ -593,6 +817,7 @@ jd_declaration::result jd_declaration::process(jd_peer peer,
         return {};
     }
     if (header.extension() == requested_payout_outputs_extension) {
+        if (peer == jd_peer::verify) return process_verify(header, payload);
         if ( ! payout_outputs_) return {};
         if (header.channel_msg() || peer != jd_peer::declaration) {
             return fail("unexpected payout message or direction");
@@ -602,8 +827,23 @@ jd_declaration::result jd_declaration::process(jd_peer peer,
     }
     if (header.extension() == large_templates_extension) {
         if ( ! large_templates_) return {};
-        if (header.channel_msg() || peer != jd_peer::declaration
-            || header.msg_type != provide_missing_transactions_positions::message_type) {
+        if (header.channel_msg() || peer != jd_peer::declaration) {
+            return fail("unexpected large template message or direction");
+        }
+        if ( ! full_template_ && (header.msg_type == declare_mining_job_transactions::message_type
+            || header.msg_type == provide_missing_transactions_positions::message_type
+            || header.msg_type == declare_mining_job_coinbase_suffix::message_type)) {
+            return fail("coinbase-only connection received a full-template message");
+        }
+        if (header.msg_type == allocate_mining_job_token_coinbase_outputs::message_type) {
+            if (state_ != state::allocating) return fail("unexpected coinbase output chunk");
+            auto const message = parse<allocate_mining_job_token_coinbase_outputs>(payload);
+            if ( ! message || message->request_id != request_id_) {
+                return fail("invalid coinbase output chunk");
+            }
+            return append_chunk(allocation_chunks_, allocation_chunk_count_, message->chunk);
+        }
+        if (header.msg_type != provide_missing_transactions_positions::message_type) {
             return fail("unexpected large template message or direction");
         }
         if (state_ != state::declaring) return fail("unexpected missing transaction request");
@@ -624,10 +864,17 @@ jd_declaration::result jd_declaration::process(jd_peer peer,
         // The notice arrived while this token was being allocated, so the token
         // is already stale. Ask for another before requesting outputs.
         if (restart_) return retry_allocation();
-        if (payout_outputs_) {
-            return request_payout(allocation->mining_job_token, allocation->coinbase_tx_outputs.size());
+        if ( ! fits_coinbase(allocation_chunks_, allocation->coinbase_tx_outputs)) {
+            return fail("coinbase outputs exceed the consensus coinbase size");
         }
-        auto const outputs = pool_outputs(allocation->coinbase_tx_outputs, template_.coinbase_value);
+        data_chunk outputs_bytes = std::move(allocation_chunks_);
+        outputs_bytes.insert(outputs_bytes.end(), allocation->coinbase_tx_outputs.begin(),
+            allocation->coinbase_tx_outputs.end());
+        clear_chunks();
+        if (payout_outputs_) {
+            return request_payout(allocation->mining_job_token, outputs_bytes.size());
+        }
+        auto const outputs = pool_outputs(outputs_bytes, template_.coinbase_value);
         if ( ! outputs) return fail("invalid pool coinbase outputs");
         work_ = mining::make_declared_work(template_, *outputs, request_id_,
             channel_.extranonce_prefix, channel_.extranonce_size);

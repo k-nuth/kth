@@ -198,10 +198,25 @@ inline constexpr uint16_t extensions_negotiation_type = 0x0001;
 // and was closed.
 inline constexpr uint16_t requested_payout_outputs_extension = 0x5052;
 
+// The Bitcoin Cash extensions a peer may use only once RequestExtensions.Success
+// granted them on the connection. A frame of one that was not granted closes
+// it (CHIP-2026-12 handshake rule 5). Other extension ids are outside that
+// rule. Takes the id without the channel bit, as message_header::extension().
+[[nodiscard]] constexpr bool needs_grant(uint16_t extension) {
+    return extension == large_templates_extension
+        || extension == requested_payout_outputs_extension
+        || extension == merge_mining_disclosure_extension;
+}
+
 // Bit 0 of RequestPayoutOutputs.Success.flags. Every other bit must be clear.
 inline constexpr uint32_t exact_outputs_flag = 1u;
 
 inline constexpr std::string_view error_stale_payout_outputs = "stale-payout-outputs";
+// VerifyPayoutOutputs.Error codes (CHIP-2026-12 0x5052 Limits and Error Codes)
+// that say to ask again later: the node limits verify requests, or does not
+// yet hold the payout anchor of the token.
+inline constexpr std::string_view error_verify_rate_limited = "verify-rate-limited";
+inline constexpr std::string_view error_unknown_anchor = "unknown-anchor";
 // A declared or custom job whose parent is not the pool's chain tip, and one the
 // pool could not check at the moment. Neither says the job is wrong.
 inline constexpr std::string_view error_stale_chain_tip = "stale-chain-tip";
@@ -303,6 +318,66 @@ struct request_payout_outputs_error {
     [[nodiscard]] static expect<request_payout_outputs_error> from_data(byte_reader& source);
 };
 
+// VerifyPayoutOutputs: the layout of RequestPayoutOutputs with
+// user_identifier, the AllocateMiningJobToken identity, after the token. Sent
+// to a second node that did not issue the token.
+struct verify_payout_outputs {
+    static constexpr uint8_t message_type = 0x04;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = requested_payout_outputs_extension;
+
+    uint32_t request_id = 0;
+    data_chunk mining_job_token;
+    std::string user_identifier;
+    uint64_t available_payout_value = 0;
+    uint32_t height = 0;
+    hash_digest prev_hash{};
+    uint32_t nbits = 0;
+    data_chunk coinbase_script_head;
+    std::string operator_name;
+    std::string node_subversion;
+
+    [[nodiscard]] size_t serialized_size() const;
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<verify_payout_outputs> from_data(byte_reader& source);
+};
+
+// VerifyPayoutOutputs.Success: the layout of RequestPayoutOutputs.Success,
+// recomputed by the second node for a byte-for-byte comparison.
+struct verify_payout_outputs_success {
+    static constexpr uint8_t message_type = 0x05;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = requested_payout_outputs_extension;
+
+    uint32_t request_id = 0;
+    uint32_t flags = 0;
+    uint32_t coinbase_tx_version = 0;
+    uint32_t coinbase_tx_input_sequence = 0;
+    uint32_t coinbase_tx_locktime = 0;
+    data_chunk coinbase_tx_outputs;
+    data_chunk coinbase_prefix;
+
+    [[nodiscard]] size_t serialized_size() const;
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<verify_payout_outputs_success> from_data(byte_reader& source);
+    // Every field but request_id equals the answer of the pool, byte for byte.
+    [[nodiscard]] bool same_outputs(request_payout_outputs_success const& pool) const;
+};
+
+// VerifyPayoutOutputs.Error: the layout of RequestPayoutOutputs.Error.
+struct verify_payout_outputs_error {
+    static constexpr uint8_t message_type = 0x06;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = requested_payout_outputs_extension;
+
+    uint32_t request_id = 0;
+    std::string error_code;
+
+    [[nodiscard]] size_t serialized_size() const { return 4 + 1 + error_code.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<verify_payout_outputs_error> from_data(byte_reader& source);
+};
+
 struct payout_outputs_stale {
     static constexpr uint8_t message_type = 0x03;
     static constexpr bool channel_message = false;
@@ -313,13 +388,12 @@ struct payout_outputs_stale {
     [[nodiscard]] static expect<payout_outputs_stale> from_data(byte_reader& source);
 };
 
-// BCH large templates, experimental identifier 0x4C54 ("LT"), not yet in the
-// SV2 extension registry. Standard Job Declaration bounds the declared list at
+// BCH large templates. Standard Job Declaration bounds the declared list at
 // SEQ0_64K and names missing transactions by U16 position, sizes that fit
 // Bitcoin blocks. Bitcoin Cash's adaptive block size limit (ABLA) admits more
 // transactions than that, so this extension pages the list, names positions
 // with U32, and lets a reply that would exceed one frame carry a prefix.
-inline constexpr uint16_t large_templates_extension = 0x4C54;
+// The identifier lives in framing.hpp.
 
 // DeclareMiningJob.Transactions. One page of the declared transaction ids,
 // sent before the DeclareMiningJob with the same request_id. The declared
@@ -430,6 +504,52 @@ struct template_limits {
     [[nodiscard]] static constexpr size_t serialized_size() { return 8 + 8 + 8 + 8 + 4; }
     [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
     [[nodiscard]] static expect<template_limits> from_data(byte_reader& source);
+};
+
+// DeclareMiningJob.CoinbaseSuffix. Full-template only. One piece of the
+// coinbase suffix, sent before DeclareMiningJob with the same request_id.
+// The core field then holds only the tail, at most 65,535 bytes.
+struct declare_mining_job_coinbase_suffix {
+    static constexpr uint8_t message_type = 0x05;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = large_templates_extension;
+
+    uint32_t request_id = 0;
+    data_chunk chunk;
+
+    [[nodiscard]] size_t serialized_size() const { return 4 + 3 + chunk.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<declare_mining_job_coinbase_suffix> from_data(byte_reader& source);
+};
+
+// AllocateMiningJobToken.CoinbaseOutputs. Either Job Declaration mode.
+// Precedes AllocateMiningJobToken.Success with the same request_id.
+struct allocate_mining_job_token_coinbase_outputs {
+    static constexpr uint8_t message_type = 0x0a;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = large_templates_extension;
+
+    uint32_t request_id = 0;
+    data_chunk chunk;
+
+    [[nodiscard]] size_t serialized_size() const { return 4 + 3 + chunk.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<allocate_mining_job_token_coinbase_outputs> from_data(byte_reader& source);
+};
+
+// PayoutOutputs.Chunk. Requires 0x5052 and 0x4C54. Precedes
+// RequestPayoutOutputs.Success (0x01) with the same request_id.
+struct payout_outputs_chunk {
+    static constexpr uint8_t message_type = 0x07;
+    static constexpr bool channel_message = false;
+    static constexpr uint16_t extension_id = requested_payout_outputs_extension;
+
+    uint32_t request_id = 0;
+    data_chunk chunk;
+
+    [[nodiscard]] size_t serialized_size() const { return 4 + 3 + chunk.size(); }
+    [[nodiscard]] expect<void> to_data(byte_writer& sink) const;
+    [[nodiscard]] static expect<payout_outputs_chunk> from_data(byte_reader& source);
 };
 
 } // namespace kth::node::sv2
