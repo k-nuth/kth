@@ -191,20 +191,16 @@ Key files need POSIX owner-only permissions. A build for Windows refuses
 - After `SetupConnection.Success`, and before `CoinbaseOutputConstraints`, a
   client sends `RequestExtensions` (extension 0x0001). BCH large templates,
   described below, is the only extension implemented on Template Distribution.
-  This node sends transaction data, so by default it requires `0x4C54`
-  (CHIP-2026-12, Serving Bitcoin Cash rule 1). A request without it is
-  answered with `RequestExtensions.Error` listing every requested extension as
-  unsupported and `0x4C54` as required, and the connection closes.
-  `CoinbaseOutputConstraints` with no `RequestExtensions` before it gets the
-  same error with request id 0. No template is sent on such a connection.
-- `sv2.backward_compatible` (default false) serves such a client while clients
-  catch up (CHIP-2026-12 Backward Compatibility). The request without `0x4C54`
-  is then answered with `RequestExtensions.Error` listing every requested
-  extension as unsupported and none as required, and the connection continues
-  as standard SV2. The node logs a warning for each such connection: templates
-  of more than 65,535 transactions, replies larger than 16,777,215 bytes and
-  coinbase fields of more than 65,535 bytes fail there, with
-  `template-too-large` for transaction data.
+  This node sends transaction data, so it requires `0x4C54` of every client
+  (CHIP-2026-12, Serving Bitcoin Cash rule 1), and has no setting to serve one
+  without it. A request without it is answered with `RequestExtensions.Error`
+  listing every requested extension as unsupported and `0x4C54` as required,
+  and the connection closes. `CoinbaseOutputConstraints` with no
+  `RequestExtensions` before it gets the same error with request id 0. No
+  template is sent on such a connection.
+- Each refusal is logged as a warning that names the client address and what
+  it sent, so the operator of a pool whose software does not request `0x4C54`
+  can see why its connection ended. The node itself is not affected.
 - A malformed request, or one after `CoinbaseOutputConstraints`, closes the
   connection.
 - The client sends `CoinbaseOutputConstraints` right after setup. Each constraints
@@ -220,16 +216,11 @@ Key files need POSIX owner-only permissions. A build for Windows refuses
 - The coinbase prefix starts with the BIP34 height push and is at most 8 bytes.
   The client can spend the subsidy plus selected transaction fees. Knuth adds no
   mandatory coinbase outputs; BCH has no SegWit witness commitment.
-- `RequestTransactionData.Success` contains the template's transactions in block
-  order, excluding the coinbase, with empty `excess_data`. Each connection keeps
-  a bounded set of recent templates. Once a new tip arrives, requests for the
-  templates of earlier tips get `stale-template-id`; unknown IDs get
-  `template-id-not-found`.
-- A BCH block can hold more than `RequestTransactionData.Success` carries: one
-  frame is under 16 MiB, and its list at most 65,535 transactions. Such a
-  template is still sent, since a client that mines on the merkle path never
-  needs the transactions. Without BCH large templates, a request for them gets
-  `template-too-large`; a solution is taken as for any other template.
+- A template's transactions, in block order and without the coinbase, follow
+  it as described under BCH large templates below, however large the block.
+  Each connection keeps a bounded set of recent templates. Once a new tip
+  arrives, requests for the templates of earlier tips get `stale-template-id`;
+  unknown IDs get `template-id-not-found`.
 - `SubmitSolution` reconstructs the full block from the supplied header fields
   and coinbase plus the template's transactions, then submits it through the
   node's block validation and connection pipeline. The outcome is logged; the
@@ -411,9 +402,11 @@ Distribution; without `sv2.noise` its frames are plaintext too.
 Mining errors are printable strings. Core Stratum V2 leaves the list of codes
 to each implementation (section 3.5). CHIP-2026-12 (Stratum V2 for Bitcoin
 Cash, Error Codes) defines four for Bitcoin Cash connections, and this node
-uses them as written: `unsupported-feature-flags` on `SetupConnection.Error`,
-and `stale-template-id`, `template-id-not-found` and `template-too-large` on
-`RequestTransactionData.Error`, described above. The other codes are those of
+uses three of them as written: `unsupported-feature-flags` on
+`SetupConnection.Error`, and `stale-template-id` and `template-id-not-found` on
+`RequestTransactionData.Error`, described above. It never sends
+`template-too-large`: every client of its Template Provider negotiates
+`0x4C54`, which carries a template of any size. The other codes are those of
 this node:
 
 | Message | Code | Meaning |

@@ -55,22 +55,18 @@ TEST_CASE("sv2 listener settings survive network selection and config loading", 
     CHECK(parser.configured.sv2.enabled);
     CHECK(parser.configured.sv2.bind == "::1");
     CHECK(parser.configured.sv2.port == 18442u);
-    // Serving Bitcoin Cash is the default (CHIP-2026-12).
-    CHECK_FALSE(parser.configured.sv2.backward_compatible);
 
-    config_file file("sv2", "sv2.enabled=true\nsv2.bind=127.0.0.2\nsv2.port=0\nsv2.backward_compatible=true");
+    config_file file("sv2", "sv2.enabled=true\nsv2.bind=127.0.0.2\nsv2.port=0");
     node::parser from_file(domain::config::network::regtest);
     REQUIRE(from_file.parse_from_file(file.path(), error));
     CHECK(from_file.configured.sv2.enabled);
     CHECK(from_file.configured.sv2.bind == "127.0.0.2");
     CHECK(from_file.configured.sv2.port == 0u);
-    CHECK(from_file.configured.sv2.backward_compatible);
 
     node::configuration const copied(from_file.configured);
     CHECK(copied.sv2.enabled);
     CHECK(copied.sv2.bind == "127.0.0.2");
     CHECK(copied.sv2.port == 0u);
-    CHECK(copied.sv2.backward_compatible);
 
     auto const path = file.path().string();
     node::parser overridden(domain::config::network::mainnet);

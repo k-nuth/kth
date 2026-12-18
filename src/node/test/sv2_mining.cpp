@@ -43,6 +43,7 @@
 #include <kth/node/full_node.hpp>
 #include <kth/node/p2p_node.hpp>
 #include <kth/node/sv2/connection.hpp>
+#include <kth/node/sv2/jd_messages.hpp>
 #include <kth/node/sv2/mining_messages.hpp>
 #include <kth/node/sv2/noise.hpp>
 #include <kth/node/sv2/noise_credentials.hpp>
@@ -63,18 +64,9 @@ setup_connection setup() {
 }
 
 template <typename Message>
-constexpr uint16_t channel_extension() {
-    if constexpr (requires { Message::channel_message; }) {
-        return Message::channel_message ? message_header::channel_msg_flag : 0;
-    } else {
-        return 0;
-    }
-}
-
-template <typename Message>
 data_chunk frame(Message const& message) {
     auto const payload = to_data_chunk(message);
-    auto bytes = to_data_chunk(message_header{channel_extension<Message>(), Message::message_type,
+    auto bytes = to_data_chunk(message_header{framed_extension_type<Message>(), Message::message_type,
         static_cast<uint32_t>(payload.size())});
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
@@ -85,7 +77,7 @@ Message response(data_chunk const& bytes) {
     byte_reader source(bytes);
     auto const header = message_header::from_data(source);
     REQUIRE(header.has_value());
-    REQUIRE(header->extension_type == channel_extension<Message>());
+    REQUIRE(header->extension_type == framed_extension_type<Message>());
     REQUIRE(header->msg_type == Message::message_type);
     REQUIRE(header->msg_length == source.remaining_size());
     auto const message = Message::from_data(source);
@@ -981,9 +973,6 @@ TEST_CASE("sv2 mining closes a connection that opens no channel by its deadline"
 TEST_CASE("sv2 mining channel deadline spares channel and template connections", "[sv2 mining]") {
     auto settings = loopback_settings();
     settings.mining.open_channel_timeout_seconds = 1;
-    // The Template Distribution client below is core SV2, without BCH large
-    // templates, so only backward-compatible serving gives it templates.
-    settings.backward_compatible = true;
     listener_fixture fixture(settings);
     (void)seed_chain(fixture, 5);
     auto const port = fixture.start();
@@ -1004,6 +993,8 @@ TEST_CASE("sv2 mining channel deadline spares channel and template connections",
     tdp.protocol = setup_connection::protocol_template_distribution;
     fixture.write(*templates, frame(tdp));
     REQUIRE(fixture.receive<setup_connection_success>(*templates).used_version == 2);
+    fixture.write(*templates, frame(request_extensions{1, {large_templates_extension}}));
+    REQUIRE(fixture.receive<request_extensions_success>(*templates).request_id == 1);
 
     // The Template Distribution connection waits only for its setup. Twice
     // the channel deadline later, still well within the setup timeout the

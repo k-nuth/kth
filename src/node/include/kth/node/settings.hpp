@@ -92,11 +92,6 @@ struct KND_API sv2_settings {
     std::string authority_public_key;
     /// The lifetime of the certificates the node signs.
     uint32_t certificate_validity_seconds = 30 * 24 * 60 * 60;
-    /// Serve Template Distribution clients that do not negotiate BCH large
-    /// templates (0x4C54), as CHIP-2026-12 backward-compatible serving allows
-    /// while clients catch up. Off by default: such a connection gets
-    /// RequestExtensions.Error requiring 0x4C54 and is closed.
-    bool backward_compatible = false;
     mining_settings mining;
     jd_settings jd;
 };

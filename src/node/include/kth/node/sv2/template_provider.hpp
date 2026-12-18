@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -64,18 +65,15 @@ struct template_provider_session {
     // the tip just replaced (CHIP 0x4C54, chunking rules).
     static constexpr size_t max_open_solutions = 4;
 
-    // Whether a client that does not negotiate BCH large templates (0x4C54)
-    // is served. This server sends transaction data, so by default it serves
-    // Bitcoin Cash and refuses such a client (CHIP-2026-12, Serving Bitcoin
-    // Cash rule 1). backward_compatible serves it within the core limits and
-    // logs a warning (Backward Compatibility rules 1 to 3).
-    enum class serving { bitcoin_cash, backward_compatible };
-
-    // `network` sets the consensus bounds sent in TemplateLimits.
+    // This server sends transaction data, so it serves only a client that
+    // negotiates BCH large templates (0x4C54) and refuses any other
+    // (CHIP-2026-12, Serving Bitcoin Cash rule 1). `network` sets the consensus
+    // bounds sent in TemplateLimits. `peer` names the client in the warning
+    // logged when it is refused.
     explicit template_provider_session(
         domain::config::network network = domain::config::network::mainnet,
-        serving mode = serving::bitcoin_cash)
-        : network_(network), serving_(mode)
+        std::string peer = {})
+        : network_(network), peer_(std::move(peer))
     {}
 
     // Include the header and the widest CompactSize counts as well as the
@@ -147,15 +145,14 @@ private:
 
     result close();
     // RequestExtensions.Error requiring 0x4C54, then the connection closes.
-    result refuse_without_large_templates(uint16_t request_id, std::vector<uint16_t> unsupported);
+    // `reason` says what the client did instead, for the warning.
+    result refuse_without_large_templates(uint16_t request_id, std::vector<uint16_t> unsupported,
+        std::string_view reason);
 
     struct entry {
         uint64_t id;
         blockchain::mining_template value;
         std::vector<hash_digest> merkle_path;
-        // Its transactions do not fit RequestTransactionData.Success.
-        bool too_large;
-        bool refusal_logged;
     };
 
     // The coinbase pieces received for one template's solution, before its
@@ -198,7 +195,7 @@ private:
     [[nodiscard]] data_chunk page_frame(std::vector<transaction_const_ptr> const& txs);
 
     domain::config::network network_;
-    serving serving_;
+    std::string peer_;
     state state_ = state::awaiting_setup;
     std::optional<coinbase_output_constraints> constraints_;
     std::optional<hash_digest> previous_;

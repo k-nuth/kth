@@ -9,10 +9,12 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <format>
 #include <memory>
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <utility>
 
@@ -244,17 +246,6 @@ template_provider_session::set_template(blockchain::mining_template value) {
         return close();
     }
 
-    // BCH blocks may exceed the frame or transaction-count limits of
-    // RequestTransactionData.Success. Such work is still sent: a client that
-    // mines the merkle path never asks for the transactions, and a request
-    // for them is refused.
-    uint64_t data_size = 8 + 2 + 2;
-    for (auto const& tx : value.selection.txs) {
-        domain::chain::transaction const& transaction = *tx;
-        data_size += 3 + transaction.serialized_size(true);
-    }
-    bool const too_large = data_size > u24_max || value.selection.txs.size() > 0xffffu;
-
     hash_digest target_bytes{};
     auto big = target->big();
     for (auto& byte : target_bytes) {
@@ -265,18 +256,18 @@ template_provider_session::set_template(blockchain::mining_template value) {
     auto const activation = frame(set_new_prev_hash{message.template_id,
         value.previous_block_hash, value.current_time, value.bits, target_bytes});
     bytes.insert(bytes.end(), activation.begin(), activation.end());
-    // The template's bounds go before any of its transaction data.
-    if (large_templates_) {
-        auto const limits = limits_frame(message.template_id, value);
-        bytes.insert(bytes.end(), limits.begin(), limits.end());
-    }
+    // Only a client of BCH large templates gets this far. The template's
+    // bounds go before any of its transaction data, which is pushed in pages
+    // however large the block is.
+    auto const limits = limits_frame(message.template_id, value);
+    bytes.insert(bytes.end(), limits.begin(), limits.end());
 
     set_tip(value.previous_block_hash, value.height == 0 ? 0 : size_t(value.height) - 1);
     auto const id = next_id_++;
-    templates_.push_back({id, std::move(value), std::move(message.merkle_path), too_large, false});
+    templates_.push_back({id, std::move(value), std::move(message.merkle_path)});
     if (templates_.size() > max_templates) templates_.pop_front();
     work_current_ = true;
-    if (large_templates_) push(id, std::move(txids));
+    push(id, std::move(txids));
     return {std::move(bytes), false};
 }
 
@@ -395,9 +386,14 @@ template_provider_session::result template_provider_session::close() {
 }
 
 template_provider_session::result template_provider_session::refuse_without_large_templates(
-    uint16_t request_id, std::vector<uint16_t> unsupported) {
-    spdlog::info("[sv2] Refusing a Template Distribution client without BCH large templates (0x4C54); "
-        "sv2.backward_compatible would serve it");
+    uint16_t request_id, std::vector<uint16_t> unsupported, std::string_view reason) {
+    // A warning for every refusal, so the operator of the client sees why the
+    // connection ended: its software has to request 0x4C54.
+    spdlog::warn("[sv2] Refused the Template Distribution client {}: it {}. This node serves only "
+        "clients of BCH large templates (0x4C54), which a client requests with RequestExtensions "
+        "after SetupConnection and before CoinbaseOutputConstraints (CHIP-2026-12, Serving Bitcoin "
+        "Cash rule 1)", peer_.empty() ? std::string_view{"on this connection"} : std::string_view{peer_},
+        reason);
     state_ = state::closed;
     return {frame(request_extensions_error{request_id, std::move(unsupported),
         {large_templates_extension}}), true};
@@ -441,12 +437,11 @@ template_provider_session::result template_provider_session::process(
 
     // Extensions Negotiation (extension 0x0001) comes right after setup, before
     // any Template Distribution message. BCH large templates is the only
-    // extension implemented here. A request without it is answered with all it
-    // asked for as unsupported. Serving Bitcoin Cash, that answer also requires
-    // 0x4C54 and the connection closes (CHIP-2026-12, Serving Bitcoin Cash
-    // rule 1); serving backward-compatibly, nothing is required and the
-    // connection goes on. The extension's other messages are only a server's;
-    // they are discarded with those of extensions this server lacks.
+    // extension implemented here, and this server requires it (CHIP-2026-12,
+    // Serving Bitcoin Cash rule 1). A request without it is answered with all
+    // it asked for as unsupported and 0x4C54 as required, and the connection
+    // closes. The extension's other messages are only a server's; they are
+    // discarded with those of extensions this server lacks.
     if (header.extension_type == extensions_negotiation_type
         && header.msg_type == request_extensions::message_type) {
         auto const request = parse<request_extensions>(payload);
@@ -460,10 +455,13 @@ template_provider_session::result template_provider_session::process(
             return {frame(request_extensions_success{request->request_id,
                 {large_templates_extension}}), false};
         }
-        if (serving_ == serving::bitcoin_cash) {
-            return refuse_without_large_templates(request->request_id, requested);
+        std::string asked;
+        for (auto const extension : requested) {
+            asked += std::format("{}0x{:04X}", asked.empty() ? "" : ", ", extension);
         }
-        return {frame(request_extensions_error{request->request_id, requested, {}}), false};
+        auto const reason = asked.empty() ? std::string{"requested no extension"}
+            : std::format("requested {} without 0x4C54", asked);
+        return refuse_without_large_templates(request->request_id, requested, reason);
     }
 
     // A frame of a BCH extension this connection was not granted closes it
@@ -505,16 +503,11 @@ template_provider_session::result template_provider_session::process(
                 return close();
             }
             // The first constraints start the service, so a client that has
-            // not negotiated 0x4C54 by then is refused or warned once. Without
-            // a RequestExtensions there is no request_id to answer: it is 0.
-            if ( ! constraints_ && ! large_templates_) {
-                if (serving_ == serving::bitcoin_cash) {
-                    return refuse_without_large_templates(0, {});
-                }
-                spdlog::warn("[sv2] Serving a Template Distribution client without BCH large templates "
-                    "(0x4C54), as sv2.backward_compatible allows: templates of more than 65,535 "
-                    "transactions, replies larger than 16,777,215 bytes and coinbase fields of more "
-                    "than 65,535 bytes fail on this connection (template-too-large)");
+            // not negotiated 0x4C54 by then is refused. Without a
+            // RequestExtensions there is no request_id to answer: it is 0.
+            if ( ! large_templates_) {
+                return refuse_without_large_templates(0, {},
+                    "sent CoinbaseOutputConstraints without RequestExtensions");
             }
             // The same constraints again change nothing: the work this
             // client holds already leaves that room.
@@ -535,38 +528,15 @@ template_provider_session::result template_provider_session::process(
             if ( ! request) {
                 return close();
             }
-            if (large_templates_) {
-                // The whole list in pages, after any push under way so the two
-                // never interleave. The listener reads nothing more until this
-                // answer is sent, so a second request cannot be waiting.
-                if (requested_) {
-                    return close();
-                }
-                requested_ = request->template_id;
-                if (transfer_) return {};
-                return {next_data_frame(), false};
+            // The whole list in pages, after any push under way so the two
+            // never interleave. The listener reads nothing more until this
+            // answer is sent, so a second request cannot be waiting.
+            if (requested_) {
+                return close();
             }
-            auto* item = find_template(request->template_id);
-            if ( ! item) {
-                return {frame(request_transaction_data_error{request->template_id,
-                    stale(request->template_id) ? "stale-template-id" : "template-id-not-found"}), false};
-            }
-            if (item->too_large) {
-                // Once per template, however often a client asks for it.
-                if ( ! item->refusal_logged) {
-                    item->refusal_logged = true;
-                    spdlog::warn("[sv2] Refusing transaction data for template {}: too large "
-                        "for RequestTransactionData.Success", item->id);
-                }
-                return {frame(request_transaction_data_error{item->id, "template-too-large"}), false};
-            }
-            request_transaction_data_success reply;
-            reply.template_id = item->id;
-            for (auto const& tx : item->value.selection.txs) {
-                domain::chain::transaction const& transaction = *tx;
-                reply.transaction_list.push_back(to_data_chunk(transaction, true));
-            }
-            return {frame(reply), false};
+            requested_ = request->template_id;
+            if (transfer_) return {};
+            return {next_data_frame(), false};
         }
         case submit_solution::message_type:
             return submit(payload);
@@ -737,9 +707,12 @@ template_provider::template_provider(sv2_settings const& settings,
 
     // Taken before the first await so two connections cannot share a salt.
     auto const connection_salt = next_salt_++;
-    template_provider_session session{network_, settings_.backward_compatible
-        ? template_provider_session::serving::backward_compatible
-        : template_provider_session::serving::bitcoin_cash};
+    // The client address, for the warning logged if it is refused.
+    ::asio::error_code endpoint_error;
+    auto const remote = socket.remote_endpoint(endpoint_error);
+    template_provider_session session{network_, endpoint_error ? std::string{}
+        : remote.address().is_v6() ? std::format("[{}]:{}", remote.address().to_string(), remote.port())
+        : std::format("{}:{}", remote.address().to_string(), remote.port())};
     // Set by dispatch when the first frame is a Mining Protocol
     // SetupConnection and mining is on; the connection then never uses
     // `session`. Only dispatch changes either.
